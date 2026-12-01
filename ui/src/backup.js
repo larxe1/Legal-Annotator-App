@@ -10,7 +10,9 @@ const _db = window.supabase.createClient(
   window.APP_CONFIG.SUPABASE_KEY
 );
 
-const BACKUP_INTERVAL_MS = 30 * 60 * 1000; // 30 minutes
+const BACKUP_INTERVAL_MS = 24 * 60 * 60 * 1000; // 24 hours
+const LAST_AUTO_KEY = 'backup_last_auto_ts';
+const LAST_FP_KEY = 'backup_last_fingerprint';
 let _autoTimer = null;
 
 // ── Tiny self-contained toast (reuses the existing #toast element) ──
@@ -101,7 +103,7 @@ async function _collectData() {
     _fetchAllRows(() => _db.from('pdf_bookmarks').select('*').order('page').order('id')),
     _fetchAllRows(() => _db.from('pdf_notes').select('*').order('pdf_id')),
     _fetchAllRows(() => _db.from('dictionary').select('*').order('word')),
-    _fetchAllRows(() => _db.from('app_settings').select('*').order('key')).then(r => r, () => ({ data: [] })),
+    _fetchAllRows(() => _db.from('app_settings').select('*').not('key', 'like', 'ocr_cache_%').order('key')).then(r => r, () => ({ data: [] })),
   ]);
 
   const appSettings = Array.isArray(appSettingsRes?.data) ? [...appSettingsRes.data] : [];
@@ -205,10 +207,34 @@ async function driveBackup({ silent = false } = {}) {
   const token = _driveToken();
   if (!token) return; // not signed in — skip silently
 
+  if (silent) {
+    try {
+      const lastAutoTs = Number(localStorage.getItem(LAST_AUTO_KEY) || '0');
+      if (lastAutoTs > 0 && (Date.now() - lastAutoTs) < BACKUP_INTERVAL_MS) {
+        return;
+      }
+    } catch {}
+  }
+
   const btn = document.getElementById('backup-drive-btn');
   if (btn && !silent) { btn.textContent = 'Backing up…'; btn.disabled = true; }
 
   try {
+    let fpStr = null;
+    if (silent) {
+      try {
+        const { data: fpData, error: fpErr } = await _db.rpc('get_backup_fingerprint');
+        if (!fpErr && fpData !== undefined && fpData !== null) {
+          fpStr = JSON.stringify(fpData);
+          const prevFp = localStorage.getItem(LAST_FP_KEY);
+          if (prevFp && fpStr === prevFp) {
+            try { localStorage.setItem(LAST_AUTO_KEY, String(Date.now())); } catch {}
+            return;
+          }
+        }
+      } catch {}
+    }
+
     const data = await _collectData();
     const json = JSON.stringify(data, null, 2);
     const blob = new Blob([json], { type: 'application/json' });
@@ -245,6 +271,19 @@ async function driveBackup({ silent = false } = {}) {
         { method: 'POST', headers: { Authorization: `Bearer ${token}` }, body: form }
       );
       if (!r.ok) throw new Error('Drive backup create failed: ' + r.status);
+    }
+
+    try { localStorage.setItem(LAST_AUTO_KEY, String(Date.now())); } catch {}
+    if (!fpStr) {
+      try {
+        const { data: fpData, error: fpErr } = await _db.rpc('get_backup_fingerprint');
+        if (!fpErr && fpData !== undefined && fpData !== null) {
+          fpStr = JSON.stringify(fpData);
+        }
+      } catch {}
+    }
+    if (fpStr) {
+      try { localStorage.setItem(LAST_FP_KEY, fpStr); } catch {}
     }
 
     // Update timestamp label

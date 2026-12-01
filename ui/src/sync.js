@@ -2,14 +2,58 @@
 // SYNC — Real-time synchronization across tabs & devices
 // ═══════════════════════════════════════════════
 import { S } from './state.js';
-import { db, dbLoad, dbLoadAnnCounts, dbLoadAnnotations, dbLoadDrawings, applyArchivedSubjectsList, dbGetSetting } from './db.js';
+import { db, dbLoad, dbLoadAnnCounts, dbLoadAnnotations, dbLoadDrawings, dbLoadFolderNotes, applyArchivedSubjectsList, dbGetSetting } from './db.js';
 import { safeStorageGet, safeStorageSet } from './storage.js';
+
+const TAB_ID = (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
+  ? crypto.randomUUID()
+  : 'tab_' + Math.random().toString(36).slice(2) + '_' + Date.now().toString(36);
 
 let _channel = null;
 let _refreshTimer = null;
+let _renderLibTimer = null;
 let _annTimer = null;
 let _notepadTimer = null;
 let _colorCatTimer = null;
+
+function _hasMeaningfulHtml(html) {
+  if (!html || typeof html !== 'string') return false;
+  const stripped = html.replace(/<[^>]*>/g, '').replace(/&nbsp;/gi, ' ').trim();
+  return stripped.length > 0 || /<img\b|<table\b/i.test(html);
+}
+
+function _stripFolderNotes(folders) {
+  return (folders || []).map(f => {
+    if (!f || !Object.prototype.hasOwnProperty.call(f, 'notes')) return f;
+    const { notes: _omit, ...rest } = f;
+    return rest;
+  });
+}
+
+function _saveIncrementalLibSnapshot() {
+  try {
+    safeStorageSet('local_lib_snapshot', JSON.stringify({
+      subjects: S.subjects || [],
+      folders: _stripFolderNotes(S.folders),
+      pdfs: S.pdfs || [],
+      colorCats: S.colorCats || [],
+      saved_at: Date.now(),
+    }));
+  } catch {}
+}
+
+function _scheduleIncrementalLibRender() {
+  clearTimeout(_renderLibTimer);
+  _renderLibTimer = setTimeout(async () => {
+    try {
+      _saveIncrementalLibSnapshot();
+      const { renderLibrary } = await import('./library.js');
+      renderLibrary();
+    } catch (err) {
+      console.error('[Sync] Incremental library render error', err);
+    }
+  }, 100);
+}
 
 export function broadcastSync(msg) {
   try {
@@ -17,7 +61,7 @@ export function broadcastSync(msg) {
       _channel = new BroadcastChannel('legal_annotator_realtime');
     }
     if (_channel) {
-      _channel.postMessage({ ...msg, timestamp: Date.now() });
+      _channel.postMessage({ ...msg, senderId: TAB_ID, timestamp: Date.now() });
     }
   } catch (e) {
     console.warn('[Sync] broadcast failed', e);
@@ -39,30 +83,134 @@ async function handleLibraryRefresh() {
   }, 100);
 }
 
-async function handleColorCategoriesRefresh(payload) {
+async function handleFolderNotesRefresh(folderId) {
+  if (!folderId) return;
+  const fdv = document.getElementById('folder-doc-viewer');
+  const isViewerOpen = !!(fdv && fdv.style.display && fdv.style.display !== 'none' && S.activeFolderId === folderId);
+  const existing = (S.folders || []).find(f => f.id === folderId);
+  const isCached = !!(existing && existing.notes !== undefined);
+  if (!isViewerOpen && !isCached) return;
+
+  try {
+    const notes = await dbLoadFolderNotes(folderId);
+    if (isViewerOpen) {
+      const ed = document.getElementById('folder-doc-editor');
+      if (ed && document.activeElement !== ed) {
+        ed.innerHTML = notes || '';
+      }
+    }
+  } catch (err) {
+    console.error('[Sync] Folder notes refresh error', err);
+  }
+}
+
+function handleLibraryRowChange(table, payload) {
+  const stateKey = table === 'subjects' ? 'subjects' : (table === 'folders' ? 'folders' : (table === 'pdf_files' ? 'pdfs' : null));
+  if (!stateKey || !payload) {
+    handleLibraryRefresh();
+    return;
+  }
+
+  const ev = payload.eventType;
+  const list = Array.isArray(S[stateKey]) ? [...S[stateKey]] : [];
+
+  if (ev === 'DELETE') {
+    const delId = payload.old?.id || payload.new?.id;
+    if (!delId) {
+      handleLibraryRefresh();
+      return;
+    }
+    S[stateKey] = list.filter(item => item.id !== delId);
+    if (table === 'folders' && S.folderNotesMap?.[delId]) {
+      delete S.folderNotesMap[delId];
+      safeStorageSet('local_folder_notes_map', JSON.stringify(S.folderNotesMap));
+    }
+    _scheduleIncrementalLibRender();
+    return;
+  }
+
+  if (ev === 'INSERT' || ev === 'UPDATE') {
+    const row = payload.new;
+    if (!row || !row.id) {
+      handleLibraryRefresh();
+      return;
+    }
+    const idx = list.findIndex(item => item.id === row.id);
+    const hasInsertFields = table === 'pdf_files'
+      ? (row.name !== undefined && row.folder_id !== undefined)
+      : (row.name !== undefined);
+
+    if ((ev === 'INSERT' || idx < 0) && !hasInsertFields) {
+      handleLibraryRefresh();
+      return;
+    }
+
+    const existing = idx >= 0 ? list[idx] : null;
+    const merged = existing ? { ...existing, ...row } : { ...row };
+
+    if (table === 'folders') {
+      if (row.notes === undefined && existing && existing.notes !== undefined) {
+        merged.notes = existing.notes;
+      } else if (row.notes !== undefined) {
+        if (!S.folderNotesMap) S.folderNotesMap = {};
+        if (_hasMeaningfulHtml(row.notes)) S.folderNotesMap[row.id] = true;
+        else delete S.folderNotesMap[row.id];
+        safeStorageSet('local_folder_notes_map', JSON.stringify(S.folderNotesMap));
+        safeStorageSet('local_folder_notes_' + row.id, row.notes || '');
+        const fdv = document.getElementById('folder-doc-viewer');
+        if (fdv && fdv.style.display && fdv.style.display !== 'none' && S.activeFolderId === row.id) {
+          const ed = document.getElementById('folder-doc-editor');
+          if (ed && document.activeElement !== ed) {
+            ed.innerHTML = row.notes || '';
+          }
+        }
+      }
+    }
+
+    if (idx >= 0) list[idx] = merged;
+    else list.push(merged);
+    S[stateKey] = list;
+    _scheduleIncrementalLibRender();
+    return;
+  }
+
+  handleLibraryRefresh();
+}
+
+let _colorCatNeedsFullFetch = false;
+
+function handleColorCategoriesRefresh(payload) {
+  const ev = payload?.eventType;
+  const row = ev === 'DELETE' ? (payload?.old || payload?.new) : payload?.new;
+  const list = [...(S.colorCats || [])];
+  const idx = row?.id ? list.findIndex(c => c.id === row.id) : -1;
+  const canApplyIncrementally = Boolean(
+    (ev === 'DELETE' && row?.id) ||
+    (ev === 'INSERT' && row?.id && row.name !== undefined) ||
+    (ev === 'UPDATE' && row?.id && (idx >= 0 || row.name !== undefined))
+  );
+
+  if (canApplyIncrementally) {
+    if (ev === 'DELETE') {
+      S.colorCats = list.filter(c => c.id !== row.id);
+    } else {
+      if (idx >= 0) list[idx] = { ...list[idx], ...row };
+      else list.push(row);
+      S.colorCats = list;
+    }
+  } else {
+    _colorCatNeedsFullFetch = true;
+  }
+
   clearTimeout(_colorCatTimer);
   _colorCatTimer = setTimeout(async () => {
     try {
-      let nextCats = null;
-      if (db && db.from) {
+      if (_colorCatNeedsFullFetch && db && db.from) {
+        _colorCatNeedsFullFetch = false;
         const { data, error } = await db.from('color_categories').select('*').order('created_at');
-        if (!error && Array.isArray(data)) nextCats = data;
-      }
-
-      if (nextCats) {
-        S.colorCats = nextCats;
-      } else if (payload) {
-        const ev = payload.eventType;
-        const row = payload.new || payload.old;
-        if (ev === 'DELETE' && row?.id) {
-          S.colorCats = (S.colorCats || []).filter(c => c.id !== row.id);
-        } else if ((ev === 'INSERT' || ev === 'UPDATE') && row?.id) {
-          const list = [...(S.colorCats || [])];
-          const idx = list.findIndex(c => c.id === row.id);
-          if (idx >= 0) list[idx] = { ...list[idx], ...row };
-          else list.push(row);
-          S.colorCats = list;
-        }
+        if (!error && Array.isArray(data)) S.colorCats = data;
+      } else {
+        _colorCatNeedsFullFetch = false;
       }
 
       try {
@@ -163,9 +311,12 @@ export function initRealtimeSync() {
     _channel.onmessage = (event) => {
       const data = event.data;
       if (!data || !data.type) return;
+      if (data.senderId && data.senderId === TAB_ID) return;
 
       if (data.type === 'LIBRARY_CHANGED') {
         handleLibraryRefresh();
+      } else if (data.type === 'FOLDER_NOTES_CHANGED') {
+        handleFolderNotesRefresh(data.folderId);
       } else if (data.type === 'archived_subjects_changed') {
         handleArchivedSubjectsRefresh(Array.isArray(data.ids) ? data.ids : []);
       } else if (data.type === 'ANNOTATIONS_CHANGED') {
@@ -192,9 +343,9 @@ export function initRealtimeSync() {
   try {
     if (db && db.channel) {
       db.channel('public:realtime_library')
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'subjects' }, () => handleLibraryRefresh())
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'folders' }, () => handleLibraryRefresh())
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'pdf_files' }, () => handleLibraryRefresh())
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'subjects' }, (payload) => handleLibraryRowChange('subjects', payload))
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'folders' }, (payload) => handleLibraryRowChange('folders', payload))
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'pdf_files' }, (payload) => handleLibraryRowChange('pdf_files', payload))
         .on('postgres_changes', { event: '*', schema: 'public', table: 'color_categories' }, (payload) => handleColorCategoriesRefresh(payload))
         .on('postgres_changes', { event: '*', schema: 'public', table: 'annotations' }, (payload) => {
           const pdfId = payload.new?.pdf_file_id || payload.old?.pdf_file_id;

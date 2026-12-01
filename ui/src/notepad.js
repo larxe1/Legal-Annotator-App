@@ -9,6 +9,7 @@ import {
   dbLoadNotepad,
   dbSaveNotepad,
   dbFetchCloudNotepadRaw,
+  dbFetchCloudNotepadHashes,
   ensurePdfExistsInCloud,
   dbLoadAnnotations,
   dbLoadDrawings,
@@ -165,6 +166,68 @@ function _changedField(val, baseVal) {
   return val !== baseVal ? val : undefined;
 }
 
+/** Compute lowercase 64-char SHA-256 hex digest of a string via WebCrypto (or null if unavailable). */
+async function _sha256Hex(str) {
+  if (typeof crypto === 'undefined' || !crypto?.subtle?.digest) return null;
+  try {
+    const bytes = new TextEncoder().encode(str ?? '');
+    const buf = await crypto.subtle.digest('SHA-256', bytes);
+    return Array.from(new Uint8Array(buf), b => b.toString(16).padStart(2, '0')).join('');
+  } catch {
+    return null;
+  }
+}
+
+function _lenMatches(cloudLen, str) {
+  if (typeof cloudLen !== 'number') return false;
+  if (cloudLen === str.length) return true;
+  return cloudLen === Array.from(str).length;
+}
+
+/** Compare expected content/digest against a cloud hash row; returns true/false, or null if WebCrypto is unavailable. */
+async function _matchesCloudHashRow(row, content, digest) {
+  if (!row?.exists) return false;
+  if (content !== undefined) {
+    const c = content ?? '';
+    const cHash = await _sha256Hex(c);
+    if (!cHash) return null;
+    if (!_lenMatches(row.content_len, c) || String(row.content_sha256 || '').toLowerCase() !== cHash) {
+      return false;
+    }
+  }
+  if (digest !== undefined && row.digest_sha256 != null) {
+    const d = digest ?? '';
+    const dHash = await _sha256Hex(d);
+    if (!dHash) return null;
+    if (!_lenMatches(row.digest_len, d) || String(row.digest_sha256 || '').toLowerCase() !== dHash) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Verify cloud notepad row via lightweight SHA-256 RPC first, falling back to raw fetch only on failure or mismatch. */
+async function _verifyCloudNotepadSaved(pdfId, content, digest) {
+  const canonicalId = _baseKey(pdfId);
+  const hRes = await dbFetchCloudNotepadHashes(pdfId);
+  const row = hRes?.ok ? (hRes.rows?.get(canonicalId) || hRes.rows?.get(pdfId)) : null;
+  if (hRes?.ok && row?.exists) {
+    const matched = await _matchesCloudHashRow(row, content, digest);
+    if (matched === true) {
+      return { ok: true, digestKnown: row.digest_sha256 != null, usedRaw: false };
+    }
+  }
+  const chk = await dbFetchCloudNotepadRaw(pdfId);
+  const okC = content === undefined || chk.content === content;
+  const okD = digest === undefined || chk.digestKnown === false || chk.digest === digest;
+  return {
+    ok: !!(chk.ok && chk.exists && okC && okD),
+    digestKnown: chk.digestKnown !== false,
+    raw: chk,
+    usedRaw: true,
+  };
+}
+
 // Save only the changed field(s); returns the same shape as dbSaveNotepad().
 async function _saveChangedFields(pdfId, content, digest) {
   const base = _cloudBase.get(_baseKey(pdfId)) || {};
@@ -175,19 +238,22 @@ async function _saveChangedFields(pdfId, content, digest) {
   }
   const res = await dbSaveNotepad(pdfId, sendC, sendD);
   if (res?.saved && !res?.localOnly && !res?.queued) {
-    // Read the row back: an HTTP 200 only proves Supabase accepted the request, not that the row
-    // now holds what we sent. Skipped for huge payloads (embedded diagram/screenshot images).
+    // Verify via SHA-256 hash RPC first; fall back to raw read-back only if RPC/WebCrypto fails or hashes disagree.
+    // Skipped for huge payloads (embedded diagram/screenshot images).
     const size = (sendC?.length || 0) + (sendD?.length || 0);
     if (size <= 300_000 && res.code !== 'WARN_SAVED_WITHOUT_DIGEST') {
-      const chk = await dbFetchCloudNotepadRaw(pdfId);
-      const okC = sendC === undefined || chk.content === sendC;
-      const okD = sendD === undefined || chk.digestKnown === false || chk.digest === sendD;
-      if (chk.ok && (!chk.exists || !okC || !okD)) {
-        const why = !chk.exists ? 'row missing' : (!okC && !okD ? 'notes + digest differ' : (!okC ? 'notes differ' : 'digest differs'));
-        logNotepadDiagnostic(pdfId, 'SAVE', 'ERR', 'ERR_SAVE_NOT_PERSISTED',
-          `Supabase accepted the save but the row does not hold it (${why}; cloud now has Notes: ${chk.content?.length || 0}, Digest: ${chk.digest?.length || 0} chars). Another device may have overwritten it, or the write went to a different row. Local copy is safe.`,
-          { sent: { content: sendC?.length, digest: sendD?.length }, cloud: { exists: chk.exists, content: chk.content?.length, digest: chk.digest?.length } });
-        return { saved: false, error: `Save not persisted (${why})`, code: 'ERR_SAVE_NOT_PERSISTED' };
+      const verified = await _verifyCloudNotepadSaved(pdfId, sendC, sendD);
+      if (!verified.ok) {
+        const chk = verified.raw;
+        const okC = sendC === undefined || chk?.content === sendC;
+        const okD = sendD === undefined || chk?.digestKnown === false || chk?.digest === sendD;
+        if (chk?.ok && (!chk.exists || !okC || !okD)) {
+          const why = !chk.exists ? 'row missing' : (!okC && !okD ? 'notes + digest differ' : (!okC ? 'notes differ' : 'digest differs'));
+          logNotepadDiagnostic(pdfId, 'SAVE', 'ERR', 'ERR_SAVE_NOT_PERSISTED',
+            `Supabase accepted the save but the row does not hold it (${why}; cloud now has Notes: ${chk.content?.length || 0}, Digest: ${chk.digest?.length || 0} chars). Another device may have overwritten it, or the write went to a different row. Local copy is safe.`,
+            { sent: { content: sendC?.length, digest: sendD?.length }, cloud: { exists: chk.exists, content: chk.content?.length, digest: chk.digest?.length } });
+          return { saved: false, error: `Save not persisted (${why})`, code: 'ERR_SAVE_NOT_PERSISTED' };
+        }
       }
     }
     // Digest column missing → only the notes reached the cloud
@@ -2601,11 +2667,24 @@ export async function verifyRandomNotesAgainstCloud({ sampleSize = 3, silent = t
   _isVerifying = true;
   let repaired = 0, adopted = 0, errors = 0;
   try {
+    const sampleIds = sample.map(pdf => pdf.linked_pdf_id || pdf.id);
+    const hashRes = await dbFetchCloudNotepadHashes(sampleIds);
+
     for (const pdf of sample) {
       const id = pdf.linked_pdf_id || pdf.id;
       try {
         const localC = safeStorageGet('local_notepad_' + id, '') || safeStorageGet('local_notepad_' + pdf.id, '') || '';
         const localD = safeStorageGet('local_digest_'  + id, '') || safeStorageGet('local_digest_'  + pdf.id, '') || '';
+
+        const hRow = hashRes?.ok ? (hashRes.rows?.get(id) || hashRes.rows?.get(pdf.id)) : null;
+        if (hashRes?.ok && hRow?.exists) {
+          const matched = await _matchesCloudHashRow(hRow, localC, localD);
+          if (matched === true) {
+            logNotepadDiagnostic(id, 'VERIFY', 'OK', 'VERIFY_MATCH', 'Spot-check: local and cloud are identical.');
+            continue;
+          }
+        }
+
         const cloud = await dbFetchCloudNotepadRaw(id);
         if (!cloud.ok) {
           errors++;
@@ -2628,10 +2707,9 @@ export async function verifyRandomNotesAgainstCloud({ sampleSize = 3, silent = t
           const uploadC = localC || cloud.content || '';
           const uploadD = localD || cloud.digest  || '';
           const res = await dbSaveNotepad(id, uploadC, uploadD);
-          const re = res?.saved && !res?.localOnly ? await dbFetchCloudNotepadRaw(id) : null;
-          const ok = re?.ok && re.exists && re.content === uploadC && (re.digestKnown === false || re.digest === uploadD);
-          if (ok) {
-            _setCloudBase(id, uploadC, re.digestKnown === false ? undefined : uploadD);
+          const verified = res?.saved && !res?.localOnly ? await _verifyCloudNotepadSaved(id, uploadC, uploadD) : null;
+          if (verified?.ok) {
+            _setCloudBase(id, uploadC, verified.digestKnown ? uploadD : undefined);
             setSyncTs(id);
             repaired++;
             logNotepadDiagnostic(id, 'VERIFY', 'WARN', 'VERIFY_REPAIRED_CLOUD',
@@ -2724,36 +2802,16 @@ export async function syncAllUnsyncedNotes({ silent = false } = {}) {
   let failCount = 0;
 
   try {
+    const hashRes = await dbFetchCloudNotepadHashes(toSync.map(item => item.trueId));
+
     for (const { trueId, content, digest, wtAtStart } of toSync) {
       try {
-        // Never let this device's copy silently overwrite what another device saved:
-        // read the real cloud row first and resolve each field loss-free.
-        let finalC = content;
-        let finalD = digest;
-        const existingCloud = await dbFetchCloudNotepadRaw(trueId);
-        if (!existingCloud.ok) {
-          failCount++;
-          logNotepadDiagnostic(trueId, 'BGSYNC', 'ERR', 'ERR_BGSYNC_READ',
-            `Background sync could not read the cloud row before uploading: ${existingCloud.error}. Will retry.`);
-          continue;
-        }
-        if (existingCloud.exists) {
-          const unsaved = wtAtStart > 0 && wtAtStart > getSyncTs(trueId);
-          const cRes = _resolveFieldForForceSync(content, existingCloud.content, unsaved);
-          const dRes = existingCloud.digestKnown === false
-            ? { finalVal: digest, action: 'push' }
-            : _resolveFieldForForceSync(digest, existingCloud.digest, unsaved);
-          finalC = cRes.finalVal;
-          finalD = dRes.finalVal;
-
-          // The open editor is refreshed by openNotepad/realtime, not by this sweep.
-          if (trueId === _activePdfId && [cRes.action, dRes.action].some(a => a === 'pull' || a === 'merge')) continue;
-
-          // Cloud already holds the resolved value → just adopt it locally, nothing to upload.
-          if (finalC === existingCloud.content && (existingCloud.digestKnown === false || finalD === existingCloud.digest)) {
-            safeStorageSet('local_notepad_' + trueId, finalC);
-            if (existingCloud.digestKnown !== false) safeStorageSet('local_digest_' + trueId, finalD);
-            _setCloudBase(trueId, existingCloud.content, existingCloud.digestKnown === false ? undefined : existingCloud.digest);
+        // Check lightweight SHA-256 hash RPC first; skip raw download if cloud already matches
+        const hRow = hashRes?.ok ? hashRes.rows?.get(trueId) : null;
+        if (hashRes?.ok && hRow?.exists) {
+          const matched = await _matchesCloudHashRow(hRow, content, digest);
+          if (matched === true) {
+            _setCloudBase(trueId, content, hRow.digest_sha256 != null ? digest : undefined);
             if (trueId !== _activePdfId) _notepadCache.delete(trueId);
             if (getWriteTs(trueId) <= wtAtStart) setSyncTs(trueId);
             successCount++;
@@ -2761,19 +2819,54 @@ export async function syncAllUnsyncedNotes({ silent = false } = {}) {
           }
         }
 
+        // Never let this device's copy silently overwrite what another device saved:
+        // read the real cloud row when hashes disagree (or RPC/WebCrypto failed) and resolve loss-free.
+        let finalC = content;
+        let finalD = digest;
+        if (!hashRes?.ok || hRow?.exists) {
+          const existingCloud = await dbFetchCloudNotepadRaw(trueId);
+          if (!existingCloud.ok) {
+            failCount++;
+            logNotepadDiagnostic(trueId, 'BGSYNC', 'ERR', 'ERR_BGSYNC_READ',
+              `Background sync could not read the cloud row before uploading: ${existingCloud.error}. Will retry.`);
+            continue;
+          }
+          if (existingCloud.exists) {
+            const unsaved = wtAtStart > 0 && wtAtStart > getSyncTs(trueId);
+            const cRes = _resolveFieldForForceSync(content, existingCloud.content, unsaved);
+            const dRes = existingCloud.digestKnown === false
+              ? { finalVal: digest, action: 'push' }
+              : _resolveFieldForForceSync(digest, existingCloud.digest, unsaved);
+            finalC = cRes.finalVal;
+            finalD = dRes.finalVal;
+
+            // The open editor is refreshed by openNotepad/realtime, not by this sweep.
+            if (trueId === _activePdfId && [cRes.action, dRes.action].some(a => a === 'pull' || a === 'merge')) continue;
+
+            // Cloud already holds the resolved value → just adopt it locally, nothing to upload.
+            if (finalC === existingCloud.content && (existingCloud.digestKnown === false || finalD === existingCloud.digest)) {
+              safeStorageSet('local_notepad_' + trueId, finalC);
+              if (existingCloud.digestKnown !== false) safeStorageSet('local_digest_' + trueId, finalD);
+              _setCloudBase(trueId, existingCloud.content, existingCloud.digestKnown === false ? undefined : existingCloud.digest);
+              if (trueId !== _activePdfId) _notepadCache.delete(trueId);
+              if (getWriteTs(trueId) <= wtAtStart) setSyncTs(trueId);
+              successCount++;
+              continue;
+            }
+          }
+        }
+
         const res = await dbSaveNotepad(trueId, finalC, finalD);
         if (res?.saved && !res?.localOnly) {
-          // Read the row back from Supabase and confirm it really matches before
-          // declaring this note synced. If it doesn't, leave sync_ts alone so the
-          // next sweep retries.
-          const check = await dbFetchCloudNotepadRaw(trueId);
-          const digestOk = check.digestKnown === false || check.digest === finalD;
-          if (check.ok && check.exists && check.content === finalC && digestOk) {
-            _setCloudBase(trueId, finalC, check.digestKnown === false ? undefined : finalD);
+          // Verify via SHA-256 hash RPC first (falling back to raw only on failure/mismatch) before stamping sync_ts.
+          const verified = await _verifyCloudNotepadSaved(trueId, finalC, finalD);
+          if (verified.ok) {
+            _setCloudBase(trueId, finalC, verified.digestKnown ? finalD : undefined);
             if (trueId !== _activePdfId) _notepadCache.delete(trueId);
             if (getWriteTs(trueId) <= wtAtStart) setSyncTs(trueId);
             successCount++;
           } else {
+            const check = verified.raw || { ok: false, exists: false };
             failCount++;
             logNotepadDiagnostic(trueId, 'BGSYNC', 'ERR', 'ERR_VERIFY_MISMATCH',
               `Upload reported success but cloud read-back did not match (${check.ok ? (check.exists ? 'content differs' : 'row missing') : check.error}). Will retry.`,
@@ -3184,7 +3277,7 @@ async function _executeForceSyncScope({ foldersToSync = [], pdfsToSync = [], sco
 
     // 9. If full app sync (or active PDF in scope), refresh library & active PDF annotations from cloud
     if (isFullApp) {
-      await dbLoad();
+      await dbLoad(3, { includeFolderNotes: true });
       await dbLoadAnnCounts();
       // Pull any newly discovered folders' notes into local cache
       for (const f of (S.folders || [])) {
@@ -3669,6 +3762,9 @@ export function initNotepad() {
 
   // ── Bug A fix: flush notes when tab is closed, hidden, or app is backgrounded ──
   // visibilitychange fires reliably on iOS/iPad when switching apps
+  const VERIFY_RESUME_COOLDOWN_MS = 15 * 60 * 1000;
+  let _lastResumeVerifyAt = 0;
+
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden' && _activePdfId) {
       // Synchronous localStorage write is already done by the input handler.
@@ -3682,7 +3778,11 @@ export function initNotepad() {
       //    Small delay so the app finishes re-rendering before hitting the network.
       setTimeout(async () => {
         await syncAllUnsyncedNotes();
-        await verifyRandomNotesAgainstCloud({ sampleSize: 5 });
+        const now = Date.now();
+        if (now - _lastResumeVerifyAt >= VERIFY_RESUME_COOLDOWN_MS) {
+          _lastResumeVerifyAt = now;
+          await verifyRandomNotesAgainstCloud({ sampleSize: 5 });
+        }
       }, 1500);
     }
   });
@@ -3695,11 +3795,11 @@ export function initNotepad() {
   // Random cloud spot-check (25s) — runs after the sweep has had a chance to finish.
   setTimeout(() => verifyRandomNotesAgainstCloud({ sampleSize: 5 }), 25_000);
 
-  // ── Periodic background sync every 3 minutes ──
+  // ── Periodic background sync every 10 minutes ──
   // Keeps cloud in sync even if individual auto-saves are spotty.
-  setInterval(() => { syncAllUnsyncedNotes({ silent: true }); }, 3 * 60 * 1000);
-  // ── Periodic random spot-check every 5 minutes (3 random notes vs. the real cloud row) ──
-  setInterval(() => { verifyRandomNotesAgainstCloud({ sampleSize: 3 }); }, 5 * 60 * 1000);
+  setInterval(() => { syncAllUnsyncedNotes({ silent: true }); }, 10 * 60 * 1000);
+  // ── Periodic random spot-check every 30 minutes (3 random notes vs. the real cloud row) ──
+  setInterval(() => { verifyRandomNotesAgainstCloud({ sampleSize: 3 }); }, 30 * 60 * 1000);
 
   // beforeunload is the last-resort on desktop tab close / navigation
   window.addEventListener('beforeunload', () => {

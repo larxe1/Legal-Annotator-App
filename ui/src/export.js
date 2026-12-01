@@ -1,5 +1,5 @@
 import { S } from './state.js';
-import { dbLoadNotepad } from './db.js';
+import { dbLoadNotepad, dbLoadFolderNotes } from './db.js';
 import { toast } from './ui.js';
 import { safeStorageGet } from './storage.js';
 import { getCachedNotepad } from './notepad.js';
@@ -100,10 +100,18 @@ export async function fetchPdfNotesAndDigest(pdf) {
   return { content, digest };
 }
 
-// Fetch folder doc notes (checking in-memory folder record, local storage, and native SQLite mirror)
+// Fetch folder doc notes (checking in-memory folder record, cloud lazy-load, local storage, and native SQLite mirror)
 export async function fetchFolderNotes(folder) {
   if (!folder) return '';
-  let folderNotes = folder.notes || safeStorageGet('local_folder_notes_' + folder.id, '') || '';
+  let folderNotes = folder.notes;
+  if (folderNotes === undefined && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+    try {
+      folderNotes = await dbLoadFolderNotes(folder.id);
+    } catch {}
+  }
+  if (!folderNotes) {
+    folderNotes = folder.notes || safeStorageGet('local_folder_notes_' + folder.id, '') || '';
+  }
   if (!folderNotes && typeof window !== 'undefined' && window.__DESKTOP_SQLITE__?.loadFolderNote) {
     try {
       folderNotes = (await window.__DESKTOP_SQLITE__.loadFolderNote(folder.id)) || '';

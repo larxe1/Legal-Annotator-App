@@ -14,6 +14,8 @@ import { driveFetchPDF, driveUpdatePDF } from './drive.js';
 // ── In-Memory OCR Cache: trueId → { [pageNum]: { lines: [{ str, x, y, w, h, words }], fullText, updatedAt } }
 const _ocrCache = {};
 const _ocrLocalLoaded = new Set();
+const _ocrRemoteChecked = new Set();
+const OCR_CLOUD_MAX_BYTES = 200_000;
 
 // ── Background Task & Worker State ──
 let _tessPromise = null;
@@ -283,8 +285,8 @@ export async function flushOcrCacheToStorage(trueId = null) {
     if (serialized.length <= 2200000) {
       safeStorageSet('ocr_cache_' + tid, serialized);
     }
-    // Guard Supabase payload size: only sync to app_settings if <= 3.5 MB
-    if (serialized.length <= 3500000) {
+    // Guard Supabase payload size: only sync to app_settings if <= OCR_CLOUD_MAX_BYTES (200 KB)
+    if (serialized.length <= OCR_CLOUD_MAX_BYTES) {
       dbSetSetting('ocr_cache_' + tid, serialized).catch(err => {
         console.warn('[OCR] Failed to sync OCR cache to Supabase:', err);
       });
@@ -332,23 +334,26 @@ export async function loadOcrForCurrentPdf(trueId = null) {
     }
   }
 
-  // 3. Sync from Supabase in background
-  try {
-    const remoteVal = await dbGetSetting('ocr_cache_' + tid);
-    if (remoteVal) {
-      const parsedRemote = typeof remoteVal === 'string' ? JSON.parse(remoteVal) : remoteVal;
-      if (!_ocrCache[tid]) _ocrCache[tid] = {};
+  // 3. Sync from Supabase in background (skip if localStorage/Vault already loaded pages or already checked remotely)
+  if (Object.keys(_ocrCache[tid] || {}).length === 0 && !_ocrRemoteChecked.has(tid)) {
+    _ocrRemoteChecked.add(tid);
+    try {
+      const remoteVal = await dbGetSetting('ocr_cache_' + tid);
+      if (remoteVal) {
+        const parsedRemote = typeof remoteVal === 'string' ? JSON.parse(remoteVal) : remoteVal;
+        if (!_ocrCache[tid]) _ocrCache[tid] = {};
 
-      for (const [pgKey, rData] of Object.entries(parsedRemote)) {
-        const lData = _ocrCache[tid][pgKey];
-        if (!lData || (rData.updatedAt && (!lData.updatedAt || rData.updatedAt > lData.updatedAt))) {
-          _ocrCache[tid][pgKey] = rData;
+        for (const [pgKey, rData] of Object.entries(parsedRemote)) {
+          const lData = _ocrCache[tid][pgKey];
+          if (!lData || (rData.updatedAt && (!lData.updatedAt || rData.updatedAt > lData.updatedAt))) {
+            _ocrCache[tid][pgKey] = rData;
+          }
         }
+        safeStorageSet('ocr_cache_' + tid, JSON.stringify(_ocrCache[tid]));
       }
-      safeStorageSet('ocr_cache_' + tid, JSON.stringify(_ocrCache[tid]));
+    } catch (err) {
+      console.warn('[OCR] Remote OCR fetch failed, using local cache:', err);
     }
-  } catch (err) {
-    console.warn('[OCR] Remote OCR fetch failed, using local cache:', err);
   }
 
   // 4. Hydrate S.pageTextCache and apply to all currently rendered pages

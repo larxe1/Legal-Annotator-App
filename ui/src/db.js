@@ -26,6 +26,17 @@ const SKEY = window.APP_CONFIG.SUPABASE_KEY;
 export const db = supabase.createClient(SURL, SKEY);
 
 const ARCHIVED_SUBJECTS_SETTING_KEY = 'archived_subjects_v1';
+const DEFAULT_PAGE_SYNC_COOLDOWN_MS = 10 * 60 * 1000;
+const FOLDER_META_COLS = 'id, subject_id, name, folder_type, sort_order, created_at, parent_folder_id';
+let _lastDefaultPageSyncAt = 0;
+
+function _stripFolderNotesForSnapshot(folders) {
+  return (folders || []).map(f => {
+    if (!f || !Object.prototype.hasOwnProperty.call(f, 'notes')) return f;
+    const { notes: _omit, ...rest } = f;
+    return rest;
+  });
+}
 
 /**
  * Fetch every row from a Supabase select query by paging in 1,000-row slices
@@ -74,13 +85,15 @@ export async function setSubjectArchived(subjId, archived) {
 }
 
 // ── Load all library data (with offline local snapshot restore) ──
-export async function dbLoad(retries = 3) {
+export async function dbLoad(retries = 3, opts = {}) {
+  const includeFolderNotes = !!opts?.includeFolderNotes;
   syncSpin(retries < 3 ? `Retrying load... (${3 - retries})` : 'Loading…');
   try {
     if (typeof navigator !== 'undefined' && navigator.onLine === false) throw new Error('OFFLINE');
+    const folderCols = includeFolderNotes ? '*' : FOLDER_META_COLS;
     const [s, f, p, c, arch] = await Promise.all([
       dbFetchAll(() => db.from('subjects').select('*').order('created_at').order('id')),
-      dbFetchAll(() => db.from('folders').select('*').order('sort_order').order('created_at').order('id')),
+      dbFetchAll(() => db.from('folders').select(folderCols).order('sort_order').order('created_at').order('id')),
       dbFetchAll(() => db.from('pdf_files').select('*').order('created_at').order('id')),
       dbFetchAll(() => db.from('color_categories').select('*').order('created_at').order('id')),
       db.from('app_settings').select('value').eq('key', ARCHIVED_SUBJECTS_SETTING_KEY).maybeSingle().then(r => r, err => ({ error: err })),
@@ -93,8 +106,21 @@ export async function dbLoad(retries = 3) {
       dbErr.details = firstErr.details || firstErr.hint || '';
       throw dbErr;
     }
-    const remoteFolders = f.data || [];
-    const localPendingFolds = S.folders.filter(lf =>
+    const prevFolderNotes = new Map();
+    if (!includeFolderNotes) {
+      for (const prev of (S.folders || [])) {
+        if (prev && prev.id && prev.notes !== undefined) {
+          prevFolderNotes.set(prev.id, prev.notes);
+        }
+      }
+    }
+    const remoteFolders = (f.data || []).map(rf => {
+      if (!includeFolderNotes && rf && rf.notes === undefined && prevFolderNotes.has(rf.id)) {
+        return { ...rf, notes: prevFolderNotes.get(rf.id) };
+      }
+      return rf;
+    });
+    const localPendingFolds = (S.folders || []).filter(lf =>
       !remoteFolders.some(rf => rf.id === lf.id) &&
       (Date.now() - (lf._created_locally_at || 0) < 60000)
     );
@@ -134,23 +160,27 @@ export async function dbLoad(retries = 3) {
       }
     }
 
-    // Save snapshot to local disk for offline startup
+    // Save snapshot to local disk for offline startup (strip folder notes to keep snapshot lean)
     safeStorageSet('local_lib_snapshot', JSON.stringify({
       subjects: S.subjects,
-      folders: S.folders,
+      folders: _stripFolderNotesForSnapshot(S.folders),
       pdfs: S.pdfs,
       colorCats: S.colorCats,
       saved_at: Date.now()
     }));
 
-    // In background, sync cloud default pages into local cache
-    db.from('app_settings').select('key, value').like('key', 'default_page_%').then(({ data }) => {
-      if (data) {
-        data.forEach(row => {
-          if (row.value) safeStorageSet(row.key, row.value);
-        });
-      }
-    }).catch(() => {});
+    // In background, sync cloud default pages into local cache (with 10-minute cooldown)
+    const now = Date.now();
+    if (now - _lastDefaultPageSyncAt >= DEFAULT_PAGE_SYNC_COOLDOWN_MS) {
+      _lastDefaultPageSyncAt = now;
+      db.from('app_settings').select('key, value').like('key', 'default_page_%').then(({ data }) => {
+        if (data) {
+          data.forEach(row => {
+            if (row.value) safeStorageSet(row.key, row.value);
+          });
+        }
+      }).catch(() => {});
+    }
 
     syncOK('DB Sync Active');
   } catch (e) {
@@ -159,7 +189,7 @@ export async function dbLoad(retries = 3) {
     const offline = isNetworkError(e) || isNetworkError(e?.details);
     if (retries > 0 && !(offline && safeStorageGet('local_lib_snapshot'))) {
       await new Promise(r => setTimeout(r, 1500));
-      return dbLoad(retries - 1);
+      return dbLoad(retries - 1, opts);
     }
 
     if (!offline) import('./ui.js').then(m => m.recordError(e, 'Database Load'));
@@ -169,8 +199,18 @@ export async function dbLoad(retries = 3) {
     if (snapStr) {
       try {
         const snap = JSON.parse(snapStr);
+        const prevFolderNotes = new Map();
+        for (const prev of (S.folders || [])) {
+          if (prev && prev.id && prev.notes !== undefined) {
+            prevFolderNotes.set(prev.id, prev.notes);
+          }
+        }
         S.subjects   = snap.subjects  || [];
-        S.folders    = snap.folders   || [];
+        S.folders    = (snap.folders || []).map(sf => (
+          sf && sf.notes === undefined && prevFolderNotes.has(sf.id)
+            ? { ...sf, notes: prevFolderNotes.get(sf.id) }
+            : sf
+        ));
         S.pdfs       = snap.pdfs      || [];
         S.colorCats  = snap.colorCats || [];
         try {
@@ -202,9 +242,42 @@ function _hasMeaningfulDigest(html) {
 export async function dbLoadAnnCounts() {
   try {
     if (typeof navigator !== 'undefined' && navigator.onLine === false) throw new Error('OFFLINE');
-    const [annRes, notesRes] = await Promise.all([
+    const rpcRes = await db.rpc('get_library_badges');
+    const rawPayload = Array.isArray(rpcRes?.data) ? rpcRes.data[0] : rpcRes?.data;
+    if (!rpcRes?.error && rawPayload && typeof rawPayload === 'object') {
+      const nextCounts = {};
+      if (rawPayload.ann_counts && typeof rawPayload.ann_counts === 'object') {
+        for (const [pdfId, count] of Object.entries(rawPayload.ann_counts)) {
+          const n = Number(count);
+          if (pdfId && n > 0) nextCounts[pdfId] = n;
+        }
+      }
+      const nextDigests = {};
+      if (Array.isArray(rawPayload.digest_ids)) {
+        for (const pdfId of rawPayload.digest_ids) {
+          if (pdfId) nextDigests[pdfId] = true;
+        }
+      }
+      const nextFolderNotes = {};
+      if (Array.isArray(rawPayload.folder_note_ids)) {
+        for (const folderId of rawPayload.folder_note_ids) {
+          if (folderId) nextFolderNotes[folderId] = true;
+        }
+      }
+      S.annCounts = nextCounts;
+      S.digestMap = nextDigests;
+      S.folderNotesMap = nextFolderNotes;
+      safeStorageSet('local_ann_counts', JSON.stringify(S.annCounts));
+      safeStorageSet('local_digest_map', JSON.stringify(S.digestMap));
+      safeStorageSet('local_folder_notes_map', JSON.stringify(S.folderNotesMap));
+      return;
+    }
+
+    // Legacy fallback if get_library_badges RPC errors or is unavailable
+    const [annRes, notesRes, foldRes] = await Promise.all([
       dbFetchAll(() => db.from('annotations').select('pdf_file_id').order('id')),
       dbFetchAll(() => db.from('pdf_notes').select('pdf_id, digest').not('digest', 'is', null).neq('digest', '').order('pdf_id')),
+      dbFetchAll(() => db.from('folders').select('id, notes').not('notes', 'is', null).neq('notes', '').order('id')),
     ]);
     if (annRes.error || notesRes.error) throw annRes.error || notesRes.error;
     if (annRes.data) {
@@ -223,12 +296,24 @@ export async function dbLoadAnnCounts() {
       }
       safeStorageSet('local_digest_map', JSON.stringify(S.digestMap));
     }
+    if (!foldRes.error && foldRes.data) {
+      S.folderNotesMap = {};
+      for (const row of foldRes.data) {
+        if (row.id && _hasMeaningfulDigest(row.notes)) {
+          S.folderNotesMap[row.id] = true;
+        }
+      }
+      safeStorageSet('local_folder_notes_map', JSON.stringify(S.folderNotesMap));
+    }
   } catch {
     try {
       S.annCounts = JSON.parse(safeStorageGet('local_ann_counts', '{}') || '{}');
     } catch {}
     try {
       S.digestMap = JSON.parse(safeStorageGet('local_digest_map', '{}') || '{}');
+    } catch {}
+    try {
+      S.folderNotesMap = JSON.parse(safeStorageGet('local_folder_notes_map', '{}') || '{}');
     } catch {}
   }
 }
@@ -350,7 +435,7 @@ export async function dbCreateFolder(subject_id, name, folder_type = 'custom', p
   // Save snapshot immediately so reload / dbLoad doesn't lose it
   try {
     const snap = JSON.parse(safeStorageGet('local_lib_snapshot', '{}') || '{}');
-    snap.folders = S.folders;
+    snap.folders = _stripFolderNotesForSnapshot(S.folders);
     safeStorageSet('local_lib_snapshot', JSON.stringify(snap));
   } catch {}
 
@@ -383,12 +468,58 @@ export async function dbReorderFolder(id, sort_order) {
   broadcastSync({ type: 'LIBRARY_CHANGED' });
 }
 
+const _folderNotesWriteGen = new Map();
+
+export async function dbLoadFolderNotes(folderId, { onlyIfUnloaded = false } = {}) {
+  if (!folderId) return '';
+  const initialFold = (S.folders || []).find(f => f.id === folderId);
+  if (onlyIfUnloaded && initialFold && initialFold.notes !== undefined) {
+    return initialFold.notes || '';
+  }
+  const startGen = _folderNotesWriteGen.get(folderId) || 0;
+  try {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) throw new Error('OFFLINE');
+    const { data, error } = await db.from('folders').select('notes').eq('id', folderId).maybeSingle();
+    if (error) throw error;
+    const notes = data?.notes ?? '';
+    const fold = (S.folders || []).find(f => f.id === folderId);
+    const currentGen = _folderNotesWriteGen.get(folderId) || 0;
+    if ((onlyIfUnloaded && fold && fold.notes !== undefined) || currentGen !== startGen) {
+      if (fold && fold.notes !== undefined) return fold.notes || '';
+      return safeStorageGet('local_folder_notes_' + folderId, '') || '';
+    }
+    if (fold) fold.notes = notes;
+    if (!S.folderNotesMap) S.folderNotesMap = {};
+    if (_hasMeaningfulDigest(notes)) {
+      S.folderNotesMap[folderId] = true;
+    } else {
+      delete S.folderNotesMap[folderId];
+    }
+    safeStorageSet('local_folder_notes_map', JSON.stringify(S.folderNotesMap));
+    safeStorageSet('local_folder_notes_' + folderId, notes);
+    return notes;
+  } catch {
+    const fold = (S.folders || []).find(f => f.id === folderId);
+    const local = safeStorageGet('local_folder_notes_' + folderId, '') || '';
+    if (fold && fold.notes !== undefined) return fold.notes || '';
+    return local;
+  }
+}
+
 export async function dbUpdateFolderNotes(id, notes) {
+  _folderNotesWriteGen.set(id, (_folderNotesWriteGen.get(id) || 0) + 1);
   safeStorageSet('local_folder_notes_' + id, notes ?? '');
   await safeDbWrite(db, 'folders', 'update', { notes }, { id });
   const fold = S.folders.find(f => f.id === id);
   if (fold) fold.notes = notes;
-  broadcastSync({ type: 'LIBRARY_CHANGED' });
+  if (!S.folderNotesMap) S.folderNotesMap = {};
+  if (_hasMeaningfulDigest(notes)) {
+    S.folderNotesMap[id] = true;
+  } else {
+    delete S.folderNotesMap[id];
+  }
+  safeStorageSet('local_folder_notes_map', JSON.stringify(S.folderNotesMap));
+  broadcastSync({ type: 'FOLDER_NOTES_CHANGED', folderId: id });
 }
 
 export async function dbDelFolder(id) {
@@ -419,6 +550,18 @@ export async function dbDelFolder(id) {
 
   S.pdfs    = S.pdfs.filter(p => !allFoldIds.includes(p.folder_id));
   S.folders = S.folders.filter(f => !allFoldIds.includes(f.id));
+  if (S.folderNotesMap) {
+    let mapChanged = false;
+    for (const fid of allFoldIds) {
+      if (S.folderNotesMap[fid]) {
+        delete S.folderNotesMap[fid];
+        mapChanged = true;
+      }
+    }
+    if (mapChanged) {
+      safeStorageSet('local_folder_notes_map', JSON.stringify(S.folderNotesMap));
+    }
+  }
   broadcastSync({ type: 'LIBRARY_CHANGED' });
   scheduleDriveOrganize(600);
 }
@@ -975,6 +1118,68 @@ export async function dbFetchCloudNotepadRaw(pdf_id) {
       return { ok: true, exists: !!fb.data, content: fb.data?.content || '', digest: '', digestKnown: false };
     }
     return { ok: true, exists: !!data, content: data?.content || '', digest: data?.digest || '', digestKnown: true };
+  } catch (err) {
+    return { ok: false, error: err?.message || String(err) };
+  }
+}
+
+// ── Fetch lightweight SHA-256 + length hashes for pdf_notes rows via RPC ──
+// Accepts a single pdfId string or an array of pdfIds; resolves linked_pdf_id aliases.
+// Returns { ok: true, rows: Map<pdfId, { exists, content_len, content_sha256, digest_len, digest_sha256, updated_at }> }
+// or { ok: false, error }.
+export async function dbFetchCloudNotepadHashes(pdfIds) {
+  const inputList = Array.isArray(pdfIds) ? pdfIds : (pdfIds ? [pdfIds] : []);
+  const cleanInputs = [...new Set(inputList.filter(id => typeof id === 'string' && id.trim()).map(id => id.trim()))];
+  if (!cleanInputs.length) {
+    return { ok: true, rows: new Map() };
+  }
+
+  const queryIdsSet = new Set();
+  const aliasToCanonical = new Map();
+  for (const id of cleanInputs) {
+    const pdf = S.pdfs?.find(p => p.id === id);
+    const canonical = pdf?.linked_pdf_id || id;
+    queryIdsSet.add(canonical);
+    aliasToCanonical.set(id, canonical);
+    if (canonical !== id) {
+      queryIdsSet.add(id);
+    }
+  }
+
+  const allQueryIds = [...queryIdsSet];
+  try {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) throw new Error('OFFLINE');
+    const rows = new Map();
+    const CHUNK = 500;
+    for (let i = 0; i < allQueryIds.length; i += CHUNK) {
+      const p_pdf_ids = allQueryIds.slice(i, i + CHUNK);
+      const { data, error } = await db.rpc('get_pdf_note_hashes', { p_pdf_ids });
+      if (error) {
+        return { ok: false, error: error.message || String(error) };
+      }
+      if (Array.isArray(data)) {
+        for (const r of data) {
+          if (!r || !r.pdf_id) continue;
+          rows.set(r.pdf_id, {
+            exists: true,
+            content_len: Number(r.content_len ?? 0),
+            content_sha256: r.content_sha256 || '',
+            digest_len: Number(r.digest_len ?? 0),
+            digest_sha256: r.digest_sha256 || '',
+            updated_at: r.updated_at || null,
+          });
+        }
+      }
+    }
+    for (const [origId, canonical] of aliasToCanonical.entries()) {
+      if (canonical !== origId && !rows.has(canonical) && rows.has(origId)) {
+        rows.set(canonical, rows.get(origId));
+      }
+      if (canonical !== origId && !rows.has(origId) && rows.has(canonical)) {
+        rows.set(origId, rows.get(canonical));
+      }
+    }
+    return { ok: true, rows };
   } catch (err) {
     return { ok: false, error: err?.message || String(err) };
   }

@@ -93,6 +93,9 @@ export const S = {
 
   // Case Digest presence cache: pdf_id → boolean
   digestMap: {},
+
+  // Folder notes presence cache: folder_id → boolean
+  folderNotesMap: {},
   
   // Toolbar links
   links: [],

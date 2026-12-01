@@ -221,9 +221,9 @@ export function collectFolderSubtree(foldersOrFolder) {
 }
 
 // ── Internal batch downloader for a set of PDF IDs (or all PDFs when targetPdfIds is null) ──
-async function _downloadNotesBatch(targetPdfIds = null, onProgress = null) {
-  // 1. Refresh library structure if online
-  await dbLoad(1).catch(() => {});
+async function _downloadNotesBatch(targetPdfIds = null, onProgress = null, targetFolderIds = null) {
+  // 1. Refresh library structure if online (include folder notes only for full offline batch)
+  await dbLoad(1, { includeFolderNotes: !targetPdfIds }).catch(() => {});
 
   const allPdfs = S.pdfs || [];
   const pdfSubset = targetPdfIds
@@ -240,6 +240,37 @@ async function _downloadNotesBatch(targetPdfIds = null, onProgress = null) {
 
   if (onProgress) onProgress('Downloading case notes & digests…');
 
+  const CHUNK = 150;
+  // For targeted folder offline downloads, fetch notes for any target folders whose notes aren't loaded yet
+  if (targetPdfIds) {
+    const folderIds = (Array.isArray(targetFolderIds) && targetFolderIds.length)
+      ? [...new Set(targetFolderIds.filter(Boolean))]
+      : [...new Set(pdfSubset.map(p => p.folder_id).filter(Boolean))];
+    const missingNoteIds = folderIds.filter(fid => {
+      const fold = (S.folders || []).find(f => f.id === fid);
+      return fold && fold.notes === undefined;
+    });
+    if (missingNoteIds.length && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+      if (!S.folderNotesMap) S.folderNotesMap = {};
+      for (let i = 0; i < missingNoteIds.length; i += CHUNK) {
+        const slice = missingNoteIds.slice(i, i + CHUNK);
+        try {
+          const { data, error } = await dbFetchAll(() => db.from('folders').select('id, notes').in('id', slice).order('id'));
+          if (!error && Array.isArray(data)) {
+            for (const row of data) {
+              const fold = (S.folders || []).find(f => f.id === row.id);
+              const notes = row.notes ?? '';
+              if (fold) fold.notes = notes;
+              if (_hasMeaningfulDigest(notes)) S.folderNotesMap[row.id] = true;
+              else delete S.folderNotesMap[row.id];
+            }
+          }
+        } catch {}
+      }
+      safeStorageSet('local_folder_notes_map', JSON.stringify(S.folderNotesMap));
+    }
+  }
+
   // Save folder notes into local storage
   for (const fold of (S.folders || [])) {
     if (fold.notes) {
@@ -248,7 +279,6 @@ async function _downloadNotesBatch(targetPdfIds = null, onProgress = null) {
   }
 
   // Helper to fetch in chunks if filtering by IDs, or full table if downloading all
-  const CHUNK = 150;
   async function fetchRows(table, col, selectCols = '*', orderCol = 'id') {
     if (!targetPdfIds) {
       const { data, error } = await dbFetchAll(() => db.from(table).select(selectCols).order(orderCol));
@@ -477,7 +507,7 @@ export async function makeFolderAvailableOffline(foldersOrFolder, onProgress = n
     return null;
   }
 
-  const { folders, pdfs } = collectFolderSubtree(foldersOrFolder);
+  const { folders, folderIds, pdfs } = collectFolderSubtree(foldersOrFolder);
   if (!folders.length) return null;
 
   const label = folders.length === 1 ? `"${folders[0].name}"` : `${folders.length} folders`;
@@ -487,7 +517,7 @@ export async function makeFolderAvailableOffline(foldersOrFolder, onProgress = n
   // 1. Download all notes/digests/highlights for the PDFs in this folder subtree
   const targetPdfIds = new Set(pdfs.map(p => p.id));
   try {
-    await _downloadNotesBatch(targetPdfIds, onProgress);
+    await _downloadNotesBatch(targetPdfIds, onProgress, folderIds);
   } catch (err) {
     console.warn('[Offline] Notes batch download warning:', err);
   }

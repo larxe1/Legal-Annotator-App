@@ -203,6 +203,18 @@ async function loadPrintJobPayload(jobId) {
   return null;
 }
 
+function syncFolderNotesMapFromLocal() {
+  try {
+    const rawMap = safeStorageGet('local_folder_notes_map', null);
+    if (rawMap !== null) {
+      const parsed = JSON.parse(rawMap);
+      if (parsed && typeof parsed === 'object') {
+        S.folderNotesMap = parsed;
+      }
+    }
+  } catch {}
+}
+
 function applyLibrarySnapshot(snap) {
   if (!snap || typeof snap !== 'object') return false;
   let applied = false;
@@ -218,6 +230,7 @@ function applyLibrarySnapshot(snap) {
     S.pdfs = snap.pdfs;
     applied = true;
   }
+  syncFolderNotesMapFromLocal();
   return applied;
 }
 
@@ -457,6 +470,18 @@ export async function checkAndBootPrintStudioApp() {
         if (!_studioController) return;
         if (msg?.type === 'NOTEPAD_CHANGED') {
           _studioController.invalidatePdfCache(msg.pdfId);
+          _studioController.schedulePreview();
+        } else if (msg?.type === 'FOLDER_NOTES_CHANGED') {
+          _studioController.invalidateFolderCache(msg.folderId);
+          if (msg.folderId) {
+            const fold = (S.folders || []).find(f => f.id === msg.folderId);
+            const localVal = safeStorageGet('local_folder_notes_' + msg.folderId, null);
+            if (fold && localVal !== null) {
+              fold.notes = localVal;
+            }
+          }
+          _studioController.syncLiveFolderNotesFromLocal?.();
+          _studioController.renderTree?.();
           _studioController.schedulePreview();
         } else if (msg?.type === 'LIBRARY_CHANGED') {
           _studioController.refreshAll({ quiet: true });
@@ -1076,7 +1101,7 @@ function mountPrintStudioUI(rootEl, { job, modeInfo, isOverlay = false, onClose 
         const fold = folderById.get(folderId);
         if (fold) {
           const rawNotes = fold.notesHtml || fold.notes || safeStorageGet('local_folder_notes_' + fold.id, '') || '';
-          if (hasMeaningfulContent(rawNotes)) {
+          if (S.folderNotesMap?.[fold.id] || hasMeaningfulContent(rawNotes)) {
             printable = true;
           } else {
             for (const sub of (childrenByParent.get(folderId) || [])) {
@@ -1628,6 +1653,7 @@ function mountPrintStudioUI(rootEl, { job, modeInfo, isOverlay = false, onClose 
   }
 
   function syncLiveFolderNotesFromLocal() {
+    syncFolderNotesMapFromLocal();
     for (const f of S.folders) {
       const localVal = safeStorageGet('local_folder_notes_' + f.id, null);
       if (localVal !== null) {
@@ -1887,6 +1913,10 @@ function mountPrintStudioUI(rootEl, { job, modeInfo, isOverlay = false, onClose 
     invalidatePdfCache(pdfId) {
       if (pdfId) state.notesCache.delete(pdfId);
       else state.notesCache.clear();
+    },
+    invalidateFolderCache(folderId) {
+      if (folderId) state.folderNotesCache.delete(folderId);
+      else state.folderNotesCache.clear();
     },
     schedulePreview() {
       schedulePreview(120);

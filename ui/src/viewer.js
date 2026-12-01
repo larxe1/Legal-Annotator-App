@@ -3,7 +3,7 @@
 // ═══════════════════════════════════════════════
 import { S, isPdfArchived } from './state.js';
 import { syncOK, syncSpin, jumpToPage, setIsJumping, isUserScrolling, onScrollIdle, invalidatePageOffsetCache } from './ui.js';
-import { dbLoadAnnotations, dbLoadDrawings, dbLoadBookmarks, dbGetSetting } from './db.js';
+import { dbLoadAnnotations, dbLoadDrawings, dbLoadBookmarks, dbGetSetting, dbLoadFolderNotes } from './db.js';
 import { driveFetchPDF } from './drive.js';
 import { renderColorDots } from './colors.js';
 import { showTablePicker, handlePaste, handleCopy, insertBannerHeader, toggleGrayOut, handleEditorKeyDown, outdentLine, indentLine, buildHighlightDropdown, copyFirstSummaryTable } from './tablepicker.js';
@@ -59,6 +59,7 @@ function buildSpanTransform(angle, scaleX) {
 
 let _currentFolderDocId = null;
 let _folderDocDebounce = null;
+let _folderDocEditGen = 0;
 
 export async function flushFolderDoc() {
   if (_currentFolderDocId) {
@@ -137,10 +138,29 @@ export async function openFolderDoc(fold) {
   }
   const ed = document.getElementById('folder-doc-editor');
   const localNotes = safeStorageGet('local_folder_notes_' + liveFold.id, '') || '';
-  const initialNotes = liveFold.notes || localNotes || '';
-  if (initialNotes && !liveFold.notes) liveFold.notes = initialNotes;
+  const needsRemoteLoad = liveFold.notes === undefined;
+  const initialNotes = (liveFold.notes ?? localNotes) || '';
   ed.innerHTML = initialNotes;
+  const initialHtmlSnapshot = ed.innerHTML;
+  const openEditGen = _folderDocEditGen;
   _currentFolderDocId = liveFold.id;
+
+  if (needsRemoteLoad && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+    const targetFolderId = liveFold.id;
+    dbLoadFolderNotes(targetFolderId, { onlyIfUnloaded: true }).then((remoteNotes) => {
+      if (
+        _currentFolderDocId === targetFolderId &&
+        !_folderDocDebounce &&
+        _folderDocEditGen === openEditGen &&
+        ed.innerHTML === initialHtmlSnapshot
+      ) {
+        const nextHtml = remoteNotes || '';
+        if (ed.innerHTML !== nextHtml) {
+          ed.innerHTML = nextHtml;
+        }
+      }
+    }).catch(() => {});
+  }
 
   // Add listener only once
   if (!ed.dataset.listener) {
@@ -151,6 +171,7 @@ export async function openFolderDoc(fold) {
     });
 
     ed.addEventListener('input', async () => {
+      _folderDocEditGen++;
       const { autosave } = await import('./ui.js');
       autosave('saving');
 

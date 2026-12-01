@@ -1,7 +1,7 @@
 {
-    "version":  "1.28.1",
-    "build":  101,
-    "updatedAt":  "2026-11-26T13:07:43Z",
+    "version":  "1.28.2",
+    "build":  102,
+    "updatedAt":  "2026-12-01T06:42:33Z",
     "downloadUrl":  "https://github.com/larxe1/Legal-Annotator-App/releases/latest/download/Legal-Annotator.exe",
-    "notes":  "Fix Syllabus Auto-Import login race that caused persistent email sign-out and WebView2 black-screen crash when signing in."
+    "notes":  "Reduce Supabase egress with RPC badge counts, lazy folder notes, SHA-256 note verification, 24h fingerprinted Drive backups, incremental realtime sync, and OCR cache caps."
 }

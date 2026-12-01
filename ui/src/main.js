@@ -218,9 +218,16 @@ async function init() {
     flushCurrentReadingPosition();
   };
 
+  const READ_POS_CHECK_COOLDOWN_MS = 30_000;
+  const _readPosLastChecked = new Map();
+
   const _checkCloudReadingPos = async () => {
     if (!S.curPDF || !S.curPage) return;
     const trueId = S.curPDF.linked_pdf_id || S.curPDF.id;
+    const now = Date.now();
+    const lastChecked = _readPosLastChecked.get(trueId) || 0;
+    if (now - lastChecked < READ_POS_CHECK_COOLDOWN_MS) return;
+    _readPosLastChecked.set(trueId, now);
     try {
       const { parseReadPosPayload, scrollToPageAndRatio } = await import('./ui.js');
       const localRaw = safeStorageGet('read_pos_meta_' + trueId) || safeStorageGet('bookmark_' + trueId);
