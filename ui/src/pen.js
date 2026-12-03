@@ -675,6 +675,7 @@ function handleTap(st) {
   const x = st.x0 - wr.left, y = st.y0 - wr.top;
   const hit = getAnnotationsForPage(st.pn).filter(a =>
     (a.rects || []).some(r => {
+      if (!r || (Number(r?.p) || Number(a.page)) !== st.pn) return false;
       const pr = rectToPx(r, pg.wrap);
       return x >= pr.x - 2 && x <= pr.x + pr.w + 2 && y >= pr.y - 2 && y <= pr.y + pr.h + 2;
     })).pop();

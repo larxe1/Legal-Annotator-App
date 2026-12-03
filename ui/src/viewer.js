@@ -1760,6 +1760,125 @@ function _normRectOverlapMatch(a, b) {
   return false;
 }
 
+export function mergeLineRects(rawRects) {
+  if (!Array.isArray(rawRects) || !rawRects.length) return [];
+  const rects = rawRects
+    .filter(r => r && r.w > 0 && r.h > 0)
+    .map(r => ({ x: r.x, y: r.y, w: r.w, h: r.h }));
+  if (!rects.length) return [];
+
+  rects.sort((a, b) => {
+    const over = Math.max(0, Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y));
+    return over > Math.min(a.h, b.h) * 0.5 ? a.x - b.x : a.y - b.y;
+  });
+
+  const merged = [rects[0]];
+  for (let i = 1; i < rects.length; i++) {
+    const curr = rects[i];
+    const prev = merged[merged.length - 1];
+
+    const over = Math.max(0, Math.min(prev.y + prev.h, curr.y + curr.h) - Math.max(prev.y, curr.y));
+    const maxGap = Math.max(32, Math.min(prev.h, curr.h) * 2.2);
+    // Must share >50% vertical height (same line) and be horizontally adjacent
+    if (over > Math.min(prev.h, curr.h) * 0.5 && curr.x >= prev.x - 4 && curr.x <= prev.x + prev.w + maxGap) {
+      const right = Math.max(prev.x + prev.w, curr.x + curr.w);
+      const bottom = Math.max(prev.y + prev.h, curr.y + curr.h);
+      prev.x = Math.min(prev.x, curr.x);
+      prev.y = Math.min(prev.y, curr.y);
+      prev.w = right - prev.x;
+      prev.h = bottom - prev.y;
+    } else {
+      merged.push(curr);
+    }
+  }
+  return merged;
+}
+
+export function collectRangeRectsForPage(range, txtLayer, wr, pageNum, includePage = false) {
+  if (!range || !wr || !(wr.width > 0 && wr.height > 0)) return [];
+
+  const maxAllowedH = wr.height * 0.35;
+  const rawRects = [];
+  const pushClamped = (cr) => {
+    if (!cr) return;
+    const left = Math.max(cr.left, wr.left);
+    const right = Math.min(cr.right, wr.right);
+    const top = Math.max(cr.top, wr.top);
+    const bottom = Math.min(cr.bottom, wr.bottom);
+    const clampedW = right - left;
+    const clampedH = bottom - top;
+    if (clampedW <= 1 || clampedH <= 1) return;
+    if (clampedH > maxAllowedH) return;
+    rawRects.push({
+      x: left - wr.left,
+      y: top - wr.top,
+      w: clampedW,
+      h: clampedH,
+    });
+  };
+
+  const spans = txtLayer ? Array.from(txtLayer.querySelectorAll('span')) : [];
+  if (spans.length > 0) {
+    const START_TO_START = typeof Range !== 'undefined' ? Range.START_TO_START : 0;
+    const END_TO_END = typeof Range !== 'undefined' ? Range.END_TO_END : 2;
+    for (const span of spans) {
+      let intersects = false;
+      try {
+        intersects = range.intersectsNode(span);
+      } catch {
+        intersects = false;
+      }
+      if (!intersects) continue;
+
+      const spanRange = document.createRange();
+      spanRange.selectNodeContents(span);
+      try {
+        if (range.compareBoundaryPoints(START_TO_START, spanRange) > 0) {
+          spanRange.setStart(range.startContainer, range.startOffset);
+        }
+        if (range.compareBoundaryPoints(END_TO_END, spanRange) < 0) {
+          spanRange.setEnd(range.endContainer, range.endOffset);
+        }
+      } catch {
+        continue;
+      }
+      if (spanRange.collapsed) continue;
+
+      let crs = Array.from(spanRange.getClientRects?.() || []).filter(r => r && r.width > 0 && r.height > 0);
+      if (!crs.length) {
+        const br = spanRange.getBoundingClientRect?.();
+        if (br && br.width > 0 && br.height > 0) crs = [br];
+      }
+      for (const cr of crs) {
+        pushClamped(cr);
+      }
+    }
+  } else {
+    const crs = Array.from(range.getClientRects?.() || []);
+    for (const cr of crs) {
+      pushClamped(cr);
+    }
+  }
+
+  const merged = mergeLineRects(rawRects);
+  if (!merged.length) return [];
+
+  const pNum = Number(pageNum);
+  return merged.map(r => {
+    const nr = {
+      x: r.x / wr.width,
+      y: r.y / wr.height,
+      w: r.w / wr.width,
+      h: r.h / wr.height,
+      n: 1,
+    };
+    if (includePage && Number.isFinite(pNum) && pNum > 0) {
+      nr.p = pNum;
+    }
+    return nr;
+  });
+}
+
 export async function findOverlappingAnnotationsForRange(range) {
   if (!range || range.collapsed || !Array.isArray(S.annotations) || !S.annotations.length || !S.pages) {
     return [];
@@ -1773,7 +1892,7 @@ export async function findOverlappingAnnotationsForRange(range) {
     if (!pg?.rendered || !pg?.txtLayer || !pg?.wrap) continue;
     let intersects = false;
     try {
-      intersects = range.intersectsNode(pg.txtLayer) || (!pg.txtLayerPopulated && range.intersectsNode(pg.wrap));
+      intersects = range.intersectsNode(pg.txtLayer) || range.intersectsNode(pg.wrap);
     } catch {
       intersects = false;
     }
@@ -1785,6 +1904,7 @@ export async function findOverlappingAnnotationsForRange(range) {
     const wr = pg.wrap.getBoundingClientRect();
     if (!(wr.width > 0 && wr.height > 0)) continue;
 
+    const maxAllowedH = wr.height * 0.35;
     const selNormRects = [];
     for (const cr of clientRects) {
       const left = Math.max(cr.left, wr.left);
@@ -1792,6 +1912,7 @@ export async function findOverlappingAnnotationsForRange(range) {
       const top = Math.max(cr.top, wr.top);
       const bottom = Math.min(cr.bottom, wr.bottom);
       if (right - left <= 1 || bottom - top <= 1) continue;
+      if (bottom - top > maxAllowedH) continue;
       selNormRects.push({
         x: (left - wr.left) / wr.width,
         y: (top - wr.top) / wr.height,
@@ -1806,7 +1927,7 @@ export async function findOverlappingAnnotationsForRange(range) {
 
   if (!pageSelections.length) return [];
 
-  const { rectToPx, compareAnnotationsReadingOrder, getAnnotationsForPage } = await import('./annotate.js');
+  const { rectToPx, compareAnnotationsReadingOrder, getAnnotationsForPage, getRectPage } = await import('./annotate.js');
   const seenIds = new Set();
   const matchedAnns = [];
 
@@ -1817,10 +1938,10 @@ export async function findOverlappingAnnotationsForRange(range) {
 
     const pageAnns = getAnnotationsForPage(pNum);
     for (const ann of pageAnns) {
-      if (ann.page !== pNum || seenIds.has(ann.id)) continue;
+      if (seenIds.has(ann.id)) continue;
       const annNormRects = [];
       for (const r of (ann.rects || [])) {
-        if (!r) continue;
+        if (!r || getRectPage(r, ann.page) !== pNum) continue;
         if (r.n === 1) {
           const nr = { x: Number(r.x) || 0, y: Number(r.y) || 0, w: Number(r.w) || 0, h: Number(r.h) || 0 };
           if (nr.w > 0 && nr.h > 0) annNormRects.push(nr);
@@ -1865,7 +1986,7 @@ function _handleCanvasScrollTextUp(evt) {
   onTextUp(startPage, evt);
 }
 
-async function onTextUp(pageNum, evt = null) {
+export async function onTextUp(pageNum, evt = null) {
   if (S.mode !== 'text') return;
   if (evt?.target?.closest?.('#sel-menu, #mass-tag-popover')) return;
   if (evt) {
@@ -1882,38 +2003,95 @@ async function onTextUp(pageNum, evt = null) {
   if (pageNum && S.pages?.[pageNum]?.rendered && !S.pages[pageNum].txtLayerPopulated) {
     await ensurePageTextLayer(pageNum);
   }
-  const intersectingPages = [];
+
+  const intersectingSet = new Set();
   for (const [k, pState] of Object.entries(S.pages || {})) {
-    if (!pState?.rendered || !pState?.txtLayer) continue;
+    if (!pState?.rendered || !pState?.wrap) continue;
     const pNum = parseInt(k, 10);
+    if (!Number.isFinite(pNum) || pNum <= 0) continue;
     try {
-      const hitsLayer = range.intersectsNode(pState.txtLayer);
-      const hitsWrap = !hitsLayer && !pState.txtLayerPopulated && pState.wrap && range.intersectsNode(pState.wrap);
+      const hitsLayer = pState.txtLayer && range.intersectsNode(pState.txtLayer);
+      const hitsWrap = !hitsLayer && range.intersectsNode(pState.wrap);
       if (hitsLayer || hitsWrap) {
-        if (!pState.txtLayerPopulated) await ensurePageTextLayer(pNum);
-        intersectingPages.push(pNum);
+        intersectingSet.add(pNum);
       }
     } catch {}
   }
-  intersectingPages.sort((a, b) => a - b);
 
-  const startPage = _getPageNumFromNode(range.startContainer) ?? intersectingPages[0] ?? pageNum ?? null;
-  const endPage = _getPageNumFromNode(range.endContainer) ?? intersectingPages[intersectingPages.length - 1] ?? startPage;
-  const isCrossPage = (startPage != null && endPage != null && startPage !== endPage) || intersectingPages.length > 1;
+  const startNodePage = _getPageNumFromNode(range.startContainer);
+  const endNodePage = _getPageNumFromNode(range.endContainer);
+  if (startNodePage && endNodePage) {
+    const lo = Math.min(startNodePage, endNodePage);
+    const hi = Math.max(startNodePage, endNodePage);
+    for (let p = lo; p <= hi; p++) {
+      const pState = S.pages?.[p];
+      if (!pState?.rendered || !pState?.wrap) continue;
+      try {
+        if (range.intersectsNode(pState.wrap) || (pState.txtLayer && range.intersectsNode(pState.txtLayer))) {
+          intersectingSet.add(p);
+        }
+      } catch {}
+    }
+  }
 
-  if (isCrossPage) {
-    const overlappingAnnIds = await findOverlappingAnnotationsForRange(range);
-    if (S.mode !== 'text' || !overlappingAnnIds.length) return;
+  if (!intersectingSet.size) {
+    const fallbackPage = startNodePage ?? pageNum ?? null;
+    if (fallbackPage && S.pages?.[fallbackPage]?.rendered && S.pages[fallbackPage]?.wrap) {
+      intersectingSet.add(fallbackPage);
+    }
+  }
 
-    const lastClient = clientRects[clientRects.length - 1];
-    const mx = Math.min(Math.max(10, lastClient.right), window.innerWidth - 170);
-    const my = Math.min(Math.max(10, lastClient.bottom + 6), window.innerHeight - 60);
+  const intersectingPages = Array.from(intersectingSet).sort((a, b) => a - b);
+  for (const pNum of intersectingPages) {
+    if (S.pages?.[pNum]?.rendered && !S.pages[pNum].txtLayerPopulated) {
+      await ensurePageTextLayer(pNum);
+    }
+  }
+
+  const pageResults = [];
+  for (const pNum of intersectingPages) {
+    const pg = S.pages?.[pNum];
+    if (!pg || !pg.wrap) continue;
+    const wr = pg.wrap.getBoundingClientRect();
+    if (!(wr.width > 0 && wr.height > 0)) continue;
+    const pageRects = collectRangeRectsForPage(range, pg.txtLayer, wr, pNum, false);
+    if (!pageRects.length) continue;
+    const pageText = extractRangeTextWithSpacing(range, pg.txtLayer);
+    pageResults.push({ pageNum: pNum, wr, rects: pageRects, text: pageText });
+  }
+
+  const overlappingAnnIds = await findOverlappingAnnotationsForRange(range);
+  if (S.mode !== 'text') return;
+
+  if (pageResults.length > 0) {
+    const isMultiPage = pageResults.length > 1;
+    const allNormRects = [];
+    for (const res of pageResults) {
+      for (const r of res.rects) {
+        allNormRects.push(isMultiPage ? { ...r, p: res.pageNum } : r);
+      }
+    }
+    const joinedText = pageResults.map(r => r.text).filter(Boolean).join(' ').trim();
+    const text = joinedText || rawSelText;
+
+    const lastPageRes = pageResults[pageResults.length - 1];
+    const lastRect = lastPageRes.rects[lastPageRes.rects.length - 1];
+    const lastRight = lastPageRes.wr.left + (lastRect.x + lastRect.w) * lastPageRes.wr.width;
+    const lastBottom = lastPageRes.wr.top + (lastRect.y + lastRect.h) * lastPageRes.wr.height;
+    const mx = Math.min(Math.max(10, lastRight), window.innerWidth - 170);
+    const my = Math.min(Math.max(10, lastBottom + 6), window.innerHeight - 60);
 
     const confirmBtn = document.getElementById('sel-confirm');
-    if (confirmBtn) confirmBtn.style.display = 'none';
+    if (confirmBtn) confirmBtn.style.display = '';
 
     S.pendingEditorSel = null;
-    S.pendingSel = { pageNum: startPage, rects: [], text: rawSelText, overlappingAnnIds, multiPage: true };
+    S.pendingSel = {
+      pageNum: pageResults[0].pageNum,
+      rects: allNormRects,
+      text,
+      overlappingAnnIds,
+      multiPage: isMultiPage,
+    };
 
     const m = document.getElementById('sel-menu');
     if (m) {
@@ -1926,70 +2104,33 @@ async function onTextUp(pageNum, evt = null) {
     return;
   }
 
-  const targetPage = startPage ?? pageNum;
-  const pg = S.pages[targetPage];
-  if (!pg || !pg.wrap) return;
-  if (!pg.txtLayerPopulated) {
-    await ensurePageTextLayer(targetPage);
-  }
+  if (overlappingAnnIds.length > 0) {
+    const lastClient = clientRects[clientRects.length - 1];
+    const mx = Math.min(Math.max(10, lastClient.right), window.innerWidth - 170);
+    const my = Math.min(Math.max(10, lastClient.bottom + 6), window.innerHeight - 60);
 
-  const text = extractRangeTextWithSpacing(range, pg.txtLayer) || rawSelText;
-  const wr   = pg.wrap.getBoundingClientRect();
-  let rects  = clientRects
-    .map(r => ({ x: r.left - wr.left, y: r.top - wr.top, w: r.width, h: r.height }));
+    const confirmBtn = document.getElementById('sel-confirm');
+    if (confirmBtn) confirmBtn.style.display = 'none';
 
-  if (!rects.length) return;
+    const startPage = startNodePage ?? intersectingPages[0] ?? pageNum ?? null;
+    S.pendingEditorSel = null;
+    S.pendingSel = {
+      pageNum: startPage,
+      rects: [],
+      text: rawSelText,
+      overlappingAnnIds,
+      multiPage: (intersectingPages.length > 1) || (startNodePage != null && endNodePage != null && startNodePage !== endNodePage),
+    };
 
-  // Merge rects on the same line to create continuous highlights and fix gaps
-  rects.sort((a, b) => {
-    const over = Math.max(0, Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y));
-    return over > Math.min(a.h, b.h) * 0.5 ? a.x - b.x : a.y - b.y;
-  });
-  const merged = [rects[0]];
-  for (let i = 1; i < rects.length; i++) {
-    const curr = rects[i];
-    const prev = merged[merged.length - 1];
-
-    const over = Math.max(0, Math.min(prev.y + prev.h, curr.y + curr.h) - Math.max(prev.y, curr.y));
-    const maxGap = Math.max(32, Math.min(prev.h, curr.h) * 2.2);
-    // Must share >50% vertical height (same line) and be horizontally adjacent
-    if (over > Math.min(prev.h, curr.h) * 0.5 && curr.x >= prev.x - 4 && curr.x <= prev.x + prev.w + maxGap) {
-      const right = Math.max(prev.x + prev.w, curr.x + curr.w);
-      const bottom = Math.max(prev.y + prev.h, curr.y + curr.h);
-      prev.x = Math.min(prev.x, curr.x);
-      prev.y = Math.min(prev.y, curr.y);
-      prev.w = right - prev.x;
-      prev.h = bottom - prev.y;
-    } else {
-      merged.push(curr);
+    const m = document.getElementById('sel-menu');
+    if (m) {
+      m.style.left = mx + 'px';
+      m.style.top  = my + 'px';
+      m.classList.add('open');
     }
+    const { updateSelMenuMassTagButton } = await import('./tags.js');
+    updateSelMenuMassTagButton?.(overlappingAnnIds);
   }
-  rects = merged;
-
-  const last = rects[rects.length - 1];
-  const mx = Math.min(Math.max(10, wr.left + last.x + last.w), window.innerWidth - 170);
-  const my = Math.min(Math.max(10, wr.top  + last.y + last.h + 6), window.innerHeight - 60);
-  const normRects = (wr.width > 0 && wr.height > 0)
-    ? rects.map(r => ({ x: r.x / wr.width, y: r.y / wr.height, w: r.w / wr.width, h: r.h / wr.height, n: 1 }))
-    : rects;
-
-  const overlappingAnnIds = await findOverlappingAnnotationsForRange(range);
-  if (S.mode !== 'text') return;
-
-  const confirmBtn = document.getElementById('sel-confirm');
-  if (confirmBtn) confirmBtn.style.display = '';
-
-  S.pendingEditorSel = null;
-  S.pendingSel = { pageNum: targetPage, rects: normRects, text, overlappingAnnIds, multiPage: false };
-
-  const m = document.getElementById('sel-menu');
-  if (m) {
-    m.style.left = mx + 'px';
-    m.style.top  = my + 'px';
-    m.classList.add('open');
-  }
-  const { updateSelMenuMassTagButton } = await import('./tags.js');
-  updateSelMenuMassTagButton?.(overlappingAnnIds);
 }
 
 // ── Box drag ──

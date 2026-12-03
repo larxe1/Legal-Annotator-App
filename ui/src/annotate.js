@@ -133,6 +133,163 @@ function hexToRgba(hex, alpha) {
   return `rgba(${r}, ${g}, ${b}, ${alpha})`;
 }
 
+function _clamp(v, min, max) {
+  return Math.min(max, Math.max(min, v));
+}
+
+function _hexToHsl(hex) {
+  const r = parseInt(hex.slice(1, 3), 16) / 255;
+  const g = parseInt(hex.slice(3, 5), 16) / 255;
+  const b = parseInt(hex.slice(5, 7), 16) / 255;
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  const d = max - min;
+  const l = (max + min) / 2;
+  let h = 0;
+  let s = 0;
+  if (d !== 0) {
+    s = d / (1 - Math.abs(2 * l - 1));
+    switch (max) {
+      case r: h = ((g - b) / d) % 6; break;
+      case g: h = (b - r) / d + 2; break;
+      case b: h = (r - g) / d + 4; break;
+    }
+    h = (h * 60 + 360) % 360;
+  }
+  return { h, s, l };
+}
+
+function _hslToHex(h, s, l) {
+  const c = (1 - Math.abs(2 * l - 1)) * s;
+  const hh = (((h % 360) + 360) % 360) / 60;
+  const x = c * (1 - Math.abs((hh % 2) - 1));
+  let r1 = 0, g1 = 0, b1 = 0;
+  if (hh < 1)      { r1 = c; g1 = x; b1 = 0; }
+  else if (hh < 2) { r1 = x; g1 = c; b1 = 0; }
+  else if (hh < 3) { r1 = 0; g1 = c; b1 = x; }
+  else if (hh < 4) { r1 = 0; g1 = x; b1 = c; }
+  else if (hh < 5) { r1 = x; g1 = 0; b1 = c; }
+  else             { r1 = c; g1 = 0; b1 = x; }
+  const m = l - c / 2;
+  const toHex = v => Math.round(_clamp((v + m) * 255, 0, 255)).toString(16).padStart(2, '0');
+  return `#${toHex(r1)}${toHex(g1)}${toHex(b1)}`;
+}
+
+/**
+ * Compute an alternating A/B tone for adjacent same-color highlights.
+ */
+export function computeAlternatingTone(hex, isAlt) {
+  const base = normalizeHexColor(hex) || '#c9a84c';
+  if (!isAlt) return base;
+  let { h, s, l } = _hexToHsl(base);
+  if (s < 0.08) {
+    l = _clamp(l > 0.72 ? l - 0.10 : l + 0.10, 0, 1);
+  } else {
+    h = ((h + (h >= 30 && h <= 170 ? -16 : 16)) % 360 + 360) % 360;
+    s = _clamp(s + 0.06, 0.18, 0.85);
+    l = l > 0.65 ? _clamp(l - 0.07, 0.36, 0.78) : _clamp(l + 0.08, 0.36, 0.78);
+  }
+  return _hslToHex(h, s, l);
+}
+
+// ── Multi-page rect helpers ──
+export function getRectPage(r, fallbackPage) {
+  const rp = Number(r?.p);
+  if (Number.isFinite(rp) && rp > 0) return rp;
+  const fp = Number(fallbackPage);
+  if (Number.isFinite(fp) && fp > 0) return fp;
+  return 0;
+}
+
+export function getAnnotationPages(ann) {
+  const pages = new Set();
+  const fallback = Number(ann?.page) || 0;
+  if (Array.isArray(ann?.rects)) {
+    for (const r of ann.rects) {
+      if (!r) continue;
+      const p = getRectPage(r, fallback);
+      if (p > 0) pages.add(p);
+    }
+  }
+  if (!pages.size && fallback > 0) {
+    pages.add(fallback);
+  }
+  return Array.from(pages).sort((a, b) => a - b);
+}
+
+export function getAnnotationRectsForPage(ann, pageNum) {
+  const target = Number(pageNum);
+  if (!Array.isArray(ann?.rects) || !Number.isFinite(target) || target <= 0) return [];
+  return ann.rects.filter(r => r && getRectPage(r, ann.page) === target);
+}
+
+// ── Quick Highlight Style Toggle ('soft' | 'underline' | 'marker') ──
+const HL_STYLE_LS_KEY = 'la_highlight_style_v1';
+const HL_STYLE_ORDER = ['soft', 'underline', 'marker'];
+const HL_STYLE_META = {
+  soft: {
+    label: 'Soft',
+    title: 'Highlight style: Soft + Underline (click to switch)',
+    ariaLabel: 'Highlight style: Soft + Underline',
+  },
+  underline: {
+    label: 'Line',
+    title: 'Highlight style: Underline Only (click to switch)',
+    ariaLabel: 'Highlight style: Underline Only',
+  },
+  marker: {
+    label: 'Marker',
+    title: 'Highlight style: Classic Marker (click to switch)',
+    ariaLabel: 'Highlight style: Classic Marker',
+  },
+};
+
+export function getHighlightStyle() {
+  const raw = safeStorageGet(HL_STYLE_LS_KEY, 'soft');
+  return HL_STYLE_ORDER.includes(raw) ? raw : 'soft';
+}
+
+export function setHighlightStyle(style) {
+  const next = HL_STYLE_ORDER.includes(style) ? style : 'soft';
+  safeStorageSet(HL_STYLE_LS_KEY, next);
+  if (typeof document !== 'undefined') {
+    if (document.documentElement) {
+      document.documentElement.dataset.hlStyle = next;
+    }
+    const btn = document.getElementById('btn-hl-style');
+    if (btn) {
+      const meta = HL_STYLE_META[next];
+      btn.dataset.hlStyle = next;
+      btn.title = meta.title;
+      btn.setAttribute('aria-label', meta.ariaLabel);
+      const labelEl = btn.querySelector('.hl-style-btn__label');
+      if (labelEl) labelEl.textContent = meta.label;
+    }
+  }
+  return next;
+}
+
+export function cycleHighlightStyle() {
+  const curAttr = typeof document !== 'undefined' ? document.documentElement?.dataset?.hlStyle : null;
+  const cur = HL_STYLE_ORDER.includes(curAttr) ? curAttr : getHighlightStyle();
+  const nextIdx = (HL_STYLE_ORDER.indexOf(cur) + 1) % HL_STYLE_ORDER.length;
+  return setHighlightStyle(HL_STYLE_ORDER[nextIdx]);
+}
+
+export function initHighlightStyle() {
+  const style = setHighlightStyle(getHighlightStyle());
+  if (typeof document !== 'undefined') {
+    const btn = document.getElementById('btn-hl-style');
+    if (btn && btn.dataset.hlStyleBound !== '1') {
+      btn.dataset.hlStyleBound = '1';
+      btn.addEventListener('click', () => {
+        cycleHighlightStyle();
+      });
+    }
+  }
+  return style;
+}
+
 /**
  * Convert a stored highlight rect (normalized [0..1] when r.n === 1, or legacy px at 1.5 scale)
  * into CSS pixel coordinates { x, y, w, h } for the page's current rendered size.
@@ -219,10 +376,10 @@ function _compareNormReadingOrder(pageA, rA, idA, pageB, rB, idB) {
 export function compareAnnotationsReadingOrder(a, b) {
   return _compareNormReadingOrder(
     Number(a?.page) || 0,
-    rectToNorm(a?.rects?.[0], a?.page),
+    rectToNorm(a?.rects?.[0], getRectPage(a?.rects?.[0], a?.page)),
     String(a?.id ?? ''),
     Number(b?.page) || 0,
-    rectToNorm(b?.rects?.[0], b?.page),
+    rectToNorm(b?.rects?.[0], getRectPage(b?.rects?.[0], b?.page)),
     String(b?.id ?? '')
   );
 }
@@ -242,6 +399,7 @@ export function getReadingOrderAnnotations(anns = S.annotations) {
 // ── Fast Page & ID Annotation Index ──
 let _annsByPage = new Map();
 let _annById = new Map();
+let _annAltToneMap = new Map();
 let _indexedAnnsRef = null;
 let _indexedAnnsLen = -1;
 let _orderedAnnotations = null;
@@ -253,6 +411,7 @@ export function invalidateAnnotationPageIndex() {
   _orderedAnnotations = null;
   _annsByPage.clear();
   _annById.clear();
+  _annAltToneMap.clear();
   _tooltipHtmlCache.clear();
 }
 
@@ -261,26 +420,43 @@ function _ensureAnnotationIndex() {
   if (anns !== _indexedAnnsRef || anns.length !== _indexedAnnsLen || !_orderedAnnotations) {
     _annsByPage = new Map();
     _annById = new Map();
+    _annAltToneMap = new Map();
     const sortable = [];
     for (const ann of anns) {
       if (!ann) continue;
-      const p = Number(ann.page) || 0;
-      let list = _annsByPage.get(p);
-      if (!list) {
-        list = [];
-        _annsByPage.set(p, list);
+      const pages = getAnnotationPages(ann);
+      const indexPages = pages.length ? pages : [Number(ann.page) || 0];
+      for (const p of indexPages) {
+        let list = _annsByPage.get(p);
+        if (!list) {
+          list = [];
+          _annsByPage.set(p, list);
+        }
+        list.push(ann);
       }
-      list.push(ann);
       if (ann.id != null) _annById.set(String(ann.id), ann);
+      const firstRect = ann.rects?.[0];
+      const sortPage = Number(ann.page) || pages[0] || 0;
       sortable.push({
         ann,
-        page: p,
-        norm: rectToNorm(ann.rects?.[0], ann.page),
+        page: sortPage,
+        norm: rectToNorm(firstRect, getRectPage(firstRect, ann.page)),
         id: String(ann.id ?? ''),
       });
     }
     sortable.sort((a, b) => _compareNormReadingOrder(a.page, a.norm, a.id, b.page, b.norm, b.id));
     _orderedAnnotations = sortable.map(item => item.ann);
+    let prevColor = null;
+    let prevAlt = 0;
+    for (const ann of _orderedAnnotations) {
+      const colorKey = (normalizeHexColor(ann?.hex_color) || String(ann?.hex_color || '#c9a84c')).toLowerCase();
+      const alt = (prevColor !== null && colorKey === prevColor) ? (1 - prevAlt) : 0;
+      if (ann?.id != null) {
+        _annAltToneMap.set(String(ann.id), alt);
+      }
+      prevColor = colorKey;
+      prevAlt = alt;
+    }
     _indexedAnnsRef = anns;
     _indexedAnnsLen = anns.length;
   }
@@ -407,16 +583,76 @@ let _hoveredAnnId = null;
 let _hoveredGrp = null;
 let _hoverGraceTimer = null;
 
+function _getHiGroupsById(annId) {
+  if (typeof document === 'undefined' || annId == null || annId === '') return [];
+  const safeId = _escAttrVal(annId);
+  return Array.from(document.querySelectorAll(`.hi-grp[data-id="${safeId}"]`))
+    .filter(g => !g.closest?.('#canvas-scroll-b'));
+}
+
+function _syncSpotlightClasses() {
+  if (typeof document === 'undefined') return;
+  const scrollEl = document.getElementById('canvas-scroll');
+  if (!scrollEl) return;
+  scrollEl.classList.toggle('has-hi-hover', Boolean(_hoveredAnnId));
+  scrollEl.classList.toggle('has-hi-selected', Boolean(S.selAnn?.id));
+}
+
+export function syncHighlightSpotlight() {
+  _syncSpotlightClasses();
+}
+
+function _setSelectedAnnHighlight(annId) {
+  if (typeof document !== 'undefined') {
+    document.querySelectorAll('.hi-grp.selected').forEach(g => g.classList.remove('selected'));
+    if (annId != null && annId !== '') {
+      for (const g of _getHiGroupsById(annId)) {
+        g.classList.add('selected');
+      }
+    }
+  }
+  _syncSpotlightClasses();
+}
+
+function _setHoveredAnn(annId, grp = null) {
+  const nextId = (annId != null && annId !== '') ? String(annId) : null;
+  if (_hoveredAnnId && _hoveredAnnId !== nextId) {
+    for (const g of _getHiGroupsById(_hoveredAnnId)) {
+      g.classList.remove('is-hovered');
+    }
+  }
+  if (_hoveredGrp && (!nextId || String(_hoveredGrp.dataset?.id ?? '') !== nextId)) {
+    _hoveredGrp.classList.remove('is-hovered');
+  }
+  _hoveredAnnId = nextId;
+  _hoveredGrp = grp;
+  if (nextId) {
+    const grps = _getHiGroupsById(nextId);
+    for (const g of grps) g.classList.add('is-hovered');
+    if (grp && !grps.includes(grp)) grp.classList.add('is-hovered');
+  }
+  _syncSpotlightClasses();
+}
+
 function _clearHoverState() {
   if (_hoverGraceTimer) {
     clearTimeout(_hoverGraceTimer);
     _hoverGraceTimer = null;
   }
+  if (_hoveredAnnId) {
+    for (const g of _getHiGroupsById(_hoveredAnnId)) {
+      g.classList.remove('is-hovered');
+    }
+  }
   if (_hoveredGrp) {
     _hoveredGrp.classList.remove('is-hovered');
     _hoveredGrp = null;
   }
+  if (typeof document !== 'undefined') {
+    document.querySelectorAll('.hi-grp.is-hovered').forEach(g => g.classList.remove('is-hovered'));
+  }
   _hoveredAnnId = null;
+  _syncSpotlightClasses();
 }
 
 function _ensureAnnOverlayDelegation(annOv) {
@@ -448,6 +684,7 @@ function _ensureAnnOverlayDelegation(annOv) {
   });
 
   annOv.addEventListener('pointerover', (e) => {
+    if (annOv.closest?.('#canvas-scroll-b')) return;
     const hr = e.target?.closest?.('.hr');
     if (!hr) return;
     const grp = hr.closest('.hi-grp');
@@ -457,14 +694,15 @@ function _ensureAnnOverlayDelegation(annOv) {
       clearTimeout(_hoverGraceTimer);
       _hoverGraceTimer = null;
     }
-    if (_hoveredAnnId === annId && _hoveredGrp === grp && grp.isConnected) {
+    if (_hoveredAnnId === annId) {
+      _hoveredGrp = grp;
+      for (const g of _getHiGroupsById(annId)) g.classList.add('is-hovered');
+      grp.classList.add('is-hovered');
+      _syncSpotlightClasses();
       if (tip && tip.style.display !== 'none') moveTip(e);
       return;
     }
-    if (_hoveredGrp && _hoveredGrp !== grp) _hoveredGrp.classList.remove('is-hovered');
-    _hoveredAnnId = annId;
-    _hoveredGrp = grp;
-    grp.classList.add('is-hovered');
+    _setHoveredAnn(annId, grp);
     const ann = _findAnnotationById(annId);
     if (!ann) {
       hideTip();
@@ -476,18 +714,19 @@ function _ensureAnnOverlayDelegation(annOv) {
   });
 
   annOv.addEventListener('pointerout', (e) => {
+    if (annOv.closest?.('#canvas-scroll-b')) return;
     const hr = e.target?.closest?.('.hr');
     if (!hr) return;
     const grp = hr.closest('.hi-grp');
     if (!grp || !annOv.contains(grp)) return;
-    if (e.relatedTarget?.closest?.('.hi-grp') === grp) return;
+    const annId = String(grp.dataset.id ?? '');
+    const relatedGrp = e.relatedTarget?.closest?.('.hi-grp');
+    if (relatedGrp && String(relatedGrp.dataset?.id ?? '') === annId) return;
     if (_hoverGraceTimer) clearTimeout(_hoverGraceTimer);
     _hoverGraceTimer = setTimeout(() => {
       _hoverGraceTimer = null;
-      if (_hoveredGrp === grp) {
-        grp.classList.remove('is-hovered');
-        _hoveredGrp = null;
-        _hoveredAnnId = null;
+      if (_hoveredAnnId === annId && (!_hoveredGrp || _hoveredGrp === grp || !_hoveredGrp.isConnected)) {
+        _clearHoverState();
         hideTip();
       }
     }, 45);
@@ -505,27 +744,45 @@ function _ensureAnnOverlayDelegation(annOv) {
   });
 }
 
-function _buildHiGroupEl(ann, pageDims) {
+function _buildHiGroupEl(ann, pageDims, pageNum) {
+  _ensureAnnotationIndex();
+  const targetPage = Number(pageNum) || Number(ann.page) || 0;
   const grp = document.createElement('div');
   const isSelected = Boolean(S.selAnn && String(S.selAnn.id) === String(ann.id));
-  grp.className = 'hi-grp' + (isSelected ? ' selected' : '');
+  const isHovered = Boolean(_hoveredAnnId && _hoveredAnnId === String(ann.id));
+  const isAlt = _annAltToneMap.get(String(ann.id)) === 1;
+  grp.className = 'hi-grp' + (isSelected ? ' selected' : '') + (isHovered ? ' is-hovered' : '');
   grp.dataset.id = ann.id;
+  grp.dataset.alt = isAlt ? '1' : '0';
 
   const baseColor = normalizeHexColor(ann.hex_color) || ann.hex_color || '#c9a84c';
-  grp.style.setProperty('--hi-bg', hexToRgba(baseColor, 0.4));
-  grp.style.setProperty('--hi-bg-hover', hexToRgba(baseColor, 0.56));
-  grp.style.setProperty('--hi-cap', hexToRgba(baseColor, 0.92));
-  grp.style.setProperty('--hi-outline', hexToRgba(baseColor, 0.85));
+  const toneHex = computeAlternatingTone(baseColor, isAlt);
+  const markerBg = hexToRgba(toneHex, isAlt ? 0.25 : 0.38);
+  grp.style.setProperty('--hi-bg-marker', markerBg);
+  grp.style.setProperty('--hi-bg-soft', hexToRgba(toneHex, isAlt ? 0.08 : 0.16));
+  grp.style.setProperty('--hi-bg-hover', hexToRgba(toneHex, isAlt ? 0.36 : 0.44));
+  grp.style.setProperty('--hi-edge', hexToRgba(toneHex, isAlt ? 0.68 : 0.86));
+  grp.style.setProperty('--hi-outline', hexToRgba(toneHex, 0.90));
+  grp.style.setProperty('--hi-bg', markerBg);
 
-  const sortedRects = _sortRectsReadingOrder(ann.rects, ann.page);
+  const annPages = getAnnotationPages(ann);
+  const isFirstPage = annPages.length ? (targetPage === annPages[0]) : true;
+  const isLastPage = annPages.length ? (targetPage === annPages[annPages.length - 1]) : true;
+  const pageRects = _sortRectsReadingOrder(getAnnotationRectsForPage(ann, targetPage), targetPage);
   const pageWidthPx = pageDims?.width || pageDims?.clientWidth || 0;
 
-  for (let i = 0; i < sortedRects.length; i++) {
-    const r = sortedRects[i];
-    const isStart = i === 0;
-    const isEnd = i === sortedRects.length - 1;
+  for (let i = 0; i < pageRects.length; i++) {
+    const r = pageRects[i];
+    const isStart = isFirstPage && i === 0;
+    const isEnd = isLastPage && i === pageRects.length - 1;
+    const isContStart = !isFirstPage && i === 0;
+    const isContEnd = !isLastPage && i === pageRects.length - 1;
     const d = document.createElement('div');
-    d.className = 'hr' + (isStart ? ' hr-start' : '') + (isEnd ? ' hr-end' : '');
+    d.className = 'hr'
+      + (isStart ? ' hr-start' : '')
+      + (isEnd ? ' hr-end' : '')
+      + (isContStart ? ' hr-cont-start' : '')
+      + (isContEnd ? ' hr-cont-end' : '');
 
     if (r && r.n === 1) {
       const rw = Number(r.w) || 0;
@@ -534,18 +791,20 @@ function _buildHiGroupEl(ann, pageDims) {
       const wPct = (rw * 100).toFixed(5);
       const hPct = ((Number(r.h) || 0) * 100).toFixed(5);
 
-      // Apply 1px micro-inset on start/end edges so adjacent same-color highlights stay distinct.
+      // Apply 2px inset on start/end edges for clean 4px phrase gutters.
       const approxPxW = pageWidthPx > 0 ? rw * pageWidthPx : Infinity;
-      const insetLeft = (isStart && approxPxW > 4) ? 1 : 0;
-      const insetRight = (isEnd && approxPxW > 4) ? 1 : 0;
+      const edgeInset = approxPxW > 8 ? 2 : approxPxW > 4 ? 1 : 0;
+      const insetLeft = isStart ? edgeInset : 0;
+      const insetRight = isEnd ? edgeInset : 0;
       const totalInset = insetLeft + insetRight;
       const leftCss = insetLeft ? `calc(${xPct}% + ${insetLeft}px)` : `${xPct}%`;
       const widthCss = totalInset ? `max(2px, calc(${wPct}% - ${totalInset}px))` : `${wPct}%`;
       d.style.cssText = `left:${leftCss};top:${yPct}%;width:${widthCss};height:${hPct}%;`;
     } else {
-      const px = rectToPx(r, pageDims || ann.page);
-      const insetLeft = (isStart && px.w > 4) ? 1 : 0;
-      const insetRight = (isEnd && px.w > 4) ? 1 : 0;
+      const px = rectToPx(r, pageDims || targetPage);
+      const edgeInset = px.w > 8 ? 2 : px.w > 4 ? 1 : 0;
+      const insetLeft = isStart ? edgeInset : 0;
+      const insetRight = isEnd ? edgeInset : 0;
       const totalInset = insetLeft + insetRight;
       const leftPx = px.x + insetLeft;
       const widthPx = totalInset ? Math.max(2, px.w - totalInset) : px.w;
@@ -576,7 +835,7 @@ export function drawPageAnnotations(pageNum) {
   const pageDims = pg.viewport || pg.wrap;
   const frag = document.createDocumentFragment();
   for (const ann of pageAnns) {
-    frag.appendChild(_buildHiGroupEl(ann, pageDims));
+    frag.appendChild(_buildHiGroupEl(ann, pageDims, pageNum));
   }
   layer.appendChild(frag);
 }
@@ -584,20 +843,14 @@ export function drawPageAnnotations(pageNum) {
 // ── Draw annotation overlay ──
 export function drawAnnotation(ann) {
   if (!ann) return;
-  const pg = S.pages?.[ann.page];
-  if (!pg || !pg.rendered || !pg.annOv) return;
-  const annOv = pg.annOv;
-  _ensureAnnOverlayDelegation(annOv);
-  const layer = _ensureAnnHiLayer(annOv);
-
-  const safeId = _escAttrVal(ann.id);
-  layer.querySelectorAll(`[data-id="${safeId}"]`).forEach(el => el.remove());
-  if (_hoveredGrp && !_hoveredGrp.isConnected) {
-    _clearHoverState();
-    hideTip();
+  _ensureAnnotationIndex();
+  const pages = getAnnotationPages(ann);
+  const toDraw = pages.length ? pages : (Number(ann.page) > 0 ? [Number(ann.page)] : []);
+  for (const p of toDraw) {
+    if (S.pages?.[p]?.rendered && S.pages[p]?.annOv) {
+      drawPageAnnotations(p);
+    }
   }
-  layer.appendChild(_buildHiGroupEl(ann, pg.viewport || pg.wrap));
-  annOv.querySelectorAll(`.ann-tag-pill-badge[data-id="${safeId}"]`).forEach(el => el.remove());
 }
 
 export function redrawAllAnnotations() {
@@ -742,13 +995,13 @@ export async function navigateAnnPanel(delta) {
   }
   if (String(S.selAnn?.id) !== String(target.id)) return target;
 
-  const grp = document.querySelector(`.hi-grp[data-id="${_escAttrVal(target.id)}"]`);
-  if (grp) {
-    document.querySelectorAll('.hi-grp.selected').forEach(g => {
-      if (g !== grp) g.classList.remove('selected');
-    });
-    grp.classList.add('selected');
-    (grp.querySelector('.hr') || grp).scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+  const grps = _getHiGroupsById(target.id);
+  const grp = grps[0] || document.querySelector(`.hi-grp[data-id="${_escAttrVal(target.id)}"]`);
+  if (grp || grps.length) {
+    _setSelectedAnnHighlight(target.id);
+    if (grp) {
+      (grp.querySelector('.hr') || grp).scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+    }
   }
   return target;
 }
@@ -763,8 +1016,7 @@ export function openAnnPanel(ann) {
   document.querySelectorAll('.ap-tab').forEach(b => {
     b.classList.toggle('active', b.dataset.aptab === activeNoteTab);
   });
-  document.querySelectorAll('.hi-grp.selected').forEach(g => g.classList.remove('selected'));
-  document.querySelector(`.hi-grp[data-id="${_escAttrVal(ann.id)}"]`)?.classList.add('selected');
+  _setSelectedAnnHighlight(ann.id);
   const exEl = document.getElementById('ap-ex');
   if (exEl) {
     const txt = ann.highlighted_text || '';
@@ -782,8 +1034,8 @@ export function openAnnPanel(ann) {
 
 export function closeAnnPanel() {
   document.getElementById('ann-panel')?.classList.remove('open');
-  document.querySelectorAll('.hi-grp.selected').forEach(g => g.classList.remove('selected'));
   S.selAnn = null;
+  _setSelectedAnnHighlight(null);
 }
 
 /**
@@ -809,8 +1061,10 @@ export async function updateAnnotationColor(ann, nextHex) {
     drawAnnotation(ann);
     if (S.selAnn?.id === ann.id) {
       S.selAnn.hex_color = norm;
-      document.querySelector(`.hi-grp[data-id="${_escAttrVal(ann.id)}"]`)?.classList.add('selected');
+      _setSelectedAnnHighlight(ann.id);
       renderAnnColors();
+    } else {
+      _syncSpotlightClasses();
     }
     _notifyAnnotationsChanged();
     await dbUpdateAnnColor(ann.id, norm);
@@ -827,6 +1081,7 @@ export async function updateAnnotationColor(ann, nextHex) {
  */
 export async function deleteAnnotation(targetAnn) {
   if (!targetAnn) return;
+  const affectedPages = getAnnotationPages(targetAnn);
   if (_hoveredAnnId === String(targetAnn.id)) _clearHoverState();
   hideTip();
   autosave('saving');
@@ -844,6 +1099,13 @@ export async function deleteAnnotation(targetAnn) {
     else if (S.selAnn && document.getElementById('ann-panel')?.classList.contains('open')) {
       updateAnnPanelNav(S.selAnn);
     }
+    const pagesToRedraw = affectedPages.length ? affectedPages : (Number(targetAnn.page) > 0 ? [Number(targetAnn.page)] : []);
+    for (const p of pagesToRedraw) {
+      if (S.pages?.[p]?.rendered && S.pages[p]?.annOv) {
+        drawPageAnnotations(p);
+      }
+    }
+    _syncSpotlightClasses();
     onAnnDeleted(targetAnn.id);
     _notifyAnnotationsChanged();
     await dbDelAnnotation(targetAnn.id);
@@ -1166,6 +1428,7 @@ let _annNavKeysBound = false;
 // ── Wire annotation panel buttons ──
 export function initAnnPanel() {
   initTagsPanel();
+  initHighlightStyle();
   document.getElementById('ap-close').addEventListener('click', closeAnnPanel);
   document.getElementById('ap-prev-hi')?.addEventListener('click', () => navigateAnnPanel(-1));
   document.getElementById('ap-next-hi')?.addEventListener('click', () => navigateAnnPanel(1));
@@ -1371,7 +1634,7 @@ export function initAnnPanel() {
     if (!S.pendingSel) return;
     window.getSelection()?.removeAllRanges();
     document.getElementById('sel-menu').classList.remove('open');
-    if (S.pendingSel.multiPage || !S.pendingSel.rects?.length) {
+    if (!S.pendingSel.rects?.length) {
       S.pendingSel = null;
       updateSelMenuMassTagButton([]);
       return;

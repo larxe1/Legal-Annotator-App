@@ -20,7 +20,7 @@ import { showTablePicker, handlePaste, handleCopy, sanitizeRichPasteHtml, insert
 import { openPdfLinkModal, insertWebLink } from './pdflink.js';
 import { closeOtherPanels, toast, jumpToPage } from './ui.js';
 import { getColorCategoryForHex, normalizeHexColor } from './colors.js';
-import { getNoteBody, getNoteType, rectToPx, openAnnContextMenu } from './annotate.js';
+import { getNoteBody, getNoteType, rectToPx, openAnnContextMenu, getAnnotationPages, getRectPage, syncHighlightSpotlight } from './annotate.js';
 import { safeStorageSet, safeStorageGet } from './storage.js';
 import { getNotepadHistoryIDB, saveNotepadHistoryIDB } from './pdfcache.js';
 import { getNotepadDiagnostics, generateDiagnosticReport, logNotepadDiagnostic } from './diag.js';
@@ -1133,7 +1133,7 @@ async function _navigateToHighlight(ann) {
   const scrollEl = document.getElementById('canvas-scroll');
   let ratio = 0;
   if (wrap?.offsetHeight > 0 && Array.isArray(ann.rects) && ann.rects.length > 0) {
-    const firstRect = ann.rects[0];
+    const firstRect = ann.rects.find(r => r && getRectPage(r, ann.page) === pageNum) || ann.rects[0];
     if (firstRect && Number.isFinite(Number(firstRect.y))) {
       const firstPx = rectToPx(firstRect, wrap);
       const hlCenterY = firstPx.y + (firstPx.h || 0) / 2;
@@ -1150,8 +1150,10 @@ async function _navigateToHighlight(ann) {
     ? CSS.escape(idStr)
     : idStr.replace(/"/g, '\\"');
   const mark = S.pages?.[pageNum]?.annOv?.querySelector(`[data-id="${escapedId}"]`) || null;
-  if (mark) {
-    const firstHr = mark.querySelector('.hr');
+  const allMarks = Array.from(document.querySelectorAll(`.hi-grp[data-id="${escapedId}"]`))
+    .filter(g => !g.closest?.('#canvas-scroll-b'));
+  if (mark || allMarks.length) {
+    const firstHr = mark?.querySelector('.hr');
     if (firstHr && scrollEl && (!Array.isArray(ann.rects) || !ann.rects.length)) {
       const hrRect = firstHr.getBoundingClientRect();
       const scrollRect = scrollEl.getBoundingClientRect();
@@ -1161,7 +1163,11 @@ async function _navigateToHighlight(ann) {
       }
     }
     document.querySelectorAll('.hi-grp.selected').forEach(g => g.classList.remove('selected'));
-    mark.classList.add('selected');
+    allMarks.forEach(g => g.classList.add('selected'));
+    if (mark && !allMarks.includes(mark)) mark.classList.add('selected');
+    if (S.selAnn) {
+      syncHighlightSpotlight();
+    }
   }
 }
 
@@ -1231,12 +1237,17 @@ function _buildHighlightCard(ann, catInfo, groupKey, orderedAnns, pdfId, pane) {
     notesHtml = `<div class="np-hi-notes">${itemsHtml}</div>`;
   }
 
+  const annPages = getAnnotationPages(ann);
+  const pageBadgeText = annPages.length > 1
+    ? `Pages ${annPages[0]}–${annPages[annPages.length - 1]}`
+    : `Page ${annPages[0] || ann.page || '?'}`;
+
   card.innerHTML = `
     <div class="note-card__head">
       <span class="note-card__meta">
         <span class="np-drag-handle" title="Drag to reorder highlight" aria-hidden="true">⋮⋮</span>
         <span class="note-card__swatch" style="background:${_escHtml(dotColor)}" aria-hidden="true"></span>
-        <span class="note-num">Page ${_escHtml(ann.page || '?')}</span>
+        <span class="note-num">${_escHtml(pageBadgeText)}</span>
       </span>
       <span class="note-card__ink">${_escHtml(catLabel)}</span>
     </div>

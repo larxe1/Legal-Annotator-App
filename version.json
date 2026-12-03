@@ -1,7 +1,7 @@
 {
-    "version":  "1.28.2",
-    "build":  102,
-    "updatedAt":  "2026-12-01T06:42:33Z",
+    "version":  "1.29.0",
+    "build":  103,
+    "updatedAt":  "2026-12-03T04:22:55Z",
     "downloadUrl":  "https://github.com/larxe1/Legal-Annotator-App/releases/latest/download/Legal-Annotator.exe",
-    "notes":  "Reduce Supabase egress with RPC badge counts, lazy folder notes, SHA-256 note verification, 24h fingerprinted Drive backups, incremental realtime sync, and OCR cache caps."
+    "notes":  "Fix cross-page highlighting and add distinct alternating highlight tones, Soft/Underline/Marker styles, rounded phrase gaps, and hover spotlight."
 }
