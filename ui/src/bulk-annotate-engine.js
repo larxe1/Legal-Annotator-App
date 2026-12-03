@@ -8,7 +8,7 @@
 // 1. HTML -> MARKDOWN CONVERTER (Smart Paste from Gemini / NotebookLM)
 // ───────────────────────────────────────────────────────────────────────────
 
-const CITATION_CHIP_RE = /^(?:.+\.pdf\s*(?:\+\s*\d+)?|\[[^\]]+\]\s+.+\(\d{4}\).*\+\s*\d+)$/i;
+const CITATION_CHIP_RE = /^(?:[A-Za-z0-9][A-Za-z0-9 _\-()\[\],&']{0,90}\.pdf\s*(?:\+\s*\d+)?|\[[^\]]+\]\s+[^.!?\n]{2,120}\(\d{4}\)[^.!?\n]{0,80}\+\s*\d+)$/i;
 
 function _decodeHtmlEntities(str) {
   return String(str || '')
@@ -478,8 +478,8 @@ function _detectSubheadingCandidate(trimmed) {
       return { level: 4, text: inner, isMarkdownHeading: false };
     }
   }
-  // Plain short subheading ending in colon (or exact known subheading)
-  if (trimmed.length <= 90 && !/^(?:[•\-\*]\s+|\d+[\.\)]\s+)/.test(trimmed)) {
+  // Plain short subheading (without sentence-ending punctuation) matching a known subsection label
+  if (trimmed.length <= 90 && !/^(?:[•\-\*]\s+|\d+[\.\)]\s+)/.test(trimmed) && !/[.!?]\s*$/.test(trimmed)) {
     const clean = trimmed.replace(/:$/, '').trim();
     if (
       OVERVIEW_SUBHEADING_RE.test(clean) ||
@@ -606,7 +606,10 @@ function _detectPhraseHeader(line, currentMode) {
     const closeTick = work.indexOf('`', 1);
     if (closeTick > 0) {
       const insideTick = work.slice(1, closeTick).trim();
-      const outsideTick = work.slice(closeTick + 1).replace(/^[\*_]+/, '').trim();
+      const outsideTick = work.slice(closeTick + 1)
+        .replace(/^[\*_]+/, '')
+        .replace(/^(\([^)]*\)\s*)?(—|–|--|:|\s-\s)[\*_]+(?=\s|$)/, '$1$2')
+        .trim();
       work = insideTick;
       if (outsideTick) {
         const afterDash = outsideTick.match(/^(?:\([^)]*\)\s*)?(?:—|–|--|:|\s-\s)\s*(.+)$/);
@@ -661,7 +664,10 @@ function _detectPhraseHeader(line, currentMode) {
     } else if (closeIdx >= 0) {
       targetText = afterOpenQuote.slice(0, closeIdx);
       let afterClose = afterOpenQuote.slice(closeIdx + 1).trim();
-      afterClose = afterClose.replace(/^[`\*_]+/, '').trim();
+      afterClose = afterClose
+        .replace(/^[`\*_]+/, '')
+        .replace(/^(\([^)]*\)\s*)?(—|–|--|:|\s-\s)[\*_]+(?=\s|$)/, '$1$2')
+        .trim();
       const parenOnly = afterClose.match(/^\([^)]*\)\s*$/);
       if (!parenOnly && !trailingInlineComment) {
         const afterDash = afterClose.match(/^(?:\([^)]*\)\s*)?(?:—|–|--|:|\s-\s)\s*(.+)$/);
@@ -685,7 +691,7 @@ function _detectPhraseHeader(line, currentMode) {
   if (!targetText) return null;
 
   const rawHeading = trimmed.replace(/^#{1,6}\s+/, '').trim();
-  return { rawHeading, targetText, trailingInlineComment };
+  return { rawHeading, targetText, trailingInlineComment, isBullet };
 }
 
 function _buildHeaderAnchorCandidates(section, rawCodalQuote) {
@@ -878,7 +884,11 @@ export function parseCodalAnnotations(rawText) {
       if (currentPhrase) {
         currentPhrase.commentaryMarkdown = _cleanSectionMarkdown(currentPhrase._lines);
         delete currentPhrase._lines;
-        sec.phrases.push(currentPhrase);
+        delete currentPhrase._isBulletSubphrase;
+        // Skip empty container headings (e.g. `Sec. 3(e): "..."` whose commentary lives in bullet sub-phrases)
+        if (currentPhrase.commentaryMarkdown) {
+          sec.phrases.push(currentPhrase);
+        }
         currentPhrase = null;
       }
     };
@@ -912,6 +922,15 @@ export function parseCodalAnnotations(rawText) {
       // Check implicit phrase header FIRST (before generic subheading classification)
       const phraseHit = _detectPhraseHeader(line, mode);
       if (phraseHit) {
+        if (phraseHit.isBullet && currentPhrase) {
+          const parentHasOwnCommentary = currentPhrase._lines.some(l => l.trim().length > 0);
+          if (!currentPhrase._isBulletSubphrase && parentHasOwnCommentary) {
+            // Parent heading already has its own non-quoted commentary (e.g. Sec. 3(c)):
+            // keep this quoted bullet inside the parent note instead of creating an overlapping annotation.
+            currentPhrase._lines.push(line);
+            continue;
+          }
+        }
         flushPhrase();
         mode = 'phrases';
         currentPhrase = {
@@ -920,6 +939,7 @@ export function parseCodalAnnotations(rawText) {
           targetText: phraseHit.targetText,
           commentaryMarkdown: '',
           _lines: phraseHit.trailingInlineComment ? [phraseHit.trailingInlineComment] : [],
+          _isBulletSubphrase: Boolean(phraseHit.isBullet),
         };
         continue;
       }
@@ -972,6 +992,10 @@ export function parseCodalAnnotations(rawText) {
     }
 
     flushPhrase();
+    // Re-number phrases sequentially after filtering out empty container headings
+    for (let pi = 0; pi < sec.phrases.length; pi++) {
+      sec.phrases[pi].index = pi + 1;
+    }
 
     const rawCodalQuote = quoteLines.join('\n').trim();
     sec.codalQuote = rawCodalQuote
@@ -2804,20 +2828,55 @@ export function matchCodalSectionsToPdf(parsed, stream, opts = {}) {
       countItem(headerMatch);
     }
 
-    // Match phrases sequentially inside sectionWindow
+    // Match phrases sequentially inside sectionWindow, preferring non-overlapping spans
     const phraseMatches = [];
+    const matchedSpans = [];
     let cursor = windowStart;
+
+    const overlapsAnySpan = (h) =>
+      Boolean(h && matchedSpans.some(s => h.rawStart < s.rawEnd && h.rawEnd > s.rawStart));
+
+    const findNonOverlappingHit = (queryText, minPos, maxPos) => {
+      const normQ = _normalizeStringForNorm(queryText);
+      if (normQ) {
+        const s1 = _findAllNormMatchesInRange(stream, normQ, minPos, maxPos);
+        const nonOv = s1.find(h => !overlapsAnySpan(h));
+        if (nonOv) return nonOv;
+      }
+      const alnumQ = _normalizeStringForAlnum(queryText);
+      if (alnumQ) {
+        const s2 = _findAllAlnumMatchesInRange(stream, alnumQ, minPos, maxPos, true);
+        const nonOv = s2.find(h => !overlapsAnySpan(h));
+        if (nonOv) return nonOv;
+      }
+      const fallback = _matchFourStages(stream, queryText, minPos, maxPos);
+      if (fallback && !overlapsAnySpan(fallback)) {
+        return fallback;
+      }
+      return null;
+    };
 
     for (const ph of sec.phrases || []) {
       const notesHtml = ph.commentaryMarkdown ? [renderCodalMarkdownToHtml(ph.commentaryMarkdown)] : [];
       const cursorStart = Math.max(windowStart, cursor - 20);
-      let hit = _matchFourStages(stream, ph.targetText, cursorStart, windowEnd);
+      let hit = findNonOverlappingHit(ph.targetText, cursorStart, windowEnd);
 
-      // If no hit or low-confidence fuzzy after cursor, fall back to full sectionWindow
+      // If no non-overlapping hit after cursor (e.g. out-of-order sub-phrases), search full sectionWindow
       if (!hit || (hit.status === 'fuzzy' && hit.confidence < 0.8)) {
-        const fullHit = _matchFourStages(stream, ph.targetText, windowStart, windowEnd);
-        if (fullHit && (!hit || fullHit.confidence > hit.confidence)) {
-          hit = fullHit;
+        const fullNonOv = findNonOverlappingHit(ph.targetText, windowStart, windowEnd);
+        if (fullNonOv && (!hit || fullNonOv.confidence > hit.confidence)) {
+          hit = fullNonOv;
+        }
+      }
+
+      // Final fallback if only an overlapping span exists in the window
+      if (!hit) {
+        hit = _matchFourStages(stream, ph.targetText, cursorStart, windowEnd);
+        if (!hit || (hit.status === 'fuzzy' && hit.confidence < 0.8)) {
+          const fullHit = _matchFourStages(stream, ph.targetText, windowStart, windowEnd);
+          if (fullHit && (!hit || fullHit.confidence > hit.confidence)) {
+            hit = fullHit;
+          }
         }
       }
 
@@ -2844,7 +2903,8 @@ export function matchCodalSectionsToPdf(parsed, stream, opts = {}) {
           windowEnd,
           notesHtml,
         };
-        if (hit.rawEnd > cursor) {
+        matchedSpans.push({ rawStart: hit.rawStart, rawEnd: hit.rawEnd });
+        if (hit.rawStart >= cursor - 20 && hit.rawEnd > cursor) {
           cursor = hit.rawEnd;
         }
       } else {

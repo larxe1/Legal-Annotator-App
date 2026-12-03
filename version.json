@@ -1,7 +1,7 @@
 {
-    "version":  "1.30.1",
-    "build":  105,
-    "updatedAt":  "2026-12-03T11:16:11Z",
+    "version":  "1.30.2",
+    "build":  106,
+    "updatedAt":  "2026-12-03T11:31:43Z",
     "downloadUrl":  "https://github.com/larxe1/Legal-Annotator-App/releases/latest/download/Legal-Annotator.exe",
-    "notes":  "Fix LawPhil phrase detection for backtick-wrapped and clause-prefixed headings, strip trailing continuation prompts, repair multi-line pipe tables, and render inline LaTeX symbols."
+    "notes":  "Drop empty container phrase headings when commentary lives in bullet sub-phrases, match out-of-order sub-phrases without overlap, and fix standalone PDF citation chip matching."
 }
