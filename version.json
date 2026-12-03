@@ -1,7 +1,7 @@
 {
-    "version":  "1.30.0",
-    "build":  104,
-    "updatedAt":  "2026-12-03T05:52:38Z",
+    "version":  "1.30.1",
+    "build":  105,
+    "updatedAt":  "2026-12-03T11:16:11Z",
     "downloadUrl":  "https://github.com/larxe1/Legal-Annotator-App/releases/latest/download/Legal-Annotator.exe",
-    "notes":  "Add Insert Annotations tool to automatically match and highlight codal sections and phrases from Gemini/Markdown output with preview, typo-tolerant fuzzy matching, duplicate detection, and batch undo."
+    "notes":  "Fix LawPhil phrase detection for backtick-wrapped and clause-prefixed headings, strip trailing continuation prompts, repair multi-line pipe tables, and render inline LaTeX symbols."
 }

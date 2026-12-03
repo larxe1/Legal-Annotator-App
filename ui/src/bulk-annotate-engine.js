@@ -500,6 +500,61 @@ function _classifySubheading(text) {
   return null;
 }
 
+const TOP_LEVEL_HEADING_RE = /^(#{1,3})\s+(.+)$/;
+
+const CONTINUATION_PROMPT_PATTERNS = [
+  /\bdo\s+not\s+reply\s+with\b|\bdon'?t\s+reply\s+with\b/i,
+  /\bbare\s+continuation\s+message\b/i,
+  /\b(?:copy|paste)\s+(?:and\s+(?:send|paste)\s+)?(?:the\s+)?(?:following\s+)?prompt\b/i,
+  /\b(?:send|paste)\s+the\s+prompt\s+below\b|\bprompt\s+below\s+for\s+part\s+\d+/i,
+  /^(?:to\s+continue|ready\s+for)\s+(?:with\s+)?part\s+\d+\b|\bfor\s+the\s+next\s+batch\b/i,
+  /^(?:next\s+prompt|prompt\s+for\s+part\s+\d+)\b/i,
+  /^continue\s+(?:the\s+.{2,80}?\s+)?(?:with\s+)?part\s+\d+(?:\s*\/\s*\d+)?\b/i,
+];
+
+const PHRASE_LABEL_PREFIX_RE = /^(?:(?:Section|Sec\.?|Article|Art\.?|Paragraph|Par\.?|Subsec(?:tion)?\.?|Clause|Item|Rule|Sub-?par\.?)\s+[0-9A-Za-z.\-()]+(?:\s*,?\s*(?:par\.?|paragraph|subsec\.?|clause)\s*[0-9A-Za-z.\-()]+)?|\([a-z0-9]{1,3}\)|[a-z][\.\)])\s*[:—–\-]\s*/i;
+
+function _stripTrailingContinuationPrompt(lines) {
+  if (!Array.isArray(lines) || !lines.length) return lines;
+  let lastProvIdx = -1;
+  let prevWasBreak = true;
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    if (!trimmed || /^[-*_]{3,}\s*$/.test(trimmed)) {
+      prevWasBreak = true;
+      continue;
+    }
+    if (_detectProvisionHeader(lines[i], prevWasBreak)) {
+      lastProvIdx = i;
+    }
+    prevWasBreak = false;
+  }
+
+  const startScan = lastProvIdx >= 0 ? lastProvIdx + 1 : 0;
+  for (let i = startScan; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    if (!trimmed) continue;
+    const clean = _stripInlineMd(trimmed.replace(/^>\s?/, ''))
+      .replace(/[`*_"]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!clean) continue;
+    if (CONTINUATION_PROMPT_PATTERNS.some(re => re.test(clean))) {
+      let cutAt = i;
+      while (cutAt > startScan) {
+        const prevTrim = lines[cutAt - 1].trim();
+        if (!prevTrim || /^[-*_]{3,}\s*$/.test(prevTrim)) {
+          cutAt--;
+        } else {
+          break;
+        }
+      }
+      return lines.slice(0, cutAt);
+    }
+  }
+  return lines;
+}
+
 function _detectPhraseHeader(line, currentMode) {
   const trimmed = line.trim();
   if (!trimmed || /^>/.test(trimmed) || /^\|/.test(trimmed)) return null;
@@ -517,52 +572,113 @@ function _detectPhraseHeader(line, currentMode) {
     return null;
   }
 
-  // Match optional heading hashes, optional bold, optional numbering / "Phrase N:", optional bold, then opening quote
-  const phraseRe = /^(?:#{1,6}\s+)?(?:[\*\-•]\s+)?(?:\*{1,3})?(?:(?:(?:Phrase|Clause|Element|Line)\s+)?\d+[\.\):\—\–\-]\s+|[a-z][\.\)]\s+)?(?:\*{1,3})?["“](.+)$/i;
-  const m = trimmed.match(phraseRe);
-  if (!m) return null;
-
-  // Reject if it's a plain unformatted sentence in overview/preamble that happens to start with a quote
-  const isNumbered = /^(?:#{1,6}\s+)?(?:\*{1,3})?(?:(?:(?:Phrase|Clause|Element|Line)\s+)?\d+[\.\):\—\–\-]\s+|[a-z][\.\)]\s+)/i.test(trimmed);
-  const isBoldWrapped = /^(?:#{1,6}\s+)?(?:[\*\-•]\s+)?(?:\*{2,3})/.test(trimmed) || /\*{2,3}["“]/.test(trimmed);
-  if (currentMode !== 'phrases' && !isHeadingLine && !isBoldWrapped && !isNumbered) {
-    return null;
+  // Never treat a classified subheading (Overview/Phrases/Permutations) or provision header as a phrase
+  if (isHeadingLine) {
+    const headingText = trimmed.replace(/^#{1,6}\s+/, '').trim();
+    if (_classifySubheading(_stripInlineMd(headingText).replace(/:$/, '').trim())) {
+      return null;
+    }
+    if (_detectProvisionHeader(line, true)) {
+      return null;
+    }
   }
 
-  const afterOpenQuote = m[1];
-  // Determine matching closing quote (prefer `”` if opened with `“`, else `"`, or either)
-  const openChar = trimmed[trimmed.indexOf(afterOpenQuote) - 1];
-  let closeIdx = -1;
-  if (openChar === '“') {
-    closeIdx = afterOpenQuote.lastIndexOf('”');
-    if (closeIdx === -1) closeIdx = afterOpenQuote.lastIndexOf('"');
-  } else {
-    closeIdx = afterOpenQuote.lastIndexOf('"');
-    if (closeIdx === -1) closeIdx = afterOpenQuote.lastIndexOf('”');
+  let work = trimmed;
+  if (isHeadingLine) work = work.replace(/^#{1,6}\s+/, '').trim();
+  if (isBullet) work = work.replace(/^[\*\-•]\s+/, '').trim();
+
+  // Strip leading bold/italic wrappers before numbering
+  work = work.replace(/^\*{1,3}\s*/, '');
+
+  const numMatch = work.match(/^(?:(?:(?:Phrase|Clause|Element|Line)\s+)?\d+[\.\):\—\–\-]\s+|[a-z][\.\)]\s+)/i);
+  const isNumbered = Boolean(numMatch);
+  if (numMatch) {
+    work = work.slice(numMatch[0].length).trim();
+  }
+
+  // Check if bold-wrapped before quotes/backticks
+  const isBoldWrapped = /^(?:#{1,6}\s+)?(?:[\*\-•]\s+)?(?:\*{2,3})/.test(trimmed) || /\*{2,3}[`"“]/.test(trimmed);
+  work = work.replace(/^\*{1,3}\s*/, '');
+
+  // Handle backtick-wrapped phrase targets (e.g. `` `"..."` `` or `` `Sec. 3(a): "..."` ``)
+  let afterBacktickComment = '';
+  if (work.startsWith('`')) {
+    const closeTick = work.indexOf('`', 1);
+    if (closeTick > 0) {
+      const insideTick = work.slice(1, closeTick).trim();
+      const outsideTick = work.slice(closeTick + 1).replace(/^[\*_]+/, '').trim();
+      work = insideTick;
+      if (outsideTick) {
+        const afterDash = outsideTick.match(/^(?:\([^)]*\)\s*)?(?:—|–|--|:|\s-\s)\s*(.+)$/);
+        if (afterDash && afterDash[1].trim()) {
+          afterBacktickComment = afterDash[1].trim();
+        }
+      }
+    } else {
+      work = work.slice(1).trim();
+    }
+  }
+
+  // Strip optional section/clause label prefix (e.g. `Sec. 3(a): "..."`, `(a): "..."`)
+  const labelMatch = work.match(PHRASE_LABEL_PREFIX_RE);
+  if (labelMatch) {
+    const afterLabel = work.slice(labelMatch[0].length).trim();
+    if (/^["“]/.test(afterLabel) || (isHeadingLine && currentMode === 'phrases' && afterLabel.length > 0)) {
+      work = afterLabel;
+    }
   }
 
   let targetText = '';
-  let trailingInlineComment = '';
+  let trailingInlineComment = afterBacktickComment;
 
-  if (closeIdx >= 0) {
-    targetText = afterOpenQuote.slice(0, closeIdx);
-    let afterClose = afterOpenQuote.slice(closeIdx + 1).trim();
-    // Strip closing bold/italic markers right after quote
-    afterClose = afterClose.replace(/^[\*_]+/, '').trim();
-    // Strip trailing parenthetical gloss outside quotes like `(Mandatory Duty)`
-    const parenOnly = afterClose.match(/^\([^)]*\)\s*$/);
-    if (!parenOnly) {
-      // Check for inline commentary after `—` / `–` / `:` / `- `
-      const afterDash = afterClose.match(/^(?:\([^)]*\)\s*)?(?:—|–|--|:|\s-\s)\s*(.+)$/);
-      if (afterDash && afterDash[1].trim()) {
-        trailingInlineComment = afterDash[1].trim();
-      }
+  if (/^["“]/.test(work)) {
+    // Reject if it's a plain unformatted sentence in overview/preamble that happens to start with a quote
+    if (currentMode !== 'phrases' && !isHeadingLine && !isBoldWrapped && !isNumbered) {
+      return null;
     }
-  } else {
-    // Missing closing quote: strip trailing bold/italic markers and any trailing gloss parenthetical
-    targetText = afterOpenQuote.replace(/[\*_]+\s*$/, '').trim();
-    // Strip trailing parenthetical gloss like `(Mandatory Period)` (words, not numeric `(5)`)
+
+    const openChar = work[0];
+    const afterOpenQuote = work.slice(1);
+    let closeIdx = -1;
+    if (openChar === '“') {
+      closeIdx = afterOpenQuote.lastIndexOf('”');
+      if (closeIdx === -1) closeIdx = afterOpenQuote.lastIndexOf('"');
+    } else {
+      closeIdx = afterOpenQuote.lastIndexOf('"');
+      if (closeIdx === -1) closeIdx = afterOpenQuote.lastIndexOf('”');
+    }
+
+    // Guard against un-wrapped phrase headings that merely open with a curly-quoted defined term,
+    // e.g. `“Biological sample” means any organic material...` (lowercase prose continuation after `”`)
+    if (
+      openChar === '“' &&
+      closeIdx >= 0 &&
+      isHeadingLine &&
+      currentMode === 'phrases' &&
+      /^\s+[a-z]/.test(afterOpenQuote.slice(closeIdx + 1))
+    ) {
+      targetText = work.replace(/[\*_`]+\s*$/, '').trim();
+    } else if (closeIdx >= 0) {
+      targetText = afterOpenQuote.slice(0, closeIdx);
+      let afterClose = afterOpenQuote.slice(closeIdx + 1).trim();
+      afterClose = afterClose.replace(/^[`\*_]+/, '').trim();
+      const parenOnly = afterClose.match(/^\([^)]*\)\s*$/);
+      if (!parenOnly && !trailingInlineComment) {
+        const afterDash = afterClose.match(/^(?:\([^)]*\)\s*)?(?:—|–|--|:|\s-\s)\s*(.+)$/);
+        if (afterDash && afterDash[1].trim()) {
+          trailingInlineComment = afterDash[1].trim();
+        }
+      }
+    } else {
+      targetText = afterOpenQuote.replace(/[`\*_]+\s*$/, '').trim();
+      targetText = targetText.replace(/\s*\([A-Za-z][^)]*\)\s*$/, '').trim();
+    }
+  } else if (isHeadingLine && currentMode === 'phrases') {
+    // Unquoted phrase heading inside an explicit Phrases section (e.g. `###### 1. Sec. 3(a): ...`)
+    targetText = work.replace(/[`\*_]+\s*$/, '').trim();
     targetText = targetText.replace(/\s*\([A-Za-z][^)]*\)\s*$/, '').trim();
+  } else {
+    return null;
   }
 
   targetText = _stripInlineMd(targetText).replace(/\s+/g, ' ').trim();
@@ -666,7 +782,8 @@ export function parseCodalAnnotations(rawText) {
     .replace(/[\u200b\ufeff]/g, '')
     .replace(/\u00a0/g, ' ');
 
-  const lines = normalized.split('\n').map(_stripPlainLineCitationChips);
+  const rawLines = normalized.split('\n').map(_stripPlainLineCitationChips);
+  const lines = _stripTrailingContinuationPrompt(rawLines);
   if (!lines.some(l => l.trim().length > 0)) {
     return { ruleHeading: null, sections: [] };
   }
@@ -686,17 +803,7 @@ export function parseCodalAnnotations(rawText) {
       continue;
     }
 
-    // Check top-level Rule/Title/Chapter heading before first section
-    if (!currentSec && !ruleHeading && !/^>/.test(trimmed)) {
-      const rm = trimmed.match(RULE_HEADING_RE);
-      if (rm && rm[1]) {
-        ruleHeading = _stripInlineMd(rm[1]).trim();
-        prevLineWasBreak = true;
-        continue;
-      }
-    }
-
-    // Check section header split
+    // Check section header split first so a `### Section 1` top heading isn't swallowed as ruleHeading
     const prov = _detectProvisionHeader(line, prevLineWasBreak);
     if (prov) {
       currentSec = {
@@ -705,6 +812,28 @@ export function parseCodalAnnotations(rawText) {
       };
       rawSections.push(currentSec);
       prevLineWasBreak = false;
+      continue;
+    }
+
+    // Check top-level Rule/Title/Chapter/Reviewer heading before first section
+    if (!currentSec && !ruleHeading && !/^>/.test(trimmed)) {
+      const rm = trimmed.match(RULE_HEADING_RE);
+      if (rm && rm[1]) {
+        ruleHeading = _stripInlineMd(rm[1]).trim();
+        prevLineWasBreak = true;
+        continue;
+      }
+      const tm = trimmed.match(TOP_LEVEL_HEADING_RE);
+      if (tm && tm[2]) {
+        ruleHeading = _stripInlineMd(tm[2]).trim();
+        prevLineWasBreak = true;
+        continue;
+      }
+    }
+
+    // Skip intro Scope/Batching Note lines before first explicit section
+    if (!currentSec && /^\*?(?:Scope\s*&\s*Batching\s+Note|Batching\s+Note)\s*:/i.test(_stripInlineMd(trimmed))) {
+      prevLineWasBreak = true;
       continue;
     }
 
@@ -862,6 +991,16 @@ export function parseCodalAnnotations(rawText) {
     return sec;
   });
 
+  // Drop phantom unnamed preamble section when explicit sections follow it and it holds no phrases
+  if (
+    sections.length > 1 &&
+    !sections[0].sectionHeading &&
+    !sections[0].sectionNumber &&
+    sections[0].phrases.length === 0
+  ) {
+    sections.shift();
+  }
+
   return { ruleHeading, sections };
 }
 
@@ -876,6 +1015,33 @@ function _escapeHtml(str) {
     .replace(/>/g, '&gt;');
 }
 
+const _INLINE_LATEX_HAS_CMD_RE = /\\(?:geq?|leq?|neq?|approx|pm|times|rightarrow|to|leftarrow|leftrightarrow|Rightarrow|S)\b|\\%/;
+const _INLINE_LATEX_SHORT_INEQ_RE = /^[<>]=?\s*[\d.,]+(?:\s*\\?%)?$/;
+
+function _convertInlineLatexSymbols(str) {
+  return String(str).replace(/\$([^$\n]{1,60})\$/g, (full, inner) => {
+    const trimmed = inner.trim();
+    if (!_INLINE_LATEX_HAS_CMD_RE.test(trimmed) && !_INLINE_LATEX_SHORT_INEQ_RE.test(trimmed)) {
+      return full;
+    }
+    return trimmed
+      .replace(/\\geq\b|\\ge\b/g, '≥')
+      .replace(/\\leq\b|\\le\b/g, '≤')
+      .replace(/\\neq\b|\\ne\b/g, '≠')
+      .replace(/\\approx\b/g, '≈')
+      .replace(/\\pm\b/g, '±')
+      .replace(/\\times\b/g, '×')
+      .replace(/\\rightarrow\b|\\to\b/g, '→')
+      .replace(/\\leftarrow\b/g, '←')
+      .replace(/\\leftrightarrow\b/g, '↔')
+      .replace(/\\Rightarrow\b/g, '⇒')
+      .replace(/\\%/g, '%')
+      .replace(/\\S\b/g, '§')
+      .replace(/\s+/g, ' ')
+      .trim();
+  });
+}
+
 function _renderInlineCodalMarkdown(str) {
   if (!str) return '';
   const codeTokens = [];
@@ -885,6 +1051,9 @@ function _renderInlineCodalMarkdown(str) {
     codeTokens.push(`<code>${_escapeHtml(code)}</code>`);
     return `\u0000CODE${idx}\u0000`;
   });
+
+  // 1b. Convert simple inline LaTeX symbols ($\ge 99.9\%$, $< 99.9\%$, $\rightarrow$)
+  s = _convertInlineLatexSymbols(s);
 
   // 2. Escape &, <, >
   s = _escapeHtml(s);
@@ -993,28 +1162,108 @@ export function renderCodalMarkdownToHtml(markdown, opts = {}) {
       continue;
     }
 
-    // Pipe table
+    // Pipe table (supports wrapped/blank-line-split cells inside Gemini Markdown tables)
     if (trimmed.includes('|') && i + 1 < rawLines.length && tableDividerRe.test(rawLines[i + 1].trim())) {
       flushPara();
       closeListsTo(0);
-      const tableLines = [];
-      while (i < rawLines.length && rawLines[i].includes('|')) {
-        tableLines.push(rawLines[i]);
-        i++;
-      }
-      i--;
       const mdDividerRe = /^[\s|:-]*-[\s|:-]*$/;
+      const countUnescapedPipes = (rowLine) => {
+        const clean = String(rowLine || '').replace(/\\\|/g, '');
+        let count = 0;
+        for (let k = 0; k < clean.length; k++) {
+          if (clean[k] === '|') count++;
+        }
+        return count;
+      };
       const parsePipeRow = (rowLine) => {
-        // Split on unescaped pipes
-        const parts = rowLine.replace(/\\\|/g, '\u0000PIPE\u0000').split('|').map(c => c.replace(/\u0000PIPE\u0000/g, '|').trim());
+        const parts = String(rowLine || '')
+          .replace(/\\\|/g, '\u0000PIPE\u0000')
+          .split('|')
+          .map(c => c.replace(/\u0000PIPE\u0000/g, '|').trim());
         if (parts.length && parts[0] === '') parts.shift();
         if (parts.length && parts[parts.length - 1] === '') parts.pop();
         return parts;
       };
-      const rows = tableLines
-        .filter(l => !mdDividerRe.test(l.trim()))
-        .map(parsePipeRow)
-        .filter(r => r.length >= 2);
+
+      const headerRow = parsePipeRow(rawLines[i]);
+      const dividerRow = parsePipeRow(rawLines[i + 1]);
+      const expectedCols = Math.max(headerRow.length, dividerRow.length, 2);
+      const rows = [];
+      if (headerRow.length >= 2) rows.push(headerRow);
+
+      let j = i + 2;
+      while (j < rawLines.length) {
+        const curLine = rawLines[j];
+        const curTrim = curLine.trim();
+        if (!curTrim || !curTrim.includes('|')) {
+          break;
+        }
+        if (mdDividerRe.test(curTrim)) {
+          j++;
+          continue;
+        }
+
+        let buf = curLine;
+        const isRowComplete = (b) => {
+          const bt = b.trim();
+          const pipes = countUnescapedPipes(bt);
+          if (bt.startsWith('|')) {
+            return bt.endsWith('|') && pipes >= expectedCols + 1;
+          }
+          return pipes >= expectedCols - 1 && !/\|\s*$/.test(bt) ? false : pipes >= expectedCols;
+        };
+
+        while (!isRowComplete(buf) && j + 1 < rawLines.length) {
+          let look = j + 1;
+          while (look < rawLines.length && !rawLines[look].trim()) look++;
+          if (look >= rawLines.length) break;
+
+          const nextLine = rawLines[look];
+          const nextTrim = nextLine.trim();
+          if (
+            headingRe.test(nextTrim) ||
+            hrRe.test(nextTrim) ||
+            quoteRe.test(nextTrim)
+          ) {
+            break;
+          }
+          // Stop if next non-blank line is already a complete standalone row of its own
+          if (
+            nextTrim.startsWith('|') &&
+            nextTrim.endsWith('|') &&
+            countUnescapedPipes(nextTrim) >= expectedCols + 1 &&
+            parsePipeRow(buf).length >= expectedCols
+          ) {
+            break;
+          }
+          // Only cross blank lines if the continuation actually contains `|` (or leads to one before next block)
+          if (look > j + 1) {
+            let hasClosingPipe = nextTrim.includes('|');
+            if (!hasClosingPipe) {
+              let k = look + 1;
+              while (k < rawLines.length && k <= look + 3) {
+                const kt = rawLines[k].trim();
+                if (!kt) { k++; continue; }
+                if (headingRe.test(kt) || hrRe.test(kt) || quoteRe.test(kt)) break;
+                if (kt.includes('|')) { hasClosingPipe = true; break; }
+                k++;
+              }
+            }
+            if (!hasClosingPipe) break;
+          }
+
+          buf = `${buf.trimEnd()} ${nextTrim}`;
+          j = look;
+        }
+
+        const parsedRow = parsePipeRow(buf);
+        if (parsedRow.length >= 2) {
+          rows.push(parsedRow);
+        }
+        j++;
+      }
+
+      i = j - 1;
       if (rows.length >= 1) {
         const colCount = Math.max(...rows.map(r => r.length));
         let tbl = `<table class="note-table" style="${_TABLE_STYLE}"><tbody>`;
