@@ -1244,6 +1244,8 @@ async function _executePaletteItem(item) {
     document.getElementById('btn-perplexity-digest')?.click();
   } else if (cmd === 'gemini-digest') {
     document.getElementById('btn-gemini-digest')?.click();
+  } else if (cmd === 'bulk-annotate') {
+    document.getElementById('btn-bulk-annotate')?.click();
   } else if (cmd === 'open-digest') {
     const npPanel = document.getElementById('notepad-panel');
     if (npPanel && !npPanel.classList.contains('open')) {

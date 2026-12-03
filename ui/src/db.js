@@ -718,7 +718,7 @@ export async function dbLoadAnnotations(pfid) {
   }
 }
 
-export async function dbCreateAnnotation(ann) {
+export async function dbCreateAnnotation(ann, opts = {}) {
   const annRec = {
     id: ann.id,
     pdf_file_id: ann.pdf_file_id,
@@ -731,7 +731,9 @@ export async function dbCreateAnnotation(ann) {
   await safeDbWrite(db, 'annotations', 'upsert', annRec);
   const pdfId = ann.pdf_file_id;
   scheduleDebouncedLocalAnnsSave(pdfId, () => S.annotations);
-  broadcastSync({ type: 'ANNOTATIONS_CHANGED', pdfId });
+  if (!opts?.skipBroadcast) {
+    broadcastSync({ type: 'ANNOTATIONS_CHANGED', pdfId });
+  }
 }
 
 export async function dbUpdateAnnColor(id, hex_color) {
@@ -796,11 +798,19 @@ export async function dbClearAllBookmarks(pfid) {
 }
 
 // ── Notes ──
-export async function dbCreateNote(annotation_id, note_html, order_index) {
-  const id = 'note_' + Date.now();
+let _noteIdSeq = 0;
+
+export function broadcastAnnotationsChanged(pdfId = null) {
+  broadcastSync(pdfId ? { type: 'ANNOTATIONS_CHANGED', pdfId } : { type: 'ANNOTATIONS_CHANGED' });
+}
+
+export async function dbCreateNote(annotation_id, note_html, order_index, opts = {}) {
+  const id = 'note_' + Date.now() + '_' + (++_noteIdSeq).toString(36) + Math.random().toString(36).slice(2, 5);
   const noteRec = { id, annotation_id, note_html, order_index };
   await safeDbWrite(db, 'annotation_notes', 'upsert', noteRec);
-  broadcastSync({ type: 'ANNOTATIONS_CHANGED' });
+  if (!opts?.skipBroadcast) {
+    broadcastSync({ type: 'ANNOTATIONS_CHANGED' });
+  }
   return noteRec;
 }
 

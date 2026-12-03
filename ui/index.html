@@ -402,6 +402,7 @@
         <button class="tb-btn casebar__btn casebar__btn--gemini" id="btn-gemini-digest" title="Extract PDF text + Subfolder Instruction and auto-digest in your Subject's Gemini Notebook" aria-label="Case Digest (Gemini)">
           <svg class="icon" aria-hidden="true"><use href="#i-spark"/></svg><span>Gemini<span class="cb-ext"> Digest</span></span>
         </button>
+        <button class="tb-btn casebar__btn" id="btn-bulk-annotate" title="Insert Codal Annotations (Auto-Highlight &amp; Annotate from Gemini / Markdown)" aria-label="Insert Annotations"><svg class="icon" aria-hidden="true"><use href="#i-highlight"/></svg><span>Insert<span class="cb-ext"> Annotations</span></span></button>
         <button class="tb-btn casebar__btn" id="btn-print-studio" title="Open Legal Print Studio — Customize &amp; Print Notes, Case Digests, Folder Docs &amp; Summary Tables" aria-label="Open Legal Print Studio">
           <svg class="icon" aria-hidden="true"><use href="#i-printer"/></svg><span>Print<span class="cb-ext"> Studio</span></span>
         </button>
@@ -1399,6 +1400,84 @@
   </div>
 </div>
 
+<!-- Bulk Codal Auto-Annotator Modal -->
+<div class="modal-ov" id="mo-bulk-annotate" role="dialog" aria-modal="true" aria-labelledby="ba-modal-title">
+  <div class="modal-box ba-modal-box">
+    <div class="ba-modal-hd">
+      <div class="ba-modal-title-wrap">
+        <h3 id="ba-modal-title" class="ba-modal-title">
+          <svg class="icon" aria-hidden="true"><use href="#i-highlight"/></svg>
+          <span>Insert Codal Annotations</span>
+        </h3>
+        <div id="ba-modal-sub" class="ba-modal-sub">No PDF loaded</div>
+      </div>
+      <button type="button" class="btn-sec ba-close-btn" data-close="mo-bulk-annotate" aria-label="Close">
+        <svg class="icon" aria-hidden="true"><use href="#i-close"/></svg>
+      </button>
+    </div>
+
+    <div class="ba-modal-body">
+      <div class="ba-input-panel">
+        <div class="ba-panel-head">
+          <label for="ba-input" class="ba-label">Paste Gemini / NotebookLM Output or Markdown</label>
+          <span class="ba-hint">Supports rich HTML paste, tables, quotes, &amp; section breakdowns</span>
+        </div>
+        <textarea id="ba-input" class="ba-textarea" rows="8" spellcheck="false"
+          placeholder="Paste codal breakdown here (e.g. ### Rule 122, #### Section 8, Overview, Phrase-by-Phrase Annotations, Permutations)..."></textarea>
+
+        <div class="ba-controls-grid">
+          <div class="ba-control-group">
+            <span class="ba-label">Highlight Color</span>
+            <div id="ba-colors" class="ba-colors" role="radiogroup" aria-label="Highlight color"></div>
+          </div>
+
+          <div class="ba-control-group">
+            <label for="ba-scope" class="ba-label">Search Scope</label>
+            <div class="ba-scope-row">
+              <select id="ba-scope" class="ba-select">
+                <option value="smart">Smart Auto (Full PDF)</option>
+                <option value="nearby">Near Current Page (±15 pages)</option>
+                <option value="custom">Custom Page Range</option>
+              </select>
+              <div id="ba-custom-range" class="ba-custom-range ba-hidden">
+                <input type="number" id="ba-page-from" class="ba-page-inp" min="1" value="1" aria-label="From page" title="From page">
+                <span class="ba-range-sep">to</span>
+                <input type="number" id="ba-page-to" class="ba-page-inp" min="1" value="1" aria-label="To page" title="To page">
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="ba-options-row">
+          <label class="ba-check-label">
+            <input type="checkbox" id="ba-combine-notes">
+            <span>Combine Overview &amp; Permutations into 1 section note</span>
+          </label>
+          <label class="ba-check-label ba-hidden" id="ba-apply-tag-wrap">
+            <input type="checkbox" id="ba-apply-tag" checked>
+            <span>Apply active tag: <strong id="ba-apply-tag-name"></strong></span>
+          </label>
+        </div>
+
+        <div class="ba-action-bar">
+          <button type="button" class="btn-gold" id="ba-btn-analyze">Analyze &amp; Match</button>
+          <button type="button" class="btn-sec" id="ba-btn-clear">Clear</button>
+          <button type="button" class="btn-sec ba-btn-undo ba-hidden" id="ba-btn-undo">Undo Last Insert</button>
+        </div>
+      </div>
+
+      <div id="ba-progress" class="ba-progress ba-hidden" role="status" aria-live="polite"></div>
+      <div id="ba-summary" class="ba-summary ba-hidden"></div>
+      <div id="ba-preview-list" class="ba-preview-list"></div>
+    </div>
+
+    <div class="ba-modal-ft">
+      <button type="button" class="btn-sec" data-close="mo-bulk-annotate">Cancel</button>
+      <button type="button" class="btn-gold" id="ba-btn-insert" disabled>Insert Selected (0)</button>
+    </div>
+  </div>
+</div>
+
 <!-- Fullscreen Diagram Lightbox Modal -->
 <div class="modal-ov" id="mo-diagram-lightbox" style="z-index:4000; padding:10px; background:rgba(4,7,15,0.72);">
   <div style="position:relative; width:96vw; height:94vh; max-width:96vw; max-height:94vh; display:flex; flex-direction:column; background:var(--surface); border:1px solid var(--border, var(--rule)); border-radius:12px; box-shadow:0 24px 72px rgba(0,0,0,0.45); overflow:hidden;">
@@ -1981,6 +2060,10 @@
         <button type="button" class="palette__item" role="option" aria-selected="false" data-cmd="gemini-digest">
           <span class="palette__item-label">Case Digest (Gemini)</span>
           <span class="palette__item-hint">Gemini</span>
+        </button>
+        <button type="button" class="palette__item" role="option" aria-selected="false" data-cmd="bulk-annotate">
+          <span class="palette__item-label">Insert Codal Annotations</span>
+          <span class="palette__item-hint">Bulk Annotate</span>
         </button>
         <button type="button" class="palette__item" role="option" aria-selected="false" data-cmd="open-digest">
           <span class="palette__item-label">Focus Case Digest Editor</span>

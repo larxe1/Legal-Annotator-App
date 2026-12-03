@@ -6,7 +6,7 @@ import { toast, autosave, openModal, closeModal, closeOtherPanels, jumpToPage } 
 import { normalizeHexColor, getColorCategoryForHex } from './colors.js';
 import {
   dbCreateAnnotation, dbUpdateAnnColor, dbDelAnnotation,
-  dbCreateNote, dbUpdateNote, dbDelNote,
+  dbCreateNote, dbUpdateNote, dbDelNote, broadcastAnnotationsChanged,
 } from './db.js';
 import { handlePaste, handleCopy, showTablePicker, insertBannerHeader, toggleGrayOut, handleEditorKeyDown, outdentLine, indentLine, applyEditorHighlight, copyFirstSummaryTable } from './tablepicker.js';
 import { openPdfLinkModal, insertWebLink } from './pdflink.js';
@@ -35,13 +35,19 @@ function _notifyAnnotationsChanged() {
   }
 }
 
+let _annIdSeq = 0;
+
+function _nextAnnId() {
+  return 'ann_' + Date.now() + '_' + (++_annIdSeq).toString(36) + Math.random().toString(36).slice(2, 5);
+}
+
 // ── Create annotation (text or box) ──
 export async function createAnnotation(pageNum, rects, text, mode_) {
   if (!S.curPDF) return;
   const trueId = S.curPDF.linked_pdf_id || S.curPDF.id;
   const activeTag = getActiveQuickTag();
   const ann = {
-    id: 'ann_' + Date.now(),
+    id: _nextAnnId(),
     pdf_file_id: trueId,
     page: pageNum,
     rects,
@@ -72,6 +78,201 @@ export async function createAnnotation(pageNum, rects, text, mode_) {
   } catch (e) {
     autosave('err');
     toast('Save failed — check connection');
+  }
+}
+
+/**
+ * Persist and render a batch of bulk-created highlights and appended notes.
+ * Suppresses per-item sync broadcasts and emits one batch update at the end.
+ */
+export async function createAnnotationBatch(entries, opts = {}) {
+  if (!S.curPDF || !Array.isArray(entries) || !entries.length) {
+    return { createdAnnIds: [], appendedNotes: [], touchedPages: [], totalNotesCreated: 0 };
+  }
+  if (!Array.isArray(S.annotations)) S.annotations = [];
+
+  const trueId = S.curPDF.linked_pdf_id || S.curPDF.id;
+  const createdAnnIds = [];
+  const appendedNotes = [];
+  const touchedPageSet = new Set();
+  let totalNotesCreated = 0;
+
+  const collectPages = (ann) => {
+    for (const p of getAnnotationPages(ann)) {
+      touchedPageSet.add(p);
+    }
+  };
+
+  autosave('saving');
+  try {
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      if (!entry) {
+        opts.onProgress?.(i + 1, entries.length);
+        continue;
+      }
+
+      const existing = (entry.action === 'append' && entry.existingAnnId)
+        ? S.annotations.find(a => String(a.id) === String(entry.existingAnnId))
+        : null;
+
+      if (existing) {
+        if (!Array.isArray(existing.notes)) existing.notes = [];
+        for (const html of (entry.notes || [])) {
+          if (!html) continue;
+          const note = await dbCreateNote(existing.id, html, existing.notes.length, { skipBroadcast: true });
+          existing.notes.push(note);
+          appendedNotes.push({ annId: existing.id, noteId: note.id });
+          totalNotesCreated++;
+        }
+        collectPages(existing);
+      } else {
+        const page = Number(entry.page) || getAnnotationPages({ rects: entry.rects })[0] || 1;
+        const ann = {
+          id: _nextAnnId(),
+          pdf_file_id: trueId,
+          page,
+          rects: Array.isArray(entry.rects) ? entry.rects : [],
+          highlighted_text: entry.highlighted_text || '',
+          hex_color: normalizeHexColor(entry.hex_color || opts.color || S.activeColor) || '#c9a84c',
+          highlight_mode: 'text',
+          notes: [],
+          tags: opts.tag ? [opts.tag] : [],
+        };
+        await dbCreateAnnotation(ann, { skipBroadcast: true });
+        S.annotations.push(ann);
+        S.annCounts[trueId] = (S.annCounts[trueId] || 0) + 1;
+        if (opts.tag) {
+          addTagToAnn(ann, opts.tag, { skipSaveAnn: true });
+        }
+        const notesList = Array.isArray(entry.notes) ? entry.notes : [];
+        for (let idx = 0; idx < notesList.length; idx++) {
+          const html = notesList[idx];
+          if (!html) continue;
+          const note = await dbCreateNote(ann.id, html, ann.notes.length, { skipBroadcast: true });
+          ann.notes.push(note);
+          totalNotesCreated++;
+        }
+        createdAnnIds.push(ann.id);
+        collectPages(ann);
+      }
+
+      opts.onProgress?.(i + 1, entries.length);
+    }
+
+    const touchedPages = Array.from(touchedPageSet).sort((a, b) => a - b);
+    invalidateAnnotationPageIndex();
+    updateAnnBadge(trueId);
+    scheduleDebouncedLocalAnnsSave(trueId, () => S.annotations);
+    for (const p of touchedPages) {
+      drawPageAnnotations(p);
+    }
+    if (S.selAnn && document.getElementById('ann-panel')?.classList.contains('open')) {
+      const selId = String(S.selAnn.id);
+      if (appendedNotes.some(n => String(n.annId) === selId)) {
+        renderNotes(S.selAnn);
+      }
+      updateAnnPanelNav(S.selAnn);
+    }
+    _notifyAnnotationsChanged();
+    broadcastAnnotationsChanged(trueId);
+    autosave('saved');
+    return { createdAnnIds, appendedNotes, touchedPages, totalNotesCreated };
+  } catch (e) {
+    autosave('err');
+    throw e;
+  }
+}
+
+/**
+ * Undo a prior createAnnotationBatch() call by removing created highlights and appended notes.
+ */
+export async function undoAnnotationBatch(batchResult) {
+  if (!batchResult || typeof batchResult !== 'object') {
+    return { removedAnns: 0, removedNotes: 0 };
+  }
+  const createdAnnIds = Array.isArray(batchResult.createdAnnIds) ? batchResult.createdAnnIds : [];
+  const appendedNotes = Array.isArray(batchResult.appendedNotes) ? batchResult.appendedNotes : [];
+  if (!createdAnnIds.length && !appendedNotes.length) {
+    return { removedAnns: 0, removedNotes: 0 };
+  }
+
+  const trueId = S.curPDF?.linked_pdf_id || S.curPDF?.id || S.currentPdfId || null;
+  const touchedPageSet = new Set(
+    Array.isArray(batchResult.touchedPages)
+      ? batchResult.touchedPages.map(Number).filter(p => Number.isFinite(p) && p > 0)
+      : []
+  );
+  let removedAnns = 0;
+  let removedNotes = 0;
+  let selAnnAffected = false;
+
+  autosave('saving');
+  try {
+    for (const annId of createdAnnIds) {
+      const existing = Array.isArray(S.annotations)
+        ? S.annotations.find(a => String(a.id) === String(annId))
+        : null;
+      if (existing) {
+        for (const p of getAnnotationPages(existing)) touchedPageSet.add(p);
+        if (trueId) {
+          S.annCounts[trueId] = Math.max(0, (S.annCounts[trueId] || 0) - 1);
+        }
+      }
+      if (S.selAnn && String(S.selAnn.id) === String(annId)) {
+        closeAnnPanel();
+      }
+      clearAnnMark(annId);
+      await dbDelAnnotation(annId);
+      if (Array.isArray(S.annotations)) {
+        S.annotations = S.annotations.filter(a => String(a.id) !== String(annId));
+      }
+      onAnnDeleted(annId);
+      removedAnns++;
+    }
+
+    for (const item of appendedNotes) {
+      if (!item || !item.noteId) continue;
+      const { annId, noteId } = item;
+      await dbDelNote(noteId);
+      const ann = Array.isArray(S.annotations)
+        ? S.annotations.find(a => String(a.id) === String(annId))
+        : null;
+      if (ann && Array.isArray(ann.notes)) {
+        for (const p of getAnnotationPages(ann)) touchedPageSet.add(p);
+        const idx = ann.notes.findIndex(n => String(n.id) === String(noteId));
+        if (idx !== -1) {
+          ann.notes.splice(idx, 1);
+        }
+      }
+      if (S.selAnn && String(S.selAnn.id) === String(annId)) {
+        selAnnAffected = true;
+      }
+      removedNotes++;
+    }
+
+    const touchedPages = Array.from(touchedPageSet).sort((a, b) => a - b);
+    invalidateAnnotationPageIndex();
+    if (trueId) {
+      updateAnnBadge(trueId);
+      scheduleDebouncedLocalAnnsSave(trueId, () => S.annotations);
+    }
+    for (const p of touchedPages) {
+      drawPageAnnotations(p);
+    }
+    if (S.selAnn && document.getElementById('ann-panel')?.classList.contains('open')) {
+      if (selAnnAffected) {
+        renderNotes(S.selAnn);
+      }
+      updateAnnPanelNav(S.selAnn);
+    }
+    _notifyAnnotationsChanged();
+    broadcastAnnotationsChanged(trueId);
+    autosave('saved');
+    return { removedAnns, removedNotes };
+  } catch (e) {
+    autosave('err');
+    throw e;
   }
 }
 

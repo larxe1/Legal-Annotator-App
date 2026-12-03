@@ -140,9 +140,13 @@ async function init() {
   safeInit(() => import('./ocr-studio.js').then(m => m.initReaderOcrStatusPill?.()).catch(e => console.warn('[Init] OcrStatusPill unavailable:', e)), 'OcrStatusPill');
   safeInit(() => import('./smart-copy.js').then(m => m.initSmartCopy?.()).catch(e => console.warn('[Init] SmartCopy unavailable:', e)), 'SmartCopy');
   safeInit(() => import('./tags.js').then(m => m.initTagsPanel?.()).catch(e => console.warn('[Init] TagsPanel unavailable:', e)), 'TagsPanel');
+  safeInit(() => import('./bulk-annotate.js').then(m => m.initBulkAnnotate?.()).catch(e => console.warn('[Init] BulkAnnotate unavailable:', e)), 'BulkAnnotate');
 
   document.getElementById('btn-ocr-pdf')?.addEventListener('click', () => {
     import('./ocr.js').then(m => m.openOcrToolModal?.()).catch(e => console.warn('[OCR] openOcrToolModal error:', e));
+  });
+  document.getElementById('btn-bulk-annotate')?.addEventListener('click', () => {
+    import('./bulk-annotate.js').then(m => m.openBulkAnnotateModal?.()).catch(e => console.warn('[BulkAnnotate] openBulkAnnotateModal error:', e));
   });
   document.getElementById('btn-tags')?.addEventListener('click', () => {
     import('./tags.js').then(m => m.toggleTagsPanel?.()).catch(e => console.warn('[Tags] toggleTagsPanel error:', e));

@@ -229,7 +229,7 @@ function renderInlineMarkdown(str) {
   let s = escapeHtmlText(str);
   s = s.replace(/`([^`]+)`/g, '<code>$1</code>');
   s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+|mailto:[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
-  s = s.replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>');
+  s = s.replace(/\*\*((?:(?!\*\*).)+)\*\*/g, '<b>$1</b>');
   s = s.replace(/__([^_]+)__/g, '<b>$1</b>');
   s = s.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1<i>$2</i>');
   return s;
@@ -243,7 +243,7 @@ function renderMarkdownTableCell(cellText) {
   return cleanTableCellInner(rendered) || '<br>';
 }
 
-function parseMixedMarkdownToHtml(text) {
+export function parseMixedMarkdownToHtml(text) {
   if (!text) return null;
   const rawLines = text.replace(/\r\n?/g, '\n').split('\n');
   const hasMarkdownSyntax = rawLines.some(l =>

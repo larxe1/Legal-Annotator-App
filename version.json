@@ -1,7 +1,7 @@
 {
-    "version":  "1.29.0",
-    "build":  103,
-    "updatedAt":  "2026-12-03T04:22:55Z",
+    "version":  "1.30.0",
+    "build":  104,
+    "updatedAt":  "2026-12-03T05:52:38Z",
     "downloadUrl":  "https://github.com/larxe1/Legal-Annotator-App/releases/latest/download/Legal-Annotator.exe",
-    "notes":  "Fix cross-page highlighting and add distinct alternating highlight tones, Soft/Underline/Marker styles, rounded phrase gaps, and hover spotlight."
+    "notes":  "Add Insert Annotations tool to automatically match and highlight codal sections and phrases from Gemini/Markdown output with preview, typo-tolerant fuzzy matching, duplicate detection, and batch undo."
 }
