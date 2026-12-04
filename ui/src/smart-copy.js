@@ -8,6 +8,7 @@ import { S } from './state.js';
 import { toast } from './ui.js';
 import { safeStorageGet, safeStorageSet } from './storage.js';
 import { dbGetSetting, dbSetSetting } from './db.js';
+import { parsePageRangeSpec, buildPageRangeText } from './page-range.js';
 
 const _cloudCheckedFolders = new Set();
 
@@ -966,6 +967,117 @@ export async function copyEntirePdfTextSmart() {
         btn.title = originalTitle;
       }
     }
+  }
+}
+
+let _isCopyingRange = false;
+
+/**
+ * Copies plain text from specific pages only (no digest instructions).
+ *
+ * @param {string} spec - e.g. "50-100", "5, 8, 12-15", "90-"
+ * @param {{pageMarkers?:boolean, onProgress?:(done:number,total:number)=>void}} [opts]
+ * @returns {Promise<boolean>} true when text was copied
+ */
+export async function copyPdfPageRangeText(spec, { pageMarkers = false, onProgress } = {}) {
+  if (_isCopyingRange) return false;
+
+  if (!S.pdfDoc || !S.totalPages || S.totalPages <= 0) {
+    toast('No PDF is currently open');
+    return false;
+  }
+
+  const parsed = parsePageRangeSpec(spec, S.totalPages);
+  if (!parsed.ok) {
+    toast(parsed.error);
+    return false;
+  }
+
+  _isCopyingRange = true;
+  const doc = S.pdfDoc;
+  const total = S.totalPages;
+  const trueId = S.curPDF ? (S.curPDF.linked_pdf_id || S.curPDF.id) : null;
+  const specLabel = String(spec).trim();
+
+  const getPageText = async (pageNum) => {
+    const page = await doc.getPage(pageNum);
+    const tc = await page.getTextContent();
+    let pageText = '';
+    if (tc?.items?.length > 0) {
+      pageText = formatPageTextContent(tc, page.getViewport({ scale: 1.0 }), pageNum);
+    }
+
+    if (!pageText || !pageText.trim()) {
+      if (trueId) {
+        try {
+          const ocrMod = await import('./ocr.js').catch(() => null);
+          if (ocrMod && typeof ocrMod.getOcrPageText === 'function') {
+            const ocrText = await ocrMod.getOcrPageText(trueId, pageNum);
+            if (ocrText && ocrText.trim()) {
+              pageText = stripPageNumbersAndFooters(ocrText, pageNum);
+            }
+          }
+        } catch (ocrErr) {
+          console.warn(`[smart-copy] OCR fallback for page ${pageNum}:`, ocrErr);
+        }
+      }
+    }
+    return pageText || '';
+  };
+
+  try {
+    const result = await buildPageRangeText(parsed.pages, getPageText, {
+      pageMarkers: !!pageMarkers,
+      isCancelled: () => doc !== S.pdfDoc,
+      onProgress: (done, count) => {
+        if (typeof onProgress === 'function') {
+          try { onProgress(done, count); } catch (_) { /* ignore UI callback errors */ }
+        }
+      },
+    });
+
+    let finalText = result.text;
+    if (!pageMarkers) finalText = stripPageNumbersAndFooters(finalText);
+    finalText = (finalText || '').trim();
+
+    if (!finalText) {
+      toast(`No selectable text on pages ${specLabel} (scanned pages may need Scan OCR first).`);
+      return false;
+    }
+
+    const ok = await copyToClipboard(finalText);
+    if (!ok) {
+      toast('Failed to copy to clipboard. Please check clipboard permissions.');
+      return false;
+    }
+
+    const wordCount = finalText.split(/\s+/).filter(Boolean).length;
+    const wordLabel = wordCount === 1 ? '1 word' : `${wordCount.toLocaleString()} words`;
+    const n = parsed.pages.length;
+    const first = parsed.pages[0];
+    const last = parsed.pages[n - 1];
+    const contiguous = last - first + 1 === n;
+    let msg;
+    if (n === 1) {
+      msg = `Copied page ${first} (${wordLabel})`;
+    } else if (contiguous) {
+      msg = `Copied pages ${first}–${last} (${n} pages, ${wordLabel})`;
+    } else {
+      msg = `Copied ${n} pages (${wordLabel})`;
+    }
+    if (parsed.clamped) msg += ` — range trimmed to last page ${total}`;
+    toast(msg);
+    return true;
+  } catch (err) {
+    if (err && err.message === 'cancelled') {
+      toast('Copy stopped: the PDF changed.');
+    } else {
+      console.error('[smart-copy] Page range copy error:', err);
+      toast(`Copy stopped: ${err?.message || err}`);
+    }
+    return false;
+  } finally {
+    _isCopyingRange = false;
   }
 }
 
@@ -2913,6 +3025,95 @@ export function initSmartCopy() {
   updateCopyInstructionButtonState();
   hydrateGlobalCopyInstructionsFromCloud();
 
+  // 5. "Copy Pages" modal (#btn-copy-pages → #mo-copy-pages)
+  const btnCopyPages = document.getElementById('btn-copy-pages');
+  const copyPagesModal = document.getElementById('mo-copy-pages');
+  const copyPagesInput = document.getElementById('copy-pages-input');
+  const copyPagesMarkers = document.getElementById('copy-pages-markers');
+  const copyPagesStatus = document.getElementById('copy-pages-status');
+  const copyPagesGo = document.getElementById('btn-copy-pages-go');
+  const copyPagesTotal = document.getElementById('copy-pages-total');
+
+  const setCopyPagesStatus = (msg) => {
+    if (copyPagesStatus) copyPagesStatus.textContent = msg || '';
+  };
+
+  async function runCopyPagesFromModal() {
+    if (!copyPagesInput || copyPagesGo?.disabled) return;
+    const specValue = copyPagesInput.value;
+
+    if (!S.pdfDoc || !S.totalPages || S.totalPages <= 0) {
+      setCopyPagesStatus('No PDF is currently open');
+      toast('No PDF is currently open');
+      return;
+    }
+
+    const parsed = parsePageRangeSpec(specValue, S.totalPages);
+    if (!parsed.ok) {
+      setCopyPagesStatus(parsed.error);
+      toast(parsed.error);
+      return;
+    }
+
+    if (copyPagesGo) copyPagesGo.disabled = true;
+    setCopyPagesStatus(`Extracting 0 / ${parsed.pages.length} pages…`);
+    try {
+      const ok = await copyPdfPageRangeText(specValue, {
+        pageMarkers: !!copyPagesMarkers?.checked,
+        onProgress: (done, count) => setCopyPagesStatus(`Extracting ${done} / ${count} pages…`),
+      });
+      if (ok) {
+        safeStorageSet('copy_pages_last_spec', specValue.trim());
+        setCopyPagesStatus('');
+        copyPagesModal?.classList.remove('open');
+      } else {
+        setCopyPagesStatus('');
+      }
+    } finally {
+      if (copyPagesGo) copyPagesGo.disabled = false;
+    }
+  }
+
+  if (btnCopyPages) {
+    btnCopyPages.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (!S.pdfDoc || !S.totalPages || S.totalPages <= 0) {
+        toast('No PDF is currently open');
+        return;
+      }
+      if (!copyPagesModal) return;
+      copyPagesModal.classList.add('open');
+      if (copyPagesTotal) copyPagesTotal.textContent = `of ${S.totalPages} pages`;
+      setCopyPagesStatus('');
+      if (copyPagesMarkers) copyPagesMarkers.checked = safeStorageGet('copy_pages_markers') === 'true';
+      if (copyPagesInput) {
+        if (!copyPagesInput.value.trim()) {
+          copyPagesInput.value =
+            safeStorageGet('copy_pages_last_spec') ||
+            String(S.curPage || document.getElementById('pg-input')?.value || 1);
+        }
+        copyPagesInput.focus();
+        copyPagesInput.select();
+      }
+    });
+  }
+
+  copyPagesMarkers?.addEventListener('change', () => {
+    safeStorageSet('copy_pages_markers', copyPagesMarkers.checked ? 'true' : 'false');
+  });
+
+  copyPagesInput?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      runCopyPagesFromModal();
+    }
+  });
+
+  copyPagesGo?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    runCopyPagesFromModal();
+  });
+
   const btnPplx = document.getElementById('btn-perplexity-digest');
   if (btnPplx) {
     btnPplx.addEventListener('click', (e) => {
@@ -2973,6 +3174,7 @@ export function initSmartCopy() {
 if (typeof window !== 'undefined') {
   window.copySelectedTextClean = copySelectedTextClean;
   window.copyEntirePdfTextSmart = copyEntirePdfTextSmart;
+  window.copyPdfPageRangeText = copyPdfPageRangeText;
   window.openPerplexityDigestForCurrentPdf = openPerplexityDigestForCurrentPdf;
   window.runPerplexityDigestForPdf = runPerplexityDigestForPdf;
   window.runBatchPerplexityDigestForFolders = runBatchPerplexityDigestForFolders;

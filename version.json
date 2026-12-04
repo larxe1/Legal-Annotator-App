@@ -1,7 +1,7 @@
 {
-    "version":  "1.30.2",
-    "build":  106,
-    "updatedAt":  "2026-12-03T11:31:43Z",
+    "version":  "1.31.0",
+    "build":  107,
+    "updatedAt":  "2026-12-04T01:34:51Z",
     "downloadUrl":  "https://github.com/larxe1/Legal-Annotator-App/releases/latest/download/Legal-Annotator.exe",
-    "notes":  "Drop empty container phrase headings when commentary lives in bullet sub-phrases, match out-of-order sub-phrases without overlap, and fix standalone PDF citation chip matching."
+    "notes":  "Add Copy Pages: copy plain text from specific pages only (e.g. 50-100), separate from the digest Copy Text button."
 }

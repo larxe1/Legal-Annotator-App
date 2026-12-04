@@ -396,6 +396,7 @@
         <button class="tb-btn casebar__btn" id="btn-copy-pdf-instr" title="Add or edit instructions included when copying PDF text in this subfolder" aria-label="Add or edit copy text instructions">
           <span>+<span class="cb-ext"> Add</span> Instruction</span>
         </button>
+        <button class="tb-btn casebar__btn" id="btn-copy-pages" title="Copy plain text from specific pages only (e.g. pages 50-100). No digest instructions added." aria-label="Copy text from specific pages"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy<span class="cb-ext"> Pages</span></span></button>
         <button class="tb-btn casebar__btn casebar__btn--primary" id="btn-perplexity-digest" title="Extract PDF text + Subfolder Instruction and auto-digest in your Perplexity 'Law' Project" aria-label="Case Digest (Perplexity)">
           <svg class="icon" aria-hidden="true"><use href="#i-spark"/></svg><span>Perplexity<span class="cb-ext"> Digest</span></span>
         </button>
@@ -1821,6 +1822,28 @@
         <button class="btn-sec" data-close="mo-copy-instructions">Cancel</button>
         <button class="btn-gold" id="btn-copy-instr-save"><svg class="icon" aria-hidden="true"><use href="#i-save"/></svg><span>Save Instructions</span></button>
       </div>
+    </div>
+  </div>
+</div>
+
+<!-- Copy Text from Pages Modal -->
+<div class="modal-ov" id="mo-copy-pages">
+  <div class="modal-box" style="max-width:420px; width:92%;">
+    <h3 style="margin-bottom:10px; display:flex; align-items:center; gap:8px;"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy Text from Pages</span></h3>
+    <label for="copy-pages-input" style="display:block; font-size:11px; color:var(--ink-muted, var(--muted)); font-weight:600; margin-bottom:4px;">Pages</label>
+    <div style="display:flex; align-items:center; gap:8px; margin-bottom:8px;">
+      <input type="text" id="copy-pages-input" inputmode="numeric" autocomplete="off" placeholder="e.g. 50-100" style="flex:1; min-width:0; box-sizing:border-box; background:var(--surface-paper); border:1px solid var(--border, var(--rule)); border-radius:6px; color:var(--ink); font-family:var(--font-ui); font-size:13px; padding:8px 10px; outline:none;">
+      <span id="copy-pages-total" style="font-size:12px; color:var(--ink-muted, var(--muted)); white-space:nowrap;"></span>
+    </div>
+    <p style="font-size:11.5px; color:var(--ink-muted, var(--muted)); line-height:1.5; margin-bottom:10px;">Use the page numbers shown in the page box. Examples: 50-100 · 5, 8, 12-15 · 90- (to the end). Copies plain text only — no digest instructions.</p>
+    <label style="display:flex; align-items:center; gap:8px; font-size:12.5px; color:var(--ink); margin-bottom:10px; cursor:pointer;">
+      <input type="checkbox" id="copy-pages-markers">
+      <span>Add page markers (--- Page N ---)</span>
+    </label>
+    <div id="copy-pages-status" aria-live="polite" style="font-size:11.5px; color:var(--ink-muted, var(--muted)); min-height:16px; margin-bottom:10px;"></div>
+    <div class="modal-acts">
+      <button class="btn-sec" data-close="mo-copy-pages">Cancel</button>
+      <button class="btn-gold" id="btn-copy-pages-go"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy Pages</span></button>
     </div>
   </div>
 </div>
