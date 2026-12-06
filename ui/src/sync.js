@@ -387,6 +387,31 @@ export function initRealtimeSync() {
             }
             return;
           }
+          if (key.startsWith('folder_read_pos_')) {
+            if (payload.eventType === 'DELETE' || !payload.new?.value) return;
+            const folderId = key.slice('folder_read_pos_'.length);
+            if (folderId) {
+              try {
+                const fdv = document.getElementById('folder-doc-viewer');
+                const isViewerOpen = !!(fdv && fdv.style && fdv.style.display && fdv.style.display !== 'none' && S.activeFolderId === folderId);
+                const ed = document.getElementById('folder-doc-editor');
+                const isTyping = !!(ed && document.activeElement === ed);
+                if (isViewerOpen && !isTyping) {
+                  const { parseFolderReadPosPayload, restoreFolderScrollPosition } = await import('./ui.js');
+                  const { safeStorageGet, safeStorageSet } = await import('./storage.js');
+                  const localPos = parseFolderReadPosPayload(safeStorageGet('folder_read_pos_' + folderId));
+                  const cloudPos = parseFolderReadPosPayload(payload.new.value);
+                  if (cloudPos.updatedAt > (localPos.updatedAt || 0)) {
+                    safeStorageSet('folder_read_pos_' + folderId, JSON.stringify(cloudPos));
+                    restoreFolderScrollPosition(folderId, cloudPos, true);
+                  }
+                }
+              } catch (err) {
+                console.warn('[Sync] Realtime folder_read_pos update error', err);
+              }
+            }
+            return;
+          }
           if (!S.curPDF) {
             if (key === 'gn_open_tabs_v1') {
               import('./goodnotes-ui.js').then(m => m.renderDocTabs?.()).catch(() => {});

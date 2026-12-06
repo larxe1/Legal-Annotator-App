@@ -972,7 +972,9 @@ function ensureDesktopBridgeStyles() {
       z-index: 1250;
       display: flex;
       align-items: center;
+      flex-wrap: wrap;
       gap: 10px;
+      max-width: min(480px, calc(100vw - 40px));
       padding: 9px 14px;
       background: var(--surface-paper, var(--surface, #1c1916));
       border: 1px solid var(--accent, #164a38);
@@ -988,9 +990,40 @@ function ensureDesktopBridgeStyles() {
     #desktop-update-pill[data-tone="error"] {
       border-color: var(--danger, #8f2622);
       color: var(--danger, #8f2622);
+      user-select: text;
     }
     #desktop-update-pill[data-tone="ok"] {
       border-color: var(--cb-sage-text, var(--accent, #164a38));
+    }
+    .dup-err-msg {
+      flex: 1 1 220px;
+      line-height: 1.35;
+      word-break: break-word;
+    }
+    .dup-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      margin-left: auto;
+    }
+    .dup-btn {
+      background: var(--surface-2, #25211d);
+      border: 1px solid var(--rule-strong, var(--rule, #332d27));
+      color: var(--ink, #e6dfd4);
+      border-radius: var(--radius-s, 4px);
+      padding: 3px 8px;
+      font-family: inherit;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .dup-btn:hover {
+      border-color: var(--accent, #164a38);
+    }
+    .dup-btn--primary {
+      background: var(--accent, #164a38);
+      border-color: var(--accent, #164a38);
+      color: var(--accent-ink, #f7f8f5);
     }
     #desktop-update-dismiss {
       background: transparent;
@@ -1353,9 +1386,50 @@ function injectDesktopUI() {
   }
 }
 
+const EXTERNAL_RELEASES_URL = 'https://github.com/larxe1/Legal-Annotator-App/releases/latest';
 let _updateInfo = null;
 let _isUpdating = false;
 let _lastCheckTime = 0;
+
+function escapeHtml(str) {
+  return String(str ?? '').replace(/[&<>"']/g, ch => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;',
+  }[ch]));
+}
+
+async function openExternalUrl(url = EXTERNAL_RELEASES_URL) {
+  if (invoke) {
+    try {
+      await invoke('desktop_open_url', { url: String(url) });
+      return true;
+    } catch {}
+  }
+  try {
+    window.open(url, '_blank', 'noopener');
+    return true;
+  } catch {}
+  return false;
+}
+
+async function flushBeforeUpdate() {
+  // Flush notes and reading position before update so local and cloud state are saved
+  try {
+    const { flushNotepadSave } = await import('./notepad.js');
+    await flushNotepadSave();
+  } catch {}
+  try {
+    const { flushFolderDoc } = await import('./viewer.js');
+    await flushFolderDoc();
+  } catch {}
+  try {
+    const { flushCurrentReadingPosition } = await import('./ui.js');
+    flushCurrentReadingPosition({ useKeepalive: true });
+  } catch {}
+}
 
 function isAutoUpdateEnabled() {
   return safeStorageGet('desktop_auto_update_enabled', 'true') !== 'false';
@@ -1380,27 +1454,43 @@ async function performAutoUpdate(info) {
   if (_isUpdating || !info?.hasUpdate || !invoke) return;
   _isUpdating = true;
   const pill = getUpdatePill();
+  pill.onclick = null;
   pill.style.display = 'flex';
   pill.style.cursor = 'wait';
   pill.dataset.tone = 'ok';
   pill.innerHTML = `<span class="desktop-inline-row">${desktopSvgIcon('sync', 14)}<span>Auto-updating to Build #${info.remoteBuild}… Downloading in background (~32 MB)</span></span>`;
 
   try {
-    // Flush notes before update so local and cloud state are 100% saved
-    try {
-      const { flushNotepadSave } = await import('./notepad.js');
-      await flushNotepadSave();
-    } catch {}
+    await flushBeforeUpdate();
 
     pill.innerHTML = `<span class="desktop-inline-row">${desktopSvgIcon('clock', 14)}<span>Downloading update from GitHub (~32 MB)… Please wait</span></span>`;
     await invoke('desktop_apply_github_update', { downloadUrl: info.downloadUrl || null, expectedBuild: info.remoteBuild ?? null });
     pill.innerHTML = `<span class="desktop-inline-row">${desktopSvgIcon('check', 14)}<span>Update installed! Restarting Legal Annotator…</span></span>`;
   } catch (err) {
     _isUpdating = false;
-    pill.style.cursor = 'pointer';
+    pill.style.cursor = 'default';
     pill.dataset.tone = 'error';
-    pill.innerHTML = `<span class="desktop-inline-row">${desktopSvgIcon('alert', 14)}<span>Auto-update paused: ${err} (will retry automatically)</span></span>`;
-    setTimeout(() => { if (!_isUpdating) pill.style.display = 'none'; }, 8000);
+    const safeErr = escapeHtml(err?.message || err);
+    pill.innerHTML = `
+      <span class="desktop-inline-row dup-err-msg">${desktopSvgIcon('alert', 14)}<span>Auto-update failed: ${safeErr}</span></span>
+      <span class="dup-actions">
+        <button id="desktop-update-retry" class="dup-btn dup-btn--primary" type="button">Retry</button>
+        <button id="desktop-update-manual" class="dup-btn" type="button">Download manually</button>
+        <button id="desktop-update-dismiss" title="Dismiss" aria-label="Dismiss update error" type="button">${desktopSvgIcon('close', 13)}</button>
+      </span>
+    `;
+    pill.querySelector('#desktop-update-retry')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      performAutoUpdate(info);
+    });
+    pill.querySelector('#desktop-update-manual')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openExternalUrl(EXTERNAL_RELEASES_URL);
+    });
+    pill.querySelector('#desktop-update-dismiss')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      pill.style.display = 'none';
+    });
   }
 }
 
@@ -1494,20 +1584,37 @@ async function showDesktopStatusModal() {
   modal.querySelector('#dsm-check-update')?.addEventListener('click', async (e) => {
     const btn = e.currentTarget;
     const statusEl = modal.querySelector('#dsm-update-status');
+    if (_isUpdating) {
+      if (statusEl) {
+        statusEl.innerHTML = `<span class="dsm-accent-val desktop-inline-row">${desktopSvgIcon('clock', 13)}<span>Update is already downloading…</span></span>`;
+      }
+      return;
+    }
     btn.disabled = true;
     btn.innerHTML = `${desktopSvgIcon('clock', 13)}<span>Checking GitHub…</span>`;
     const info = await checkAndNotifyGitHubUpdate(true);
     if (info?.hasUpdate) {
+      if (_isUpdating) {
+        btn.disabled = false;
+        btn.innerHTML = `${desktopSvgIcon('sync', 13)}<span>Check for Updates</span>`;
+        if (statusEl) {
+          statusEl.innerHTML = `<span class="dsm-accent-val desktop-inline-row">${desktopSvgIcon('clock', 13)}<span>Update is already downloading…</span></span>`;
+        }
+        return;
+      }
+      _isUpdating = true;
       if (statusEl) {
         statusEl.innerHTML = `<span class="dsm-accent-val desktop-inline-row">${desktopSvgIcon('sync', 13)}<strong>Update Found (Build #${info.remoteBuild})!</strong> Downloading &amp; restarting…</span>`;
       }
       btn.innerHTML = `${desktopSvgIcon('download', 13)}<span>Installing Update…</span>`;
       try {
+        await flushBeforeUpdate();
         await invoke('desktop_apply_github_update', { downloadUrl: info.downloadUrl || null, expectedBuild: info.remoteBuild ?? null });
       } catch (err) {
+        _isUpdating = false;
         btn.disabled = false;
         btn.innerHTML = `${desktopSvgIcon('sync', 13)}<span>Retry Update</span>`;
-        if (statusEl) statusEl.innerHTML = `<span class="dsm-err-val desktop-inline-row">${desktopSvgIcon('alert', 13)}<span>Update failed: ${err}</span></span>`;
+        if (statusEl) statusEl.innerHTML = `<span class="dsm-err-val desktop-inline-row">${desktopSvgIcon('alert', 13)}<span>Update failed: ${escapeHtml(err?.message || err)}</span></span>`;
       }
     } else {
       btn.disabled = false;
@@ -1590,7 +1697,7 @@ async function refreshSettingsVersionCard(manual) {
     $('#svc-local').textContent = `v${info.localVersion} (Build #${info.localBuild})`;
     if (info.error || info.remoteBuild === undefined) {
       $('#svc-remote').textContent = 'unavailable';
-      const reason = String(info.error || 'no response').replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+      const reason = escapeHtml(info.error || 'no response');
       $('#svc-status').innerHTML = `<span class="dsm-warn-val svc-status-line">${desktopSvgIcon('alert', 12)}<span>Couldn't reach GitHub: ${reason}</span></span>`;
       return;
     }
@@ -1600,12 +1707,19 @@ async function refreshSettingsVersionCard(manual) {
     if (info.remoteBuild > info.localBuild) {
       status.innerHTML = `<span class="dsm-warn-val svc-status-line">${desktopSvgIcon('sync', 12)}<span>Update available.</span></span> <button id="svc-install" class="btn-gold desktop-inline-row" style="padding:3px 10px;font-size:11px;margin-left:6px;">${desktopSvgIcon('download', 12)}<span>Install &amp; restart</span></button>`;
       status.querySelector('#svc-install').addEventListener('click', async e => {
+        if (_isUpdating) {
+          status.innerHTML = `<span class="dsm-accent-val svc-status-line">${desktopSvgIcon('clock', 12)}<span>Update is already downloading…</span></span>`;
+          return;
+        }
+        _isUpdating = true;
         e.currentTarget.disabled = true;
         e.currentTarget.innerHTML = `${desktopSvgIcon('clock', 12)}<span>Downloading…</span>`;
         try {
+          await flushBeforeUpdate();
           await invoke('desktop_apply_github_update', { downloadUrl: info.downloadUrl || null, expectedBuild: info.remoteBuild ?? null });
         } catch (err) {
-          status.innerHTML = `<span class="dsm-err-val svc-status-line">${desktopSvgIcon('alert', 12)}<span>Update failed: ${err}</span></span>`;
+          _isUpdating = false;
+          status.innerHTML = `<span class="dsm-err-val svc-status-line">${desktopSvgIcon('alert', 12)}<span>Update failed: ${escapeHtml(err?.message || err)}</span></span>`;
         }
       });
     } else if (info.remoteBuild === info.localBuild) {

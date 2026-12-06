@@ -21,9 +21,16 @@ taskkill /IM "Legal Annotator.exe" /F >nul 2>&1
 timeout /t 1 /nobreak >nul
 
 echo [3/3] Installing...
-move /Y "Legal Annotator.download" "Legal Annotator.exe" >nul
-if errorlevel 1 goto :fail
+set "MOVE_TRIES=0"
+:retry_move
+move /Y "Legal Annotator.download" "Legal Annotator.exe" >nul 2>&1
+if not errorlevel 1 goto :move_ok
+set /a MOVE_TRIES+=1
+if %MOVE_TRIES% GEQ 15 goto :fail
+timeout /t 1 /nobreak >nul
+goto :retry_move
 
+:move_ok
 echo.
 echo  Done! Starting the updated Legal Annotator...
 start "" "Legal Annotator.exe"
@@ -34,6 +41,8 @@ exit /b 0
 echo.
 echo  The update could not be downloaded or installed.
 echo  Please check your internet connection, close Legal Annotator, and try again.
+echo  You can also download the latest version manually from:
+echo  https://github.com/larxe1/Legal-Annotator-App/releases/latest
 if exist "Legal Annotator.download" del /f /q "Legal Annotator.download" >nul 2>&1
 pause
 exit /b 1

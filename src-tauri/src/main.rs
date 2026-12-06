@@ -4923,6 +4923,72 @@ const EMBEDDED_VERSION_JSON: &str = include_str!("../../version.json");
 const UPDATE_REPO: &str = "larxe1/Legal-Annotator-App";
 const RELEASE_ASSET_EXE: &str = "Legal-Annotator.exe";
 const UPDATE_USER_AGENT: &str = "LegalAnnotatorDesktop-Updater";
+static UPDATE_IN_PROGRESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+struct UpdateLockGuard;
+
+impl Drop for UpdateLockGuard {
+    fn drop(&mut self) {
+        UPDATE_IN_PROGRESS.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn append_updater_log(exe_dir: &Path, msg: &str) {
+    use std::io::Write;
+    let data_dir = exe_dir.join("data");
+    if fs::create_dir_all(&data_dir).is_err() {
+        return;
+    }
+    let log_path = data_dir.join("updater.log");
+    if let Ok(meta) = fs::metadata(&log_path) {
+        if meta.len() > 32 * 1024 {
+            if let Ok(bytes) = fs::read(&log_path) {
+                if bytes.len() > 32 * 1024 {
+                    let tail = &bytes[bytes.len() - 16 * 1024..];
+                    let trimmed = match tail.iter().position(|&b| b == b'\n') {
+                        Some(idx) if idx + 1 < tail.len() => &tail[idx + 1..],
+                        _ => tail,
+                    };
+                    let _ = fs::write(&log_path, trimmed);
+                }
+            }
+        }
+    }
+    if let Ok(mut file) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+    {
+        let _ = writeln!(file, "[{}] {}", now_ms(), msg);
+    }
+}
+
+fn rename_with_retry(
+    src: &Path,
+    dst: &Path,
+    max_attempts: usize,
+    delay_ms: u64,
+) -> std::io::Result<()> {
+    let attempts = max_attempts.max(1);
+    let mut last_err = None;
+    for attempt in 0..attempts {
+        match fs::rename(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                let retryable = err.kind() == std::io::ErrorKind::PermissionDenied
+                    || matches!(err.raw_os_error(), Some(5) | Some(32));
+                last_err = Some(err);
+                if !retryable || attempt + 1 >= attempts {
+                    break;
+                }
+                if delay_ms > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
+}
 
 /// Runs Windows' built-in curl.exe silently (CREATE_NO_WINDOW — never shows a console).
 fn run_curl(args: &[&str]) -> Result<std::process::Output, String> {
@@ -5001,114 +5067,7 @@ fn embedded_build_numbers(bytes: &[u8]) -> Vec<u64> {
     out
 }
 
-#[tauri::command]
-async fn desktop_check_github_update() -> Result<serde_json::Value, String> {
-    let local_val = parse_version_json(EMBEDDED_VERSION_JSON).unwrap_or_else(|| serde_json::json!({}));
-    let local_build = local_val.get("build").and_then(|v| v.as_u64()).unwrap_or(1);
-    let local_version = local_val
-        .get("version")
-        .and_then(|v| v.as_str())
-        .unwrap_or("1.0.0")
-        .to_string();
-
-    let mut remote: Option<serde_json::Value> = None;
-    let mut last_err = String::new();
-
-    let url = format!("https://github.com/{UPDATE_REPO}/releases/latest/download/version.json");
-    match run_curl(&[
-        "-fsSL",
-        "--max-time",
-        "20",
-        "--retry",
-        "2",
-        "--retry-delay",
-        "2",
-        &url,
-    ]) {
-        Ok(out) if out.status.success() => {
-            match std::str::from_utf8(&out.stdout)
-                .ok()
-                .and_then(parse_version_json)
-            {
-                Some(v) => remote = Some(v),
-                None => last_err = "GitHub returned an unreadable version.json".to_string(),
-            }
-        }
-        Ok(out) => last_err = curl_err(&out),
-        Err(e) => last_err = e,
-    }
-
-    let Some(remote_val) = remote else {
-        return Ok(serde_json::json!({
-            "hasUpdate": false,
-            "localBuild": local_build,
-            "localVersion": local_version,
-            "error": if last_err.is_empty() { "Could not reach GitHub".to_string() } else { last_err }
-        }));
-    };
-
-    let remote_build = remote_val.get("build").and_then(|v| v.as_u64()).unwrap_or(0);
-    let remote_version = remote_val
-        .get("version")
-        .and_then(|v| v.as_str())
-        .unwrap_or("1.0.0")
-        .to_string();
-    let notes = remote_val
-        .get("notes")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let updated_at = remote_val
-        .get("updatedAt")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let download_url = format!(
-        "https://github.com/{UPDATE_REPO}/releases/download/v{remote_version}/{RELEASE_ASSET_EXE}"
-    );
-
-    Ok(serde_json::json!({
-        "hasUpdate": remote_build > local_build,
-        "localBuild": local_build,
-        "localVersion": local_version,
-        "remoteBuild": remote_build,
-        "remoteVersion": remote_version,
-        "notes": notes,
-        "updatedAt": updated_at,
-        "downloadUrl": download_url
-    }))
-}
-
-#[tauri::command]
-async fn desktop_apply_github_update(
-    download_url: Option<String>,
-    expected_build: Option<u64>,
-) -> Result<String, String> {
-    let url = download_url
-        .filter(|u| !u.trim().is_empty())
-        .unwrap_or_else(|| {
-            format!("https://github.com/{UPDATE_REPO}/releases/latest/download/{RELEASE_ASSET_EXE}")
-        });
-
-    let current_exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let exe_dir = current_exe
-        .parent()
-        .map(|p| p.to_path_buf())
-        .ok_or_else(|| "Could not find the app's folder.".to_string())?;
-    let new_exe = current_exe.with_extension("new.exe");
-    let _ = fs::remove_file(&new_exe);
-
-    // Make sure Windows lets us write next to the app before downloading ~33 MB.
-    let probe = exe_dir.join(".la_update_probe");
-    if fs::write(&probe, b"ok").is_err() {
-        return Err(format!(
-            "Windows won't let the app save files in its folder ({}). Move the Legal Annotator folder to Documents or Desktop, then try again.",
-            exe_dir.display()
-        ));
-    }
-    let _ = fs::remove_file(&probe);
-
-    let new_exe_str = new_exe.to_string_lossy().to_string();
+fn download_update_asset(url: &str, dest_str: &str) -> Result<(), String> {
     let output = run_curl(&[
         "-L",
         "--fail",
@@ -5127,87 +5086,325 @@ async fn desktop_apply_github_update(
         "-H",
         "Pragma: no-cache",
         "-o",
-        &new_exe_str,
-        &url,
+        dest_str,
+        url,
     ])
     .map_err(|e| format!("Failed to start download: {e}"))?;
     if !output.status.success() {
-        let _ = fs::remove_file(&new_exe);
-        return Err(format!(
-            "Download failed (check your internet connection): {}",
-            curl_err(&output)
-        ));
+        return Err(curl_err(&output));
     }
+    Ok(())
+}
 
-    // Verify downloaded file is a valid Windows PE binary (> 10 MB and starts with 'MZ')
-    let bytes = fs::read(&new_exe).map_err(|e| format!("Missing downloaded file: {e}"))?;
-    if bytes.len() < 10_000_000 {
-        let _ = fs::remove_file(&new_exe);
-        return Err(format!(
-            "Downloaded file is too small ({} bytes), aborting update for safety.",
-            bytes.len()
-        ));
-    }
-    if &bytes[0..2] != b"MZ" {
-        let _ = fs::remove_file(&new_exe);
-        return Err("Downloaded file is not a valid Windows executable.".to_string());
-    }
-    // Make sure GitHub actually gave us the NEW build (not a cached older copy), otherwise
-    // the app would "update" to the same version and try again in a loop.
-    if let Some(expected) = expected_build {
-        let found = embedded_build_numbers(&bytes);
-        if !found.is_empty() && !found.contains(&expected) {
-            let _ = fs::remove_file(&new_exe);
-            return Err(format!(
-                "GitHub is still serving the previous version (build {}) instead of build {expected}. Please try again in a few minutes.",
-                found.iter().max().copied().unwrap_or(0)
-            ));
+#[tauri::command]
+async fn desktop_check_github_update() -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let local_val =
+            parse_version_json(EMBEDDED_VERSION_JSON).unwrap_or_else(|| serde_json::json!({}));
+        let local_build = local_val.get("build").and_then(|v| v.as_u64()).unwrap_or(1);
+        let local_version = local_val
+            .get("version")
+            .and_then(|v| v.as_str())
+            .unwrap_or("1.0.0")
+            .to_string();
+
+        let mut remote: Option<serde_json::Value> = None;
+        let mut last_err = String::new();
+
+        let url = format!("https://github.com/{UPDATE_REPO}/releases/latest/download/version.json");
+        match run_curl(&[
+            "-fsSL",
+            "--max-time",
+            "20",
+            "--retry",
+            "2",
+            "--retry-delay",
+            "2",
+            &url,
+        ]) {
+            Ok(out) if out.status.success() => {
+                match std::str::from_utf8(&out.stdout)
+                    .ok()
+                    .and_then(parse_version_json)
+                {
+                    Some(v) => remote = Some(v),
+                    None => last_err = "GitHub returned an unreadable version.json".to_string(),
+                }
+            }
+            Ok(out) => last_err = curl_err(&out),
+            Err(e) => last_err = e,
         }
-    }
-    drop(bytes);
 
-    // Swap executable in-place on Windows: rename running .exe -> .old.exe, then .new.exe -> .exe
-    // (Windows allows renaming a running .exe, but not overwriting it.)
-    let mut old_exe = current_exe.with_extension("old.exe");
-    if old_exe.exists() && fs::remove_file(&old_exe).is_err() {
-        // A previous leftover is still locked — use a unique name instead of failing.
-        old_exe = current_exe.with_extension(format!("old-{}.exe", now_ms()));
-    }
-    if let Err(rename_err) = fs::rename(&current_exe, &old_exe) {
-        let _ = fs::remove_file(&new_exe);
-        return Err(format!(
-            "Could not replace the app file ({rename_err}). Close any other open Legal Annotator windows and try again."
-        ));
-    }
-    if let Err(swap_err) = fs::rename(&new_exe, &current_exe) {
-        // Rollback if swap failed
-        let _ = fs::rename(&old_exe, &current_exe);
-        return Err(format!("Could not activate new executable: {swap_err}"));
-    }
+        let Some(remote_val) = remote else {
+            return Ok(serde_json::json!({
+                "hasUpdate": false,
+                "localBuild": local_build,
+                "localVersion": local_version,
+                "error": if last_err.is_empty() { "Could not reach GitHub".to_string() } else { last_err }
+            }));
+        };
 
-    // Start the updated app (it waits for this process to fully exit first), then exit.
-    let pid = std::process::id();
-    let launch_exe = current_exe.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(400));
-        let started = std::process::Command::new(&launch_exe)
-            .arg("--wait-pid")
-            .arg(pid.to_string())
-            .current_dir(&exe_dir)
-            .spawn()
-            .is_ok()
-            || std::process::Command::new(&launch_exe)
-                .current_dir(&exe_dir)
-                .spawn()
-                .is_ok();
-        // If the new copy could not be started, keep this window open; the update is
-        // already installed and will be used the next time the app is opened.
-        if started {
-            std::process::exit(0);
+        let remote_build = remote_val.get("build").and_then(|v| v.as_u64()).unwrap_or(0);
+        let remote_version = remote_val
+            .get("version")
+            .and_then(|v| v.as_str())
+            .unwrap_or("1.0.0")
+            .to_string();
+        let notes = remote_val
+            .get("notes")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let updated_at = remote_val
+            .get("updatedAt")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let download_url = format!(
+            "https://github.com/{UPDATE_REPO}/releases/download/v{remote_version}/{RELEASE_ASSET_EXE}"
+        );
+
+        Ok(serde_json::json!({
+            "hasUpdate": remote_build > local_build,
+            "localBuild": local_build,
+            "localVersion": local_version,
+            "remoteBuild": remote_build,
+            "remoteVersion": remote_version,
+            "notes": notes,
+            "updatedAt": updated_at,
+            "downloadUrl": download_url
+        }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn desktop_apply_github_update(
+    download_url: Option<String>,
+    expected_build: Option<u64>,
+) -> Result<String, String> {
+    if UPDATE_IN_PROGRESS
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .is_err()
+    {
+        return Err("An update is already downloading in the background — please wait.".to_string());
+    }
+    let guard = UpdateLockGuard;
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = guard;
+        let fallback_url = format!(
+            "https://github.com/{UPDATE_REPO}/releases/latest/download/{RELEASE_ASSET_EXE}"
+        );
+        let url = download_url
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty())
+            .unwrap_or_else(|| fallback_url.clone());
+
+        let current_exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let exe_dir = current_exe
+            .parent()
+            .map(|p| p.to_path_buf())
+            .ok_or_else(|| "Could not find the app's folder.".to_string())?;
+
+        append_updater_log(
+            &exe_dir,
+            &format!(
+                "Starting update: expected_build={expected_build:?}, url={url}, exe={}",
+                current_exe.display()
+            ),
+        );
+
+        let tmp_download = current_exe.with_extension("download.tmp");
+        let legacy_new_exe = current_exe.with_extension("new.exe");
+        let _ = fs::remove_file(&tmp_download);
+        let _ = fs::remove_file(&legacy_new_exe);
+
+        // Make sure Windows lets us write next to the app before downloading ~33 MB.
+        let probe = exe_dir.join(".la_update_probe");
+        if fs::write(&probe, b"ok").is_err() {
+            let msg = format!(
+                "Windows won't let the app save files in its folder ({}). Move the Legal Annotator folder to Documents or Desktop, then try again.",
+                exe_dir.display()
+            );
+            append_updater_log(&exe_dir, &format!("Write probe failed: {msg}"));
+            return Err(msg);
         }
-    });
+        let _ = fs::remove_file(&probe);
 
-    Ok("Update installed! Restarting Legal Annotator…".to_string())
+        let tmp_download_str = tmp_download.to_string_lossy().to_string();
+        if let Err(primary_err) = download_update_asset(&url, &tmp_download_str) {
+            append_updater_log(
+                &exe_dir,
+                &format!("Primary download failed ({url}): {primary_err}"),
+            );
+            let _ = fs::remove_file(&tmp_download);
+            if url != fallback_url {
+                append_updater_log(
+                    &exe_dir,
+                    &format!("Retrying download via fallback URL: {fallback_url}"),
+                );
+                if let Err(fallback_err) = download_update_asset(&fallback_url, &tmp_download_str) {
+                    let _ = fs::remove_file(&tmp_download);
+                    append_updater_log(
+                        &exe_dir,
+                        &format!("Fallback download failed ({fallback_url}): {fallback_err}"),
+                    );
+                    return Err(format!(
+                        "Download failed (check your internet connection): {fallback_err}"
+                    ));
+                }
+                append_updater_log(&exe_dir, "Fallback download succeeded");
+            } else {
+                return Err(format!(
+                    "Download failed (check your internet connection): {primary_err}"
+                ));
+            }
+        } else {
+            append_updater_log(&exe_dir, &format!("Primary download succeeded ({url})"));
+        }
+
+        // Verify downloaded file is a valid Windows PE binary (> 10 MB and starts with 'MZ')
+        let bytes = fs::read(&tmp_download).map_err(|e| {
+            append_updater_log(&exe_dir, &format!("Missing downloaded file: {e}"));
+            format!("Missing downloaded file: {e}")
+        })?;
+        append_updater_log(&exe_dir, &format!("Downloaded {} bytes", bytes.len()));
+
+        if bytes.len() < 10_000_000 {
+            let _ = fs::remove_file(&tmp_download);
+            let msg = format!(
+                "Downloaded file is too small ({} bytes), aborting update for safety.",
+                bytes.len()
+            );
+            append_updater_log(&exe_dir, &msg);
+            return Err(msg);
+        }
+        if &bytes[0..2] != b"MZ" {
+            let _ = fs::remove_file(&tmp_download);
+            let msg = "Downloaded file is not a valid Windows executable.".to_string();
+            append_updater_log(&exe_dir, &msg);
+            return Err(msg);
+        }
+        // Make sure GitHub actually gave us the NEW build (not a cached older copy), otherwise
+        // the app would "update" to the same version and try again in a loop.
+        if let Some(expected) = expected_build {
+            let found = embedded_build_numbers(&bytes);
+            append_updater_log(
+                &exe_dir,
+                &format!("Embedded build check: expected={expected}, found={found:?}"),
+            );
+            if !found.is_empty() && !found.contains(&expected) {
+                let _ = fs::remove_file(&tmp_download);
+                let msg = format!(
+                    "GitHub is still serving the previous version (build {}) instead of build {expected}. Please try again in a few minutes.",
+                    found.iter().max().copied().unwrap_or(0)
+                );
+                append_updater_log(&exe_dir, &msg);
+                return Err(msg);
+            }
+        }
+        drop(bytes);
+
+        // Swap executable in-place on Windows: rename running .exe -> .old.exe, then .download.tmp -> .exe
+        // (Windows allows renaming a running .exe, but not overwriting it.)
+        let mut old_exe = current_exe.with_extension("old.exe");
+        if old_exe.exists() && fs::remove_file(&old_exe).is_err() {
+            // A previous leftover is still locked — use a unique name instead of failing.
+            old_exe = current_exe.with_extension(format!("old-{}.exe", now_ms()));
+        }
+        append_updater_log(
+            &exe_dir,
+            &format!(
+                "Renaming current exe {} -> {}",
+                current_exe.display(),
+                old_exe.display()
+            ),
+        );
+        if let Err(rename_err) = rename_with_retry(&current_exe, &old_exe, 20, 250) {
+            let _ = fs::remove_file(&tmp_download);
+            let msg = format!(
+                "Could not replace the app file ({rename_err}). Close any other open Legal Annotator windows and try again."
+            );
+            append_updater_log(&exe_dir, &format!("Rename current->old failed: {rename_err}"));
+            return Err(msg);
+        }
+        append_updater_log(
+            &exe_dir,
+            &format!(
+                "Renaming staged download {} -> {}",
+                tmp_download.display(),
+                current_exe.display()
+            ),
+        );
+        if let Err(swap_err) = rename_with_retry(&tmp_download, &current_exe, 20, 250) {
+            append_updater_log(
+                &exe_dir,
+                &format!("Rename download->current failed ({swap_err}); attempting rollback"),
+            );
+            let rb = rename_with_retry(&old_exe, &current_exe, 10, 250);
+            append_updater_log(&exe_dir, &format!("Rollback result: {rb:?}"));
+            let _ = fs::remove_file(&tmp_download);
+            return Err(format!("Could not activate new executable: {swap_err}"));
+        }
+
+        // Start the updated app (it waits for this process to fully exit first), then exit.
+        let pid = std::process::id();
+        let launch_exe = current_exe.clone();
+        let spawn_dir = exe_dir.clone();
+        append_updater_log(
+            &exe_dir,
+            &format!("Swap succeeded; spawning updated exe {}", launch_exe.display()),
+        );
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            let primary_spawn = std::process::Command::new(&launch_exe)
+                .arg("--wait-pid")
+                .arg(pid.to_string())
+                .current_dir(&spawn_dir)
+                .spawn();
+            let started = match primary_spawn {
+                Ok(_) => {
+                    append_updater_log(&spawn_dir, "Spawned updated exe with --wait-pid; exiting.");
+                    true
+                }
+                Err(e1) => {
+                    append_updater_log(
+                        &spawn_dir,
+                        &format!("Primary spawn failed ({e1}); retrying without --wait-pid"),
+                    );
+                    match std::process::Command::new(&launch_exe)
+                        .current_dir(&spawn_dir)
+                        .spawn()
+                    {
+                        Ok(_) => {
+                            append_updater_log(&spawn_dir, "Fallback spawn succeeded; exiting.");
+                            true
+                        }
+                        Err(e2) => {
+                            append_updater_log(&spawn_dir, &format!("Fallback spawn failed: {e2}"));
+                            false
+                        }
+                    }
+                }
+            };
+            // If the new copy could not be started, keep this window open; the update is
+            // already installed and will be used the next time the app is opened.
+            if started {
+                std::process::exit(0);
+            }
+        });
+
+        Ok("Update installed! Restarting Legal Annotator…".to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// After a self-update the new copy is started with `--wait-pid <old pid>`; wait (max 15 s)
@@ -5244,7 +5441,7 @@ fn wait_for_previous_instance_exit() {
     }
 }
 
-/// Removes leftover "<app>.old.exe" / "<app>.old-<n>.exe" files from previous self-updates.
+/// Removes leftover "<app>.old.exe", "<app>.old-<n>.exe", "<app>.download.tmp", and "<app>.new.exe" files.
 fn cleanup_old_update_files() {
     let Ok(cur_exe) = std::env::current_exe() else {
         return;
@@ -5262,10 +5459,15 @@ fn cleanup_old_update_files() {
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(1500));
         let prefix = format!("{stem}.old");
+        let download_tmp_name = format!("{stem}.download.tmp");
+        let new_exe_name = format!("{stem}.new.exe");
         if let Ok(entries) = fs::read_dir(&dir) {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().to_lowercase();
-                if name.starts_with(&prefix) && name.ends_with(".exe") {
+                let remove_old = name.starts_with(&prefix) && name.ends_with(".exe");
+                let remove_tmp = (name == download_tmp_name || name == new_exe_name)
+                    && !UPDATE_IN_PROGRESS.load(std::sync::atomic::Ordering::SeqCst);
+                if remove_old || remove_tmp {
                     let _ = fs::remove_file(entry.path());
                 }
             }
@@ -5482,5 +5684,62 @@ mod oauth_tests {
         );
         assert_eq!(extract_ya29_token("https://accounts.google.com/ServiceLogin?error=access_denied"), None);
         assert_eq!(extract_ya29_token("token=ya29.short"), None);
+    }
+}
+
+
+#[cfg(test)]
+mod updater_tests {
+    use super::*;
+
+    #[test]
+    fn parse_version_json_with_and_without_bom() {
+        let plain = r#"{"version":"1.32.0","build":108}"#;
+        let with_bom = format!("\u{feff}{plain}");
+        let v1 = parse_version_json(plain).expect("plain JSON should parse");
+        let v2 = parse_version_json(&with_bom).expect("BOM JSON should parse");
+        assert_eq!(v1.get("build").and_then(|v| v.as_u64()), Some(108));
+        assert_eq!(v2.get("build").and_then(|v| v.as_u64()), Some(108));
+        assert_eq!(v2.get("version").and_then(|v| v.as_str()), Some("1.32.0"));
+        assert!(parse_version_json("not json").is_none());
+    }
+
+    #[test]
+    fn embedded_build_numbers_handles_whitespace_and_multiple_matches() {
+        let payload = b"prefix \"build\":104 middle \"build\" : \r\n\t 108 \"build\":abc \"build\": 109 tail";
+        assert_eq!(embedded_build_numbers(payload), vec![104, 108, 109]);
+        assert!(embedded_build_numbers(b"no build field here").is_empty());
+    }
+
+    #[test]
+    fn rename_with_retry_swaps_and_overwrites_in_temp_dir() {
+        let dir = std::env::temp_dir().join(format!("la_updater_test_{}_{}", std::process::id(), now_ms()));
+        fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("staged.download.tmp");
+        let dst = dir.join("Legal Annotator.exe");
+        fs::write(&src, b"new-binary").unwrap();
+        fs::write(&dst, b"old-binary").unwrap();
+
+        rename_with_retry(&src, &dst, 3, 10).expect("rename_with_retry should overwrite dst");
+        assert!(!src.exists());
+        assert_eq!(fs::read(&dst).unwrap(), b"new-binary");
+
+        let missing = dir.join("does_not_exist.tmp");
+        assert!(rename_with_retry(&missing, &dst, 2, 1).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_updater_log_creates_and_trims_over_32kb() {
+        let dir = std::env::temp_dir().join(format!("la_updater_log_test_{}_{}", std::process::id(), now_ms()));
+        fs::create_dir_all(&dir).unwrap();
+        let big_msg = "x".repeat(1024);
+        for _ in 0..36 {
+            append_updater_log(&dir, &big_msg);
+        }
+        let log_path = dir.join("data").join("updater.log");
+        let len = fs::metadata(&log_path).unwrap().len();
+        assert!(len <= 20 * 1024, "expected trimmed log <= 20 KB, got {len}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

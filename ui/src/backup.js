@@ -13,6 +13,7 @@ const _db = window.supabase.createClient(
 const BACKUP_INTERVAL_MS = 24 * 60 * 60 * 1000; // 24 hours
 const LAST_AUTO_KEY = 'backup_last_auto_ts';
 const LAST_FP_KEY = 'backup_last_fingerprint';
+const BACKUP_META_KEY = 'backup_last_meta_v1';
 let _autoTimer = null;
 
 // ── Tiny self-contained toast (reuses the existing #toast element) ──
@@ -103,7 +104,7 @@ async function _collectData() {
     _fetchAllRows(() => _db.from('pdf_bookmarks').select('*').order('page').order('id')),
     _fetchAllRows(() => _db.from('pdf_notes').select('*').order('pdf_id')),
     _fetchAllRows(() => _db.from('dictionary').select('*').order('word')),
-    _fetchAllRows(() => _db.from('app_settings').select('*').not('key', 'like', 'ocr_cache_%').order('key')).then(r => r, () => ({ data: [] })),
+    _fetchAllRows(() => _db.from('app_settings').select('*').not('key', 'like', 'ocr_cache_%').neq('key', BACKUP_META_KEY).order('key')).then(r => r, () => ({ data: [] })),
   ]);
 
   const appSettings = Array.isArray(appSettingsRes?.data) ? [...appSettingsRes.data] : [];
@@ -231,6 +232,24 @@ async function driveBackup({ silent = false } = {}) {
             try { localStorage.setItem(LAST_AUTO_KEY, String(Date.now())); } catch {}
             return;
           }
+          // Cross-device dedup: check if another device already backed up this exact fingerprint
+          try {
+            const { data: metaRow, error: metaErr } = await _db
+              .from('app_settings')
+              .select('value')
+              .eq('key', BACKUP_META_KEY)
+              .maybeSingle();
+            if (!metaErr && metaRow?.value) {
+              const parsed = JSON.parse(metaRow.value);
+              if (parsed && typeof parsed.fp === 'string' && parsed.fp === fpStr) {
+                try {
+                  localStorage.setItem(LAST_AUTO_KEY, String(Date.now()));
+                  localStorage.setItem(LAST_FP_KEY, fpStr);
+                } catch {}
+                return;
+              }
+            }
+          } catch {}
         }
       } catch {}
     }
@@ -284,6 +303,14 @@ async function driveBackup({ silent = false } = {}) {
     }
     if (fpStr) {
       try { localStorage.setItem(LAST_FP_KEY, fpStr); } catch {}
+      try {
+        await _db
+          .from('app_settings')
+          .upsert(
+            { key: BACKUP_META_KEY, value: JSON.stringify({ fp: fpStr, ts: Date.now() }) },
+            { onConflict: 'key' }
+          );
+      } catch {}
     }
 
     // Update timestamp label

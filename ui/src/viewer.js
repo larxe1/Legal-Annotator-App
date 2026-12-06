@@ -2,7 +2,12 @@
 // VIEWER — PDF rendering + page management
 // ═══════════════════════════════════════════════
 import { S, isPdfArchived } from './state.js';
-import { syncOK, syncSpin, jumpToPage, setIsJumping, isUserScrolling, onScrollIdle, invalidatePageOffsetCache } from './ui.js';
+import {
+  syncOK, syncSpin, jumpToPage, setIsJumping, isUserScrolling, onScrollIdle,
+  invalidatePageOffsetCache, flushCurrentFolderScrollPosition, flushCurrentReadingPosition,
+  scheduleFolderScrollSave, parseFolderReadPosPayload, restoreFolderScrollPosition,
+  isFolderJumping, setFolderJumping
+} from './ui.js';
 import { dbLoadAnnotations, dbLoadDrawings, dbLoadBookmarks, dbGetSetting, dbLoadFolderNotes } from './db.js';
 import { driveFetchPDF } from './drive.js';
 import { renderColorDots } from './colors.js';
@@ -60,6 +65,7 @@ function buildSpanTransform(angle, scaleX) {
 let _currentFolderDocId = null;
 let _folderDocDebounce = null;
 let _folderDocEditGen = 0;
+let _folderUserScrolledGen = 0;
 
 export async function flushFolderDoc() {
   if (_currentFolderDocId) {
@@ -92,7 +98,9 @@ export async function flushFolderDoc() {
 export async function openFolderDoc(fold) {
   // Capture #welcome template if still present
   getWelcomeHTML();
-  // 1. Flush any pending notes from previously open folder and active PDF notepad first!
+  // 1. Flush departing folder scroll (and active PDF reading position) BEFORE flushing notes or overwriting IDs!
+  flushCurrentFolderScrollPosition();
+  if (S.curPDF) flushCurrentReadingPosition();
   await flushFolderDoc();
   try {
     const { flushNotepadSave, notepadOnPDFChange } = await import('./notepad.js');
@@ -122,7 +130,17 @@ export async function openFolderDoc(fold) {
 
   // Switch to Folder Document Mode
   document.getElementById('content-area').style.display = 'none';
-  document.getElementById('folder-doc-viewer').style.display = 'flex';
+  const fdv = document.getElementById('folder-doc-viewer');
+  fdv.style.display = 'flex';
+  if (fdv && !fdv.dataset.scrollPosListener) {
+    fdv.dataset.scrollPosListener = 'true';
+    fdv.addEventListener('scroll', () => {
+      if (!isFolderJumping() && _currentFolderDocId && fdv.style.display !== 'none') {
+        _folderUserScrolledGen++;
+        scheduleFolderScrollSave(_currentFolderDocId);
+      }
+    }, { passive: true });
+  }
   const { closeOtherPanels } = await import('./ui.js');
   closeOtherPanels();
 
@@ -141,22 +159,67 @@ export async function openFolderDoc(fold) {
   const needsRemoteLoad = liveFold.notes === undefined;
   const initialNotes = (liveFold.notes ?? localNotes) || '';
   ed.innerHTML = initialNotes;
-  const initialHtmlSnapshot = ed.innerHTML;
+  let expectedHtml = ed.innerHTML;
   const openEditGen = _folderDocEditGen;
-  _currentFolderDocId = liveFold.id;
+  const openScrollGen = _folderUserScrolledGen;
+  const targetFolderId = liveFold.id;
+  _currentFolderDocId = targetFolderId;
 
-  if (needsRemoteLoad && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
-    const targetFolderId = liveFold.id;
-    dbLoadFolderNotes(targetFolderId, { onlyIfUnloaded: true }).then((remoteNotes) => {
-      if (
+  const hasSavedPos = (p) => !!(p && (p.updatedAt > 0 || p.scrollTop > 0 || p.ratio > 0));
+  const localPos = parseFolderReadPosPayload(safeStorageGet('folder_read_pos_' + targetFolderId));
+  let activeTargetPos = localPos;
+  if (hasSavedPos(localPos)) {
+    restoreFolderScrollPosition(targetFolderId, localPos, false);
+  } else {
+    setFolderJumping(false);
+    if (fdv) fdv.scrollTop = 0;
+  }
+
+  const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
+  if (isOnline) {
+    if (needsRemoteLoad) {
+      dbLoadFolderNotes(targetFolderId, { onlyIfUnloaded: true }).then((remoteNotes) => {
+        if (
+          _currentFolderDocId === targetFolderId &&
+          !_folderDocDebounce &&
+          _folderDocEditGen === openEditGen &&
+          ed.innerHTML === expectedHtml
+        ) {
+          const nextHtml = remoteNotes || '';
+          if (ed.innerHTML !== nextHtml) {
+            ed.innerHTML = nextHtml;
+            expectedHtml = ed.innerHTML;
+          }
+          if (_folderUserScrolledGen === openScrollGen && hasSavedPos(activeTargetPos)) {
+            restoreFolderScrollPosition(targetFolderId, activeTargetPos, false);
+          }
+        }
+      }).catch(() => {});
+    }
+
+    dbGetSetting('folder_read_pos_' + targetFolderId).catch(() => null).then((cloudRaw) => {
+      if (!cloudRaw) return;
+      const cloudPos = parseFolderReadPosPayload(cloudRaw);
+      const isCloudNewer =
+        cloudPos.updatedAt > (activeTargetPos.updatedAt || 0) ||
+        ((activeTargetPos.updatedAt || 0) === 0 && (cloudPos.scrollTop > 0 || cloudPos.ratio > 0));
+      if (!isCloudNewer) return;
+
+      const userUntouched =
         _currentFolderDocId === targetFolderId &&
         !_folderDocDebounce &&
+        _folderUserScrolledGen === openScrollGen &&
         _folderDocEditGen === openEditGen &&
-        ed.innerHTML === initialHtmlSnapshot
-      ) {
-        const nextHtml = remoteNotes || '';
-        if (ed.innerHTML !== nextHtml) {
-          ed.innerHTML = nextHtml;
+        ed.innerHTML === expectedHtml;
+
+      if (userUntouched) {
+        safeStorageSet('folder_read_pos_' + targetFolderId, JSON.stringify(cloudPos));
+        activeTargetPos = cloudPos;
+        restoreFolderScrollPosition(targetFolderId, cloudPos, false);
+      } else if (_currentFolderDocId !== targetFolderId) {
+        const latestLocal = parseFolderReadPosPayload(safeStorageGet('folder_read_pos_' + targetFolderId));
+        if (cloudPos.updatedAt > (latestLocal.updatedAt || 0)) {
+          safeStorageSet('folder_read_pos_' + targetFolderId, JSON.stringify(cloudPos));
         }
       }
     }).catch(() => {});
@@ -696,6 +759,9 @@ export function getWelcomeHTML() {
 }
 
 export async function closeActivePDF() {
+  flushCurrentReadingPosition();
+  setFolderJumping(false);
+
   try {
     const { flushNotepadSave, notepadOnPDFChange } = await import('./notepad.js');
     await flushNotepadSave();

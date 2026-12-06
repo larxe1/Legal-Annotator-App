@@ -218,15 +218,60 @@ async function init() {
   });
 
   // ── Save reading position on tab hide / close & auto-sync when returning ──
-  const _saveReadingPos = () => {
-    flushCurrentReadingPosition();
+  const _saveReadingPos = (opts = {}) => {
+    flushCurrentReadingPosition(opts);
   };
 
   const READ_POS_CHECK_COOLDOWN_MS = 30_000;
   const _readPosLastChecked = new Map();
 
   const _checkCloudReadingPos = async () => {
-    if (!S.curPDF || !S.curPage) return;
+    if (!S.curPDF) {
+      const folderViewer = document.getElementById('folder-doc-viewer');
+      const folderId = S.activeFolderId;
+      const isFolderOpen = !!(folderViewer && folderViewer.style && folderViewer.style.display && folderViewer.style.display !== 'none');
+      if (!isFolderOpen || !folderId) return;
+      const folderEditor = document.getElementById('folder-doc-editor');
+      if (folderEditor && document.activeElement === folderEditor) return;
+
+      const cooldownKey = 'folder:' + folderId;
+      const now = Date.now();
+      const lastChecked = _readPosLastChecked.get(cooldownKey) || 0;
+      if (now - lastChecked < READ_POS_CHECK_COOLDOWN_MS) return;
+      _readPosLastChecked.set(cooldownKey, now);
+
+      try {
+        const { parseFolderReadPosPayload, restoreFolderScrollPosition } = await import('./ui.js');
+        const localPos = parseFolderReadPosPayload(safeStorageGet('folder_read_pos_' + folderId));
+        const cloudRaw = await dbGetSetting('folder_read_pos_' + folderId);
+        if (!cloudRaw) return;
+        if (S.curPDF || S.activeFolderId !== folderId) return;
+        if (!folderViewer.style?.display || folderViewer.style.display === 'none') return;
+        if (folderEditor && document.activeElement === folderEditor) return;
+
+        const cloudPos = parseFolderReadPosPayload(cloudRaw);
+        if (cloudPos.updatedAt > (localPos.updatedAt || 0)) {
+          const sh = Math.round(folderViewer.scrollHeight || 0);
+          const ch = Math.round(folderViewer.clientHeight || 0);
+          const maxScroll = Math.max(0, sh - ch);
+          const targetTop = (cloudPos.scrollHeight > 0 && Math.abs(sh - cloudPos.scrollHeight) <= 40)
+            ? Math.max(0, Math.min(maxScroll, Math.round(cloudPos.scrollTop)))
+            : (cloudPos.ratio > 0
+              ? Math.max(0, Math.min(maxScroll, Math.round(cloudPos.ratio * maxScroll)))
+              : Math.max(0, Math.min(maxScroll, Math.round(cloudPos.scrollTop || 0))));
+          const curTop = Math.round(folderViewer.scrollTop || 0);
+          if (Math.abs(targetTop - curTop) > 24) {
+            safeStorageSet('folder_read_pos_' + folderId, JSON.stringify(cloudPos));
+            restoreFolderScrollPosition(folderId, cloudPos, true);
+          }
+        }
+      } catch (e) {
+        console.warn('[Sync] Focus folder reading position sync check error:', e);
+      }
+      return;
+    }
+
+    if (!S.curPage) return;
     const trueId = S.curPDF.linked_pdf_id || S.curPDF.id;
     const now = Date.now();
     const lastChecked = _readPosLastChecked.get(trueId) || 0;
@@ -260,8 +305,8 @@ async function init() {
     if (document.visibilityState === 'hidden') _saveReadingPos();
     else if (document.visibilityState === 'visible') _checkCloudReadingPos();
   });
-  window.addEventListener('beforeunload', _saveReadingPos);
-  window.addEventListener('pagehide', _saveReadingPos); // iOS Safari
+  window.addEventListener('beforeunload', () => _saveReadingPos({ useKeepalive: true }));
+  window.addEventListener('pagehide', () => _saveReadingPos({ useKeepalive: true })); // iOS Safari
   window.addEventListener('focus', _checkCloudReadingPos);
 
   // Mode buttons

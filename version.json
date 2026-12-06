@@ -1,7 +1,7 @@
 {
-    "version":  "1.31.0",
-    "build":  107,
-    "updatedAt":  "2026-12-04T01:34:51Z",
+    "version":  "1.32.0",
+    "build":  108,
+    "updatedAt":  "2026-12-06T02:25:51Z",
     "downloadUrl":  "https://github.com/larxe1/Legal-Annotator-App/releases/latest/download/Legal-Annotator.exe",
-    "notes":  "Add Copy Pages: copy plain text from specific pages only (e.g. 50-100), separate from the digest Copy Text button."
+    "notes":  "Harden Windows auto-updater against Defender/OneDrive locks, add cross-device last-position resume for Folder Notes, and deduplicate cross-device Drive backups to save Supabase egress."
 }

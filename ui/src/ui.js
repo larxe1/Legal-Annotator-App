@@ -830,8 +830,68 @@ export function setIsJumping(val) {
 }
 
 const _cloudBmTimers = new Map();
+const _lastSavedPdfPosById = new Map();
 let _scrollSaveTimer = null;
 let _pendingScrollSave = null;
+
+let _isFolderJumping = false;
+let _folderJumpGen = 0;
+let _folderScrollSaveTimer = null;
+let _pendingFolderScrollId = null;
+let _folderSettleTimer = null;
+let _folderJumpResetTimer = null;
+const _folderCloudTimers = new Map();
+const _lastSavedFolderPosById = new Map();
+
+export function isFolderJumping() {
+  return _isFolderJumping;
+}
+
+export function setFolderJumping(val) {
+  _isFolderJumping = !!val;
+  if (!_isFolderJumping) {
+    _folderJumpGen++;
+    if (_folderSettleTimer) {
+      clearTimeout(_folderSettleTimer);
+      _folderSettleTimer = null;
+    }
+    if (_folderJumpResetTimer) {
+      clearTimeout(_folderJumpResetTimer);
+      _folderJumpResetTimer = null;
+    }
+  }
+}
+
+function _isFolderViewerVisible(el) {
+  return !!(el && el.style && el.style.display && el.style.display !== 'none');
+}
+
+function keepaliveCloudSettingFlush(key, value) {
+  try {
+    if (typeof fetch !== 'function') return false;
+    if (typeof navigator !== 'undefined' && navigator?.onLine === false) return false;
+    const cfg = typeof window !== 'undefined' ? window?.APP_CONFIG : null;
+    if (!cfg?.SUPABASE_URL || !cfg?.SUPABASE_KEY) return false;
+    const baseUrl = String(cfg.SUPABASE_URL).replace(/\/+$/, '');
+    const apiKey = cfg.SUPABASE_KEY;
+    const res = fetch(`${baseUrl}/rest/v1/app_settings?on_conflict=key`, {
+      method: 'POST',
+      keepalive: true,
+      headers: {
+        apikey: apiKey,
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+        Prefer: 'resolution=merge-duplicates,return=minimal',
+      },
+      body: JSON.stringify({ key, value: String(value) }),
+    });
+    if (res && typeof res.catch === 'function') res.catch(() => {});
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 let _pageOffsets = null;
 let _pageOffsetsTotal = 0;
 let _pageOffsetsFirstWrap = null;
@@ -881,7 +941,7 @@ function _scheduleScrollSaveReadingPosition(pdfFile, pageNum) {
   }, 300);
 }
 
-function _flushPendingScrollSave() {
+function _flushPendingScrollSave(opts = {}) {
   if (_scrollSaveTimer) {
     clearTimeout(_scrollSaveTimer);
     _scrollSaveTimer = null;
@@ -889,12 +949,15 @@ function _flushPendingScrollSave() {
   const pending = _pendingScrollSave;
   _pendingScrollSave = null;
   if (pending && pending.pdfFile && S.curPDF?.id === pending.pdfFile.id && !_isJumping) {
-    saveReadingPosition(pending.pdfFile, S.curPage || pending.pageNum, null, true);
+    saveReadingPosition(pending.pdfFile, S.curPage || pending.pageNum, null, true, opts);
+  } else if (opts?.useKeepalive && S.curPDF && S.curPage && !_isJumping) {
+    saveReadingPosition(S.curPDF, S.curPage, null, true, opts);
   }
+  flushCurrentFolderScrollPosition(opts);
 }
 
 if (typeof window !== 'undefined' && typeof document !== 'undefined') {
-  window.addEventListener('beforeunload', _flushPendingScrollSave);
+  window.addEventListener('beforeunload', () => _flushPendingScrollSave({ useKeepalive: true }));
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden') _flushPendingScrollSave();
   });
@@ -929,7 +992,7 @@ export function parseReadPosPayload(raw) {
   };
 }
 
-export function saveReadingPosition(pdfFile, pageNum, scrollRatio = null, immediateCloud = false) {
+export function saveReadingPosition(pdfFile, pageNum, scrollRatio = null, immediateCloud = false, opts = {}) {
   if (!pdfFile || !pageNum) return;
   if (_scrollSaveTimer) {
     clearTimeout(_scrollSaveTimer);
@@ -948,9 +1011,10 @@ export function saveReadingPosition(pdfFile, pageNum, scrollRatio = null, immedi
     ratio = Math.max(0, Math.min(0.95, Number(scrollRatio) || 0));
   }
 
+  const roundedRatio = Number(ratio.toFixed(4));
   const payload = {
     page: pageNum,
-    ratio: Number(ratio.toFixed(4)),
+    ratio: roundedRatio,
     updatedAt: Date.now()
   };
   const payloadStr = JSON.stringify(payload);
@@ -963,34 +1027,260 @@ export function saveReadingPosition(pdfFile, pageNum, scrollRatio = null, immedi
   safeStorageSet('read_pos_meta_' + trueId, payloadStr);
   safeStorageSet('read_pos_meta_' + pdfFile.id, payloadStr);
 
-  // Cloud sync
+  // Cloud sync (deduplicated against last cloud-persisted position unless opts.forceCloud)
+  const prev = _lastSavedPdfPosById.get(trueId);
+  const isUnchanged = !opts?.forceCloud &&
+    prev &&
+    prev.page === pageNum &&
+    Math.abs(roundedRatio - prev.ratio) < 0.005;
+
   if (immediateCloud) {
     if (_cloudBmTimers.has(trueId)) {
       clearTimeout(_cloudBmTimers.get(trueId));
       _cloudBmTimers.delete(trueId);
     }
-    import('./db.js').then(m => m.dbSetSetting?.('read_pos_' + trueId, payloadStr)).catch(() => {});
+    if (!isUnchanged) {
+      _lastSavedPdfPosById.set(trueId, { page: pageNum, ratio: roundedRatio });
+      if (opts?.useKeepalive) {
+        keepaliveCloudSettingFlush('read_pos_' + trueId, payloadStr);
+      } else {
+        import('./db.js').then(m => m.dbSetSetting?.('read_pos_' + trueId, payloadStr)).catch(() => {});
+      }
+    }
   } else {
     if (_cloudBmTimers.has(trueId)) {
       clearTimeout(_cloudBmTimers.get(trueId));
-    }
-    const timer = setTimeout(() => {
       _cloudBmTimers.delete(trueId);
-      import('./db.js').then(m => m.dbSetSetting?.('read_pos_' + trueId, payloadStr)).catch(() => {});
-    }, 1000);
-    _cloudBmTimers.set(trueId, timer);
+    }
+    if (!isUnchanged) {
+      const timer = setTimeout(() => {
+        _cloudBmTimers.delete(trueId);
+        _lastSavedPdfPosById.set(trueId, { page: pageNum, ratio: roundedRatio });
+        import('./db.js').then(m => m.dbSetSetting?.('read_pos_' + trueId, payloadStr)).catch(() => {});
+      }, 1000);
+      _cloudBmTimers.set(trueId, timer);
+    }
   }
 }
 
-export function flushCurrentReadingPosition() {
+export function parseFolderReadPosPayload(raw) {
+  const empty = { scrollTop: 0, ratio: 0, scrollHeight: 0, updatedAt: 0 };
+  if (!raw) return empty;
+  let parsed = null;
+  if (typeof raw === 'object') {
+    parsed = raw;
+  } else {
+    const str = String(raw).trim();
+    if (!str) return empty;
+    if (str.startsWith('{')) {
+      try {
+        parsed = JSON.parse(str);
+      } catch {
+        return empty;
+      }
+    } else {
+      const top = Number(str);
+      if (Number.isFinite(top) && top > 0) {
+        return { scrollTop: Math.round(top), ratio: 0, scrollHeight: 0, updatedAt: 0 };
+      }
+      return empty;
+    }
+  }
+  if (!parsed || typeof parsed !== 'object') return empty;
+  const scrollTopNum = Number(parsed.scrollTop);
+  const ratioNum = Number(parsed.ratio);
+  const scrollHeightNum = Number(parsed.scrollHeight);
+  const updatedAtNum = Number(parsed.updatedAt);
+  return {
+    scrollTop: Number.isFinite(scrollTopNum) && scrollTopNum > 0 ? Math.round(scrollTopNum) : 0,
+    ratio: Number.isFinite(ratioNum) ? Math.max(0, Math.min(1, Number(ratioNum.toFixed(4)))) : 0,
+    scrollHeight: Number.isFinite(scrollHeightNum) && scrollHeightNum > 0 ? Math.round(scrollHeightNum) : 0,
+    updatedAt: Number.isFinite(updatedAtNum) && updatedAtNum > 0 ? updatedAtNum : 0,
+  };
+}
+
+export function saveFolderScrollPosition(folderId, immediateCloud = false, opts = {}) {
+  if (!folderId) return;
+  if (_folderScrollSaveTimer) {
+    clearTimeout(_folderScrollSaveTimer);
+    _folderScrollSaveTimer = null;
+  }
+  if (_pendingFolderScrollId === folderId) {
+    _pendingFolderScrollId = null;
+  }
+  const viewer = document.getElementById('folder-doc-viewer');
+  if (!viewer || viewer.style?.display === 'none') return;
+
+  const scrollHeight = Math.round(viewer.scrollHeight || 0);
+  const clientHeight = Math.round(viewer.clientHeight || 0);
+  const maxScroll = Math.max(0, scrollHeight - clientHeight);
+  const scrollTop = Math.max(0, Math.round(viewer.scrollTop || 0));
+  const ratio = maxScroll > 0
+    ? Math.max(0, Math.min(1, Number((scrollTop / maxScroll).toFixed(4))))
+    : 0;
+
+  const payload = {
+    scrollTop,
+    ratio,
+    scrollHeight,
+    updatedAt: Date.now(),
+  };
+  const payloadStr = JSON.stringify(payload);
+
+  safeStorageSet('folder_read_pos_' + folderId, payloadStr);
+
+  const prev = _lastSavedFolderPosById.get(folderId);
+  const isUnchanged = !opts?.forceCloud &&
+    prev &&
+    Math.abs(prev.scrollTop - scrollTop) < 16 &&
+    Math.abs(prev.ratio - ratio) < 0.005;
+
+  if (immediateCloud) {
+    if (_folderCloudTimers.has(folderId)) {
+      clearTimeout(_folderCloudTimers.get(folderId));
+      _folderCloudTimers.delete(folderId);
+    }
+    if (!isUnchanged) {
+      _lastSavedFolderPosById.set(folderId, { scrollTop, ratio });
+      if (opts?.useKeepalive) {
+        keepaliveCloudSettingFlush('folder_read_pos_' + folderId, payloadStr);
+      } else {
+        import('./db.js').then(m => m.dbSetSetting?.('folder_read_pos_' + folderId, payloadStr)).catch(() => {});
+      }
+    }
+  } else {
+    if (_folderCloudTimers.has(folderId)) {
+      clearTimeout(_folderCloudTimers.get(folderId));
+      _folderCloudTimers.delete(folderId);
+    }
+    if (!isUnchanged) {
+      const timer = setTimeout(() => {
+        _folderCloudTimers.delete(folderId);
+        _lastSavedFolderPosById.set(folderId, { scrollTop, ratio });
+        import('./db.js').then(m => m.dbSetSetting?.('folder_read_pos_' + folderId, payloadStr)).catch(() => {});
+      }, 1200);
+      _folderCloudTimers.set(folderId, timer);
+    }
+  }
+}
+
+export function scheduleFolderScrollSave(folderId) {
+  if (!folderId) return;
+  _pendingFolderScrollId = folderId;
+  if (_folderScrollSaveTimer) clearTimeout(_folderScrollSaveTimer);
+  _folderScrollSaveTimer = setTimeout(() => {
+    _folderScrollSaveTimer = null;
+    const id = _pendingFolderScrollId;
+    _pendingFolderScrollId = null;
+    if (id && S.activeFolderId === id && !_isFolderJumping) {
+      saveFolderScrollPosition(id, false);
+    }
+  }, 350);
+}
+
+export function flushCurrentFolderScrollPosition(opts = {}) {
+  if (_folderScrollSaveTimer) {
+    clearTimeout(_folderScrollSaveTimer);
+    _folderScrollSaveTimer = null;
+  }
+  _pendingFolderScrollId = null;
+  const viewer = document.getElementById('folder-doc-viewer');
+  if (_isFolderViewerVisible(viewer) && S.activeFolderId && !_isFolderJumping) {
+    saveFolderScrollPosition(S.activeFolderId, true, opts);
+  }
+}
+
+export function restoreFolderScrollPosition(folderId, pos, smooth = false) {
+  const viewer = document.getElementById('folder-doc-viewer');
+  if (!viewer || viewer.style?.display === 'none') return;
+  const parsed = parseFolderReadPosPayload(pos);
+
+  if (_folderScrollSaveTimer) {
+    clearTimeout(_folderScrollSaveTimer);
+    _folderScrollSaveTimer = null;
+  }
+  if (_pendingFolderScrollId === folderId) {
+    _pendingFolderScrollId = null;
+  }
+
+  const myJump = ++_folderJumpGen;
+  _isFolderJumping = true;
+  if (_folderSettleTimer) {
+    clearTimeout(_folderSettleTimer);
+    _folderSettleTimer = null;
+  }
+  if (_folderJumpResetTimer) {
+    clearTimeout(_folderJumpResetTimer);
+    _folderJumpResetTimer = null;
+  }
+
+  const computeTargetTop = () => {
+    const sh = Math.round(viewer.scrollHeight || 0);
+    const ch = Math.round(viewer.clientHeight || 0);
+    const maxScroll = Math.max(0, sh - ch);
+    if (maxScroll <= 0) return 0;
+    if (parsed.scrollHeight > 0 && Math.abs(sh - parsed.scrollHeight) <= 40) {
+      return Math.max(0, Math.min(maxScroll, Math.round(parsed.scrollTop)));
+    }
+    if (parsed.ratio > 0) {
+      return Math.max(0, Math.min(maxScroll, Math.round(parsed.ratio * maxScroll)));
+    }
+    return Math.max(0, Math.min(maxScroll, Math.round(parsed.scrollTop || 0)));
+  };
+
+  const recordApplied = (top) => {
+    if (!folderId) return;
+    const sh = Math.round(viewer.scrollHeight || 0);
+    const ch = Math.round(viewer.clientHeight || 0);
+    const maxScroll = Math.max(0, sh - ch);
+    const appliedRatio = maxScroll > 0
+      ? Math.max(0, Math.min(1, Number((top / maxScroll).toFixed(4))))
+      : (parsed.ratio || 0);
+    _lastSavedFolderPosById.set(folderId, { scrollTop: top, ratio: appliedRatio });
+  };
+
+  const target = computeTargetTop();
+  if (smooth && typeof viewer.scrollTo === 'function') {
+    viewer.scrollTo({ top: target, behavior: 'smooth' });
+  } else {
+    viewer.scrollTop = target;
+    const settle = () => {
+      if (myJump !== _folderJumpGen) return;
+      if (folderId && S.activeFolderId && S.activeFolderId !== folderId) return;
+      const v = document.getElementById('folder-doc-viewer');
+      if (!v || v.style?.display === 'none') return;
+      const t = computeTargetTop();
+      if (Math.abs((v.scrollTop || 0) - t) > 8) {
+        v.scrollTop = t;
+        recordApplied(t);
+      }
+    };
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(settle);
+    }
+    _folderSettleTimer = setTimeout(() => {
+      _folderSettleTimer = null;
+      settle();
+    }, 120);
+  }
+  recordApplied(target);
+
+  _folderJumpResetTimer = setTimeout(() => {
+    _folderJumpResetTimer = null;
+    if (myJump === _folderJumpGen) _isFolderJumping = false;
+  }, smooth ? 450 : 280);
+}
+
+export function flushCurrentReadingPosition(opts = {}) {
   if (_scrollSaveTimer) {
     clearTimeout(_scrollSaveTimer);
     _scrollSaveTimer = null;
   }
   _pendingScrollSave = null;
   if (S.curPDF && S.curPage && !_isJumping) {
-    saveReadingPosition(S.curPDF, S.curPage, null, true);
+    saveReadingPosition(S.curPDF, S.curPage, null, true, opts);
   }
+  flushCurrentFolderScrollPosition(opts);
 }
 
 let _jumpGen = 0;
