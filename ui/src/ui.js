@@ -106,7 +106,7 @@ export function closeOtherPanels(exceptId = null) {
     import('./notepad.js').then(m => m.flushNotepadSave?.()).catch(() => {});
   }
 
-  const panelIds = ['notepad-panel', 'ann-panel', 'search-panel', 'tags-panel'];
+  const panelIds = ['notepad-panel', 'group-notes-panel', 'ann-panel', 'search-panel', 'tags-panel'];
   panelIds.forEach(id => {
     if (id !== exceptId) {
       document.getElementById(id)?.classList.remove('open');
@@ -1681,6 +1681,10 @@ export function initKeyboard(deps) {
       import('./notepad.js').then(m => m.closeNotepad?.()).catch(() => {
         document.getElementById('notepad-panel')?.classList.remove('open');
       });
+      import('./group-notes.js').then(m => m.closeGroupNotes?.()).catch(() => {
+        document.getElementById('group-notes-panel')?.classList.remove('open');
+      });
+      closeModal('mo-add-group-doc');
     }
     else if ((e.ctrlKey || e.metaKey) && (e.key === 'b' || e.key === 'B')) {
       e.preventDefault();
@@ -1689,7 +1693,6 @@ export function initKeyboard(deps) {
     else if (e.key === '[') {
       toggleSidebar();
     }
-    else if ((e.ctrlKey || e.metaKey) && e.key === 'f') { e.preventDefault(); deps.openSearch(); }
     else if ((e.ctrlKey || e.metaKey) && e.key === 'z' && S.mode === 'draw') {
       document.getElementById('btn-undo').click();
     }

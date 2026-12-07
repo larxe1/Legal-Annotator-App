@@ -61,6 +61,7 @@
 
 <!-- Stylesheet -->
 <link rel="stylesheet" href="src/style.css">
+<link rel="stylesheet" href="src/group-notes.css">
 </head>
 <body class="theme-paper">
 <script>
@@ -422,6 +423,10 @@
           <svg class="icon" aria-hidden="true"><use href="#i-note"/></svg>
           <span>Notepad</span>
         </button>
+        <button class="tb-btn casebar__btn" id="btn-group-notes" title="Subject Group Notes (Google Docs)">
+          <svg class="icon" aria-hidden="true"><use href="#i-book"/></svg>
+          <span>Group Notes</span>
+        </button>
 
         <!-- Skin Toggle (Chancery & Folio Day / Darkroom Casebook Night) -->
         <button class="tb-btn casebar__btn" id="btn-theme-toggle" title="Switch Theme (Chancery &amp; Folio / Darkroom Casebook)">
@@ -749,6 +754,35 @@
         style="display:none;"
       ></div>
     </div>
+  </div>
+
+  <!-- Subject Group Notes Panel (Google Docs Reader) -->
+  <div id="group-notes-panel" aria-label="Subject Group Notes">
+    <div id="gn-resize-handle" class="panel-resizer-left" title="Drag to resize Group Notes panel"></div>
+    <div class="gn-panel-hd">
+      <span class="gn-panel-title"><svg class="icon" aria-hidden="true"><use href="#i-book"/></svg><span>Group Notes</span></span>
+      <select id="gn-subject-select" class="gn-subject-select" aria-label="Select subject"></select>
+      <button class="ap-close" id="gn-close" aria-label="Close Group Notes"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+    </div>
+    <div id="gn-doc-tabs-bar" class="gn-doc-tabs-bar"></div>
+    <div id="gn-toolbar" class="gn-toolbar">
+      <button type="button" id="gn-outline-btn" class="gn-tool-btn" title="Toggle Headings Outline" disabled>
+        <svg class="icon icon-sm" aria-hidden="true"><use href="#i-list"/></svg>
+        <span>Outline<span class="gn-outline-count"></span></span>
+      </button>
+      <button type="button" id="gn-refresh-btn" class="gn-tool-btn" title="Refresh from Google Docs" disabled>
+        <svg class="icon icon-sm" aria-hidden="true"><use href="#i-sync"/></svg>
+        <span>Refresh</span>
+      </button>
+      <button type="button" id="gn-open-external-btn" class="gn-tool-btn" title="Open in Google Docs" disabled>
+        <svg class="icon icon-sm" aria-hidden="true"><use href="#i-external"/></svg>
+        <span>Open in Google Docs</span>
+      </button>
+      <span id="gn-sync-badge" class="gn-sync-badge"></span>
+    </div>
+    <div id="gn-outline-drawer" class="gn-outline-drawer" hidden></div>
+    <div id="gn-status-banner" class="gn-status-banner" hidden></div>
+    <div id="gnotes-doc-body" class="gnotes-doc-body"></div>
   </div>
 
   <!-- Notepad History & Diagnostics Modal -->
@@ -1848,6 +1882,44 @@
   </div>
 </div>
 
+<!-- Add Google Doc to Subject Group Notes Modal -->
+<div class="modal-ov" id="mo-add-group-doc" role="dialog" aria-modal="true" aria-labelledby="gn-add-modal-title">
+  <div class="modal-box" style="max-width:500px; width:94%;">
+    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+      <div>
+        <h3 id="gn-add-modal-title" style="margin:0; display:flex; align-items:center; gap:8px;"><svg class="icon" aria-hidden="true"><use href="#i-book"/></svg><span>Link Google Doc</span></h3>
+        <div style="font-size:11.5px; color:var(--ink-muted); margin-top:2px;">Subject: <strong id="gn-add-modal-subj"></strong></div>
+      </div>
+      <button class="btn-sec" data-close="mo-add-group-doc" style="padding:2px 8px;" aria-label="Close"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+    </div>
+
+    <div class="gn-add-tabs">
+      <button type="button" class="gn-add-tab active" data-gn-tab="paste">Paste Link / ID</button>
+      <button type="button" class="gn-add-tab" data-gn-tab="browse">Browse Google Drive</button>
+    </div>
+
+    <div id="gn-add-pane-paste">
+      <label for="gn-link-input" style="display:block; font-size:11.5px; color:var(--ink-muted); font-weight:600; margin-bottom:5px;">Google Docs URL or Document ID</label>
+      <input type="text" id="gn-link-input" autocomplete="off" placeholder="https://docs.google.com/document/d/..." style="width:100%; box-sizing:border-box; background:var(--surface-paper); border:1px solid var(--border, var(--rule)); border-radius:6px; color:var(--ink); font-family:var(--font-ui); font-size:13px; padding:8px 10px; outline:none;">
+      <p style="font-size:11px; color:var(--ink-muted); margin-top:6px; line-height:1.45;">Paste any shared Google Docs link. Legal Annotator reads it cleanly without modifying the original document.</p>
+      <div id="gn-link-error" class="gn-link-error" hidden></div>
+      <div class="modal-acts" style="margin-top:14px;">
+        <button type="button" class="btn-sec" data-close="mo-add-group-doc">Cancel</button>
+        <button type="button" class="btn-gold" id="gn-link-submit-btn">Link Google Doc</button>
+      </div>
+    </div>
+
+    <div id="gn-add-pane-browse" hidden>
+      <input type="search" id="gn-drive-search-input" autocomplete="off" placeholder="Search My Drive &amp; Shared With Me Docs…" style="width:100%; box-sizing:border-box; background:var(--surface-paper); border:1px solid var(--border, var(--rule)); border-radius:6px; color:var(--ink); font-family:var(--font-ui); font-size:13px; padding:8px 10px; outline:none;">
+      <div id="gn-drive-list" class="gn-drive-list"></div>
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-top:12px;">
+        <button type="button" class="btn-sec" id="gn-drive-more-btn" hidden>Load more</button>
+        <button type="button" class="btn-sec" data-close="mo-add-group-doc" style="margin-left:auto;">Close</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <!-- Hidden file input -->
 <input type="file" id="pdf-file-in" accept="application/pdf" multiple>
 
@@ -1873,7 +1945,7 @@
 <!-- Wire help button (simple, no module needed) -->
 <script>
   // Pre-flight reset: ensure all panels start closed on page load
-  document.querySelectorAll('#ann-panel, #notepad-panel, #search-panel').forEach(function(el) {
+  document.querySelectorAll('#ann-panel, #notepad-panel, #group-notes-panel, #search-panel').forEach(function(el) {
     el.classList.remove('open');
   });
 
@@ -1895,7 +1967,7 @@
   // Fallback Escape listener
   window.addEventListener('keydown', function(e) {
     if (e.key === 'Escape') {
-      document.querySelectorAll('#ann-panel, #search-panel, #tags-panel').forEach(function(el) {
+      document.querySelectorAll('#ann-panel, #group-notes-panel, #search-panel, #tags-panel').forEach(function(el) {
         el.classList.remove('open');
       });
     }
@@ -1959,6 +2031,7 @@
 <div id="subj-ctx-menu" class="ctx-menu" hidden>
   <div class="ctx-item" id="subj-ctx-archive"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="20" height="5" rx="1"/><path d="M4 9v9a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9"/><path d="M10 13h4"/></svg><span>Archive Subject</span></div>
   <div class="ctx-sep"></div>
+  <div class="ctx-item" id="subj-ctx-group-notes"><svg class="icon" aria-hidden="true"><use href="#i-book"/></svg><span>Group Notes (Google Docs)</span></div>
   <div class="ctx-item" id="subj-ctx-add-fold"><svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg><span>New Folder</span></div>
   <div class="ctx-item" id="subj-ctx-rename"><svg class="icon" aria-hidden="true"><use href="#i-pen"/></svg><span>Rename Subject</span></div>
   <div class="ctx-sep"></div>

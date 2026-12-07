@@ -2,7 +2,7 @@
 // SYNC — Real-time synchronization across tabs & devices
 // ═══════════════════════════════════════════════
 import { S } from './state.js';
-import { db, dbLoad, dbLoadAnnCounts, dbLoadAnnotations, dbLoadDrawings, dbLoadFolderNotes, applyArchivedSubjectsList, dbGetSetting } from './db.js';
+import { db, dbLoad, dbLoadAnnCounts, dbLoadAnnotations, dbLoadDrawings, dbLoadFolderNotes, applyArchivedSubjectsList, applySubjectGroupNotesMap, dbGetSetting } from './db.js';
 import { safeStorageGet, safeStorageSet } from './storage.js';
 
 const TAB_ID = (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
@@ -304,6 +304,13 @@ function handleArchivedSubjectsRefresh(rawOrIds) {
   try { window._refreshArchivedSubjectsUI?.(); } catch {}
 }
 
+function handleGroupNotesRefresh(rawOrMap) {
+  applySubjectGroupNotesMap(rawOrMap ?? {});
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+    window.dispatchEvent(new CustomEvent('la:group-notes-changed', { detail: { source: 'sync' } }));
+  }
+}
+
 export function initRealtimeSync() {
   // 1. Cross-Tab Broadcast Channel (instant 0ms sync on same browser)
   if (typeof BroadcastChannel !== 'undefined') {
@@ -319,6 +326,8 @@ export function initRealtimeSync() {
         handleFolderNotesRefresh(data.folderId);
       } else if (data.type === 'archived_subjects_changed') {
         handleArchivedSubjectsRefresh(Array.isArray(data.ids) ? data.ids : []);
+      } else if (data.type === 'GROUP_NOTES_CHANGED') {
+        handleGroupNotesRefresh(data.map || {});
       } else if (data.type === 'ANNOTATIONS_CHANGED') {
         handleAnnotationsRefresh(data.pdfId);
       } else if (data.type === 'NOTEPAD_CHANGED') {
@@ -369,6 +378,16 @@ export function initRealtimeSync() {
               handleArchivedSubjectsRefresh(payload.new.value ?? '[]');
             } else {
               dbGetSetting('archived_subjects_v1').then(v => handleArchivedSubjectsRefresh(v ?? '[]')).catch(() => {});
+            }
+            return;
+          }
+          if (key === 'subject_group_notes_v1') {
+            if (payload.eventType === 'DELETE') {
+              handleGroupNotesRefresh({});
+            } else if (payload.new?.value !== undefined) {
+              handleGroupNotesRefresh(payload.new.value ?? '{}');
+            } else {
+              dbGetSetting('subject_group_notes_v1').then(v => handleGroupNotesRefresh(v ?? '{}')).catch(() => {});
             }
             return;
           }

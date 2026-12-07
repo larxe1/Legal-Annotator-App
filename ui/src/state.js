@@ -13,6 +13,18 @@ function _loadInitialArchivedSubjects() {
   }
 }
 
+function _loadInitialGroupNotes() {
+  try {
+    if (typeof localStorage === 'undefined') return {};
+    const raw = localStorage.getItem('subject_group_notes_v1');
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
 export const S = {
   // Library data (from Supabase)
   subjects:    [],
@@ -23,6 +35,10 @@ export const S = {
 
   // Archived subject IDs (non-destructive visibility filter)
   archivedSubjects: _loadInitialArchivedSubjects(),
+
+  // Subject Group Notes (linked Google Docs per subjectId)
+  groupNotesBySubject: _loadInitialGroupNotes(),
+  activeGroupSubjectId: null,
 
   // Multi-selection in library
   selectedIds: new Set(),

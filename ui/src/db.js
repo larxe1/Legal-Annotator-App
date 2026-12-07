@@ -26,6 +26,7 @@ const SKEY = window.APP_CONFIG.SUPABASE_KEY;
 export const db = supabase.createClient(SURL, SKEY);
 
 const ARCHIVED_SUBJECTS_SETTING_KEY = 'archived_subjects_v1';
+const GROUP_NOTES_SETTING_KEY = 'subject_group_notes_v1';
 const DEFAULT_PAGE_SYNC_COOLDOWN_MS = 10 * 60 * 1000;
 const FOLDER_META_COLS = 'id, subject_id, name, folder_type, sort_order, created_at, parent_folder_id';
 let _lastDefaultPageSyncAt = 0;
@@ -84,6 +85,58 @@ export async function setSubjectArchived(subjId, archived) {
   return true;
 }
 
+function _normalizeGroupNotesMap(raw) {
+  let obj = raw;
+  if (typeof raw === 'string') {
+    try { obj = JSON.parse(raw); } catch { obj = {}; }
+  }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return {};
+  const out = {};
+  for (const [subjId, list] of Object.entries(obj)) {
+    if (!subjId || typeof subjId !== 'string' || !Array.isArray(list)) continue;
+    const seen = new Set();
+    const cleanList = [];
+    list.forEach((item, idx) => {
+      if (!item || typeof item.id !== 'string') return;
+      const id = item.id.trim();
+      if (!id || seen.has(id)) return;
+      seen.add(id);
+      cleanList.push({
+        id,
+        name: typeof item.name === 'string' && item.name.trim() ? item.name.trim() : 'Untitled Google Doc',
+        webViewLink: typeof item.webViewLink === 'string' && item.webViewLink.trim()
+          ? item.webViewLink.trim()
+          : `https://docs.google.com/document/d/${encodeURIComponent(id)}/edit`,
+        modifiedTime: typeof item.modifiedTime === 'string' ? item.modifiedTime : '',
+        addedAt: Number.isFinite(Number(item.addedAt)) ? Number(item.addedAt) : Date.now(),
+        order: Number.isFinite(Number(item.order)) ? Number(item.order) : idx,
+      });
+    });
+    cleanList.sort((a, b) => (a.order - b.order) || (a.addedAt - b.addedAt));
+    if (cleanList.length) out[subjId] = cleanList;
+  }
+  return out;
+}
+
+/** Replace S.groupNotesBySubject from a raw map or JSON string and cache to localStorage. */
+export function applySubjectGroupNotesMap(raw) {
+  const cleanMap = _normalizeGroupNotesMap(raw);
+  S.groupNotesBySubject = cleanMap;
+  safeStorageSet(GROUP_NOTES_SETTING_KEY, JSON.stringify(cleanMap));
+  return S.groupNotesBySubject;
+}
+
+/** Save subject -> linked Google Docs map to localStorage, app_settings, BroadcastChannel, and dispatch event. */
+export async function dbSaveSubjectGroupNotes(map, { source = 'local' } = {}) {
+  const cleanMap = applySubjectGroupNotesMap(map);
+  await dbSetSetting(GROUP_NOTES_SETTING_KEY, JSON.stringify(cleanMap));
+  broadcastSync({ type: 'GROUP_NOTES_CHANGED', map: cleanMap });
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+    window.dispatchEvent(new CustomEvent('la:group-notes-changed', { detail: { source } }));
+  }
+  return cleanMap;
+}
+
 // ── Load all library data (with offline local snapshot restore) ──
 export async function dbLoad(retries = 3, opts = {}) {
   const includeFolderNotes = !!opts?.includeFolderNotes;
@@ -91,12 +144,13 @@ export async function dbLoad(retries = 3, opts = {}) {
   try {
     if (typeof navigator !== 'undefined' && navigator.onLine === false) throw new Error('OFFLINE');
     const folderCols = includeFolderNotes ? '*' : FOLDER_META_COLS;
-    const [s, f, p, c, arch] = await Promise.all([
+    const [s, f, p, c, arch, gnotes] = await Promise.all([
       dbFetchAll(() => db.from('subjects').select('*').order('created_at').order('id')),
       dbFetchAll(() => db.from('folders').select(folderCols).order('sort_order').order('created_at').order('id')),
       dbFetchAll(() => db.from('pdf_files').select('*').order('created_at').order('id')),
       dbFetchAll(() => db.from('color_categories').select('*').order('created_at').order('id')),
       db.from('app_settings').select('value').eq('key', ARCHIVED_SUBJECTS_SETTING_KEY).maybeSingle().then(r => r, err => ({ error: err })),
+      db.from('app_settings').select('value').eq('key', GROUP_NOTES_SETTING_KEY).maybeSingle().then(r => r, err => ({ error: err })),
     ]);
     const firstErr = s.error || f.error || p.error || c.error;
     if (firstErr) {
@@ -138,6 +192,14 @@ export async function dbLoad(retries = 3, opts = {}) {
       try {
         const parsedArch = JSON.parse(arch.data.value);
         if (Array.isArray(parsedArch)) applyArchivedSubjectsList(parsedArch);
+      } catch {}
+    }
+    if (gnotes && !gnotes.error && gnotes.data && typeof gnotes.data.value === 'string') {
+      try {
+        applySubjectGroupNotesMap(gnotes.data.value);
+        if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+          window.dispatchEvent(new CustomEvent('la:group-notes-changed', { detail: { source: 'sync' } }));
+        }
       } catch {}
     }
     
@@ -219,6 +281,8 @@ export async function dbLoad(retries = 3, opts = {}) {
             const parsedArch = JSON.parse(rawArch);
             if (Array.isArray(parsedArch)) applyArchivedSubjectsList(parsedArch);
           }
+          const rawGn = safeStorageGet(GROUP_NOTES_SETTING_KEY);
+          if (rawGn) applySubjectGroupNotesMap(rawGn);
         } catch {}
         syncOK(navigator.onLine ? 'Local Cache (DB Sync Error)' : 'Offline Mode (Local Cache)');
         console.log('[DB] Restored library from local offline snapshot');

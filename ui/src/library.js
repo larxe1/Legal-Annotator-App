@@ -891,6 +891,13 @@ export function initContextMenu() {
     await archiveSubject(subj);
   });
 
+  document.getElementById('subj-ctx-group-notes')?.addEventListener('click', () => {
+    const subj = _ctxSubj;
+    hideLibCtxMenu();
+    if (!subj) return;
+    import('./group-notes.js').then(m => m.openGroupNotesForSubject?.(subj.id)).catch(() => {});
+  });
+
   document.getElementById('subj-ctx-add-fold')?.addEventListener('click', () => {
     const subj = _ctxSubj;
     hideLibCtxMenu();
@@ -922,6 +929,9 @@ export function initContextMenu() {
   document.addEventListener('keydown', e => {
     if (e.key === 'Escape') hideLibCtxMenu();
   });
+
+  // Refresh subject Group Notes count badges when linked docs change
+  window.addEventListener('la:group-notes-changed', () => renderLibrary());
 }
 
 // ── Selection Logic ──
@@ -1528,6 +1538,7 @@ function buildSubjectEl(subj, idx = 0) {
   // Count total cases under this subject
   const subjFolderIds = new Set(S.folders.filter(f => f.subject_id === subj.id).map(f => f.id));
   const subjPdfCount = S.pdfs.filter(p => subjFolderIds.has(p.folder_id)).length;
+  const gnotesCount = Array.isArray(S.groupNotesBySubject?.[subj.id]) ? S.groupNotesBySubject[subj.id].length : 0;
 
   w.innerHTML = `
     <div class="li-subj-hd">
@@ -1536,6 +1547,7 @@ function buildSubjectEl(subj, idx = 0) {
       ${subjPdfCount > 0 ? `<span class="subj-count-pill tree__count" style="font-variant-numeric:tabular-nums;" title="${subjPdfCount} cases in binder">${subjPdfCount}</span>` : ''}
       <span class="li-chev tree__chevron ${exp ? 'open' : 'closed'}" aria-hidden="true">${svgIcon('i-chevron')}</span>
       <div class="li-acts">
+        <button class="li-act-btn li-act-btn--gnotes" title="Group Notes (Google Docs)" aria-label="Group Notes (Google Docs)" data-act="group-notes">${svgIcon('i-book')}${gnotesCount > 0 ? `<span class="gn-subj-badge">${gnotesCount}</span>` : ''}</button>
         <button class="li-act-btn" title="Add folder" aria-label="Add folder" data-act="add-fold">${svgIcon('i-folder')}</button>
         <button class="li-act-btn" title="Rename" aria-label="Rename" data-act="rename">${svgIcon('i-pen')}</button>
         <button class="li-act-btn del" title="Delete" aria-label="Delete" data-act="del">${svgIcon('i-trash')}</button>
@@ -1559,6 +1571,11 @@ function buildSubjectEl(subj, idx = 0) {
     e.preventDefault();
     e.stopPropagation();
     showSubjCtxMenu(subj, w, e.clientX, e.clientY);
+  });
+
+  w.querySelector('[data-act="group-notes"]')?.addEventListener('click', e => {
+    e.stopPropagation();
+    import('./group-notes.js').then(m => m.openGroupNotesForSubject?.(subj.id)).catch(() => {});
   });
 
   w.querySelector('[data-act="add-fold"]').addEventListener('click', e => {

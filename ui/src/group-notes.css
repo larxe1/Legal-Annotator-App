@@ -1,0 +1,636 @@
+/* ═══════════════════════════════════════════════════════════════
+   GROUP NOTES PANEL & READER — Chancery Light & Darkroom Casebook
+   ═══════════════════════════════════════════════════════════════ */
+
+#group-notes-panel {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 460px;
+  min-width: 300px;
+  max-width: 85vw;
+  height: 100%;
+  max-height: 100%;
+  background: var(--surface);
+  color: var(--ink);
+  border-left: 1px solid var(--border);
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  transform: translateX(100%);
+  transition: transform .25s ease, visibility .25s ease;
+  box-shadow: -6px 0 24px rgba(0, 0, 0, 0.16);
+  overflow: hidden;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+#group-notes-panel.open {
+  transform: translateX(0);
+  z-index: 30;
+  visibility: visible;
+  pointer-events: auto;
+}
+
+.gn-panel-hd {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border, var(--rule));
+  background: var(--surface);
+  flex-shrink: 0;
+}
+
+.gn-panel-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--font-display);
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--ink);
+  white-space: nowrap;
+}
+
+.gn-subject-select {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: var(--radius-s, 4px);
+  border: 1px solid var(--border, var(--rule));
+  background: var(--surface-2);
+  color: var(--ink);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.gn-subject-select:focus {
+  outline: 2px solid var(--focus, var(--accent));
+  outline-offset: 1px;
+}
+
+/* Multi-doc Tabs Bar */
+.gn-doc-tabs-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border, var(--rule));
+  background: var(--surface-2);
+  flex-shrink: 0;
+}
+
+.gn-doc-tabs-scroll {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+
+.gn-doc-tab {
+  display: inline-flex;
+  align-items: center;
+  max-width: 190px;
+  border-radius: 6px;
+  border: 1px solid var(--border, var(--rule));
+  background: var(--surface);
+  color: var(--ink-muted);
+  transition: background .14s ease, color .14s ease, border-color .14s ease;
+  flex-shrink: 0;
+}
+
+.gn-doc-tab:hover {
+  color: var(--ink);
+  border-color: var(--border-strong, var(--border));
+}
+
+.gn-doc-tab.active {
+  background: var(--accent-soft);
+  color: var(--ink);
+  border-color: var(--accent);
+}
+
+.gn-doc-tab__label {
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 4px 6px 4px 9px;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 162px;
+}
+
+.gn-doc-tab__remove {
+  border: none;
+  background: transparent;
+  color: var(--ink-subtle);
+  font-size: 14px;
+  line-height: 1;
+  padding: 4px 6px 4px 2px;
+  cursor: pointer;
+  border-radius: 0 5px 5px 0;
+}
+
+.gn-doc-tab__remove:hover {
+  color: var(--danger, var(--red));
+}
+
+.gn-add-doc-btn {
+  border: 1px dashed var(--border-strong, var(--border));
+  background: var(--surface);
+  color: var(--accent);
+  font-family: var(--font-ui);
+  font-size: 11px;
+  font-weight: 700;
+  padding: 4px 9px;
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.gn-add-doc-btn:hover:not(:disabled) {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+
+.gn-add-doc-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* Toolbar Strip */
+.gn-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border, var(--rule));
+  background: var(--surface);
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+.gn-tool-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border, var(--rule));
+  background: var(--surface-2);
+  color: var(--ink);
+  font-family: var(--font-ui);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.gn-tool-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.gn-tool-btn.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.gn-tool-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.gn-sync-badge {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--ink-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 165px;
+}
+
+.gn-sync-badge[data-state="warn"],
+.gn-sync-badge[data-state="offline"] {
+  color: var(--gold);
+  font-weight: 600;
+}
+
+.gn-sync-badge[data-state="err"] {
+  color: var(--danger, var(--red));
+  font-weight: 600;
+}
+
+/* Headings Outline Drawer */
+.gn-outline-drawer {
+  max-height: 210px;
+  overflow-y: auto;
+  border-bottom: 1px solid var(--border, var(--rule));
+  background: var(--surface-2);
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.gn-outline-drawer[hidden] {
+  display: none;
+}
+
+.gn-outline-item {
+  border: none;
+  background: transparent;
+  color: var(--ink);
+  text-align: left;
+  font-family: var(--font-ui);
+  font-size: 12px;
+  line-height: 1.35;
+  padding: 4px 8px;
+  border-radius: 4px;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.gn-outline-item:hover {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.gn-outline-item--h1 { font-weight: 700; }
+.gn-outline-item--h2 { padding-left: 18px; font-weight: 600; }
+.gn-outline-item--h3 { padding-left: 28px; color: var(--ink-muted); }
+.gn-outline-item--h4 { padding-left: 38px; color: var(--ink-subtle); font-size: 11px; }
+
+/* Status / Stale / Warning Banner */
+.gn-status-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--gold-bg, rgba(201, 168, 76, 0.14));
+  color: var(--ink);
+  font-size: 12px;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+.gn-status-banner__msg {
+  flex: 1;
+  min-width: 160px;
+  line-height: 1.35;
+}
+
+.gn-status-banner__acts {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.gn-mini-btn {
+  border: 1px solid var(--border-strong, var(--border));
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 8px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.gn-mini-btn--accent {
+  background: var(--accent);
+  color: var(--accent-ink, #fff);
+  border-color: var(--accent);
+}
+
+/* Readable Document Body */
+.gnotes-doc-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 18px 20px 36px;
+  background: var(--surface-paper);
+  color: var(--ink);
+  font-family: var(--font-ui);
+  font-size: 14px;
+  line-height: 1.65;
+  word-wrap: break-word;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.gnotes-doc-body h1,
+.gnotes-doc-body h2,
+.gnotes-doc-body h3,
+.gnotes-doc-body h4 {
+  font-family: var(--font-display);
+  color: var(--ink);
+  line-height: 1.3;
+  margin: 1.15em 0 0.45em;
+  scroll-margin-top: 12px;
+}
+
+.gnotes-doc-body h1 { font-size: 1.45em; border-bottom: 1px solid var(--border); padding-bottom: 0.25em; }
+.gnotes-doc-body h2 { font-size: 1.24em; }
+.gnotes-doc-body h3 { font-size: 1.1em; }
+.gnotes-doc-body h4 { font-size: 1em; color: var(--ink-muted); }
+
+.gnotes-doc-body p {
+  margin: 0 0 0.7em;
+}
+
+.gnotes-doc-body ul,
+.gnotes-doc-body ol {
+  margin: 0.4em 0 0.8em;
+  padding-left: 1.5em;
+}
+
+.gnotes-doc-body li {
+  margin: 0.2em 0;
+}
+
+.gnotes-doc-body a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.gnotes-doc-body blockquote {
+  margin: 0.8em 0;
+  padding: 6px 12px;
+  border-left: 3px solid var(--accent);
+  background: var(--surface-2);
+  color: var(--ink-muted);
+}
+
+.gnotes-doc-body table {
+  width: 100% !important;
+  max-width: 100% !important;
+  border-collapse: collapse;
+  margin: 0.9em 0;
+  font-size: 13px;
+  display: block;
+  overflow-x: auto;
+}
+
+.gnotes-doc-body td,
+.gnotes-doc-body th {
+  border: 1px solid var(--border);
+  padding: 6px 8px;
+  vertical-align: top;
+}
+
+.gnotes-doc-body th {
+  background: var(--surface-2);
+  font-weight: 700;
+}
+
+.gnotes-doc-body img {
+  max-width: 100%;
+  height: auto;
+  border-radius: 4px;
+  margin: 6px 0;
+}
+
+/* Empty, Loading, & Error Cards */
+.gn-empty-state,
+.gn-error-card {
+  margin: 28px auto;
+  max-width: 340px;
+  padding: 22px 18px;
+  text-align: center;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-m, 7px);
+  background: var(--surface);
+  color: var(--ink);
+}
+
+.gn-empty-state__icon {
+  width: 38px;
+  height: 38px;
+  margin: 0 auto 10px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.gn-empty-state h4,
+.gn-error-card h4 {
+  margin: 0 0 8px;
+  font-family: var(--font-display);
+  font-size: 15px;
+}
+
+.gn-empty-state p,
+.gn-error-card p {
+  margin: 0 0 14px;
+  font-size: 12.5px;
+  color: var(--ink-muted);
+  line-height: 1.5;
+}
+
+.gn-error-card__acts {
+  display: flex;
+  justify-content: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.gn-loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 36px 12px;
+  color: var(--ink-muted);
+  font-size: 13px;
+}
+
+.gn-spinner {
+  width: 16px;
+  height: 16px;
+  border: 2px solid var(--border-strong, var(--border));
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: gn-spin 0.8s linear infinite;
+}
+
+@keyframes gn-spin {
+  to { transform: rotate(360deg); }
+}
+
+/* Add Google Doc Modal */
+.gn-add-tabs {
+  display: flex;
+  gap: 6px;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 12px;
+  padding-bottom: 8px;
+}
+
+.gn-add-tab {
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--ink-muted);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 5px 12px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+
+.gn-add-tab.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--ink);
+}
+
+.gn-link-error {
+  margin-top: 8px;
+  padding: 7px 10px;
+  border-radius: 5px;
+  background: rgba(248, 113, 113, 0.14);
+  color: var(--danger, var(--red));
+  font-size: 12px;
+}
+
+.gn-drive-list {
+  margin-top: 10px;
+  max-height: 290px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-2);
+  display: flex;
+  flex-direction: column;
+}
+
+.gn-drive-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 11px;
+  border: none;
+  border-bottom: 1px solid var(--border);
+  background: transparent;
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+}
+
+.gn-drive-row:last-child {
+  border-bottom: none;
+}
+
+.gn-drive-row:hover {
+  background: var(--accent-soft);
+}
+
+.gn-drive-row__main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+}
+
+.gn-drive-row__title {
+  font-size: 13px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gn-drive-row__meta {
+  font-size: 11px;
+  color: var(--ink-muted);
+  margin-top: 2px;
+}
+
+.gn-drive-row__badges {
+  display: flex;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.gn-badge {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 99px;
+}
+
+.gn-badge--shared {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.gn-badge--linked {
+  background: rgba(74, 222, 128, 0.16);
+  color: var(--green);
+}
+
+.gn-drive-empty {
+  padding: 20px 14px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+/* Sidebar & Study Desk entry points */
+.li-act-btn--gnotes {
+  position: relative;
+}
+
+.gn-subj-badge {
+  font-size: 9px;
+  font-weight: 700;
+  color: var(--accent);
+  margin-left: 1px;
+}
+
+.gn-cal-gnotes-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--ink);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 8px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.gn-cal-gnotes-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}

@@ -6,10 +6,12 @@
 import { safeStorageSet, safeStorageGet, safeStorageRemove } from './storage.js';
 
 const DB_NAME = 'LegalAnnotatorCache';
-const DB_VERSION = 3;
+const DB_VERSION = 4;
 const STORE_NAME = 'pdf_blobs';
 const CONFIG_STORE = 'fs_config';
 const HISTORY_STORE = 'notepad_history';
+const GROUP_NOTES_STORE = 'group_notes_cache';
+const PDF_TEXT_INDEX_STORE = 'pdf_text_index';
 
 let _dbPromise = null;
 
@@ -42,6 +44,12 @@ function getDB() {
         }
         if (!db.objectStoreNames.contains(HISTORY_STORE)) {
           db.createObjectStore(HISTORY_STORE, { keyPath: 'pdf_id' });
+        }
+        if (!db.objectStoreNames.contains(GROUP_NOTES_STORE)) {
+          db.createObjectStore(GROUP_NOTES_STORE, { keyPath: 'doc_id' });
+        }
+        if (!db.objectStoreNames.contains(PDF_TEXT_INDEX_STORE)) {
+          db.createObjectStore(PDF_TEXT_INDEX_STORE, { keyPath: 'pdf_id' });
         }
       };
       request.onsuccess = (e) => {
@@ -564,4 +572,108 @@ export async function downloadPDFToPC(blob, filename) {
   document.body.removeChild(a);
   setTimeout(() => URL.revokeObjectURL(url), 10000);
   return { saved: true, folder: null };
+}
+
+// ── Group Notes Google Docs Cache (IDB v4: 'group_notes_cache') ──
+export async function getCachedGroupDoc(docId) {
+  if (!docId) return null;
+  try {
+    const db = await getDB();
+    if (!db || !db.objectStoreNames.contains(GROUP_NOTES_STORE)) return null;
+    const res = await _idbGetWithTimeout(db, GROUP_NOTES_STORE, String(docId), 2500);
+    return res || null;
+  } catch (err) {
+    console.warn('[PDFCache] getCachedGroupDoc failed', err);
+    return null;
+  }
+}
+
+export async function setCachedGroupDoc(record) {
+  if (!record || !record.doc_id) return false;
+  try {
+    const db = await getDB();
+    if (!db || !db.objectStoreNames.contains(GROUP_NOTES_STORE)) return false;
+    const payload = {
+      doc_id: String(record.doc_id),
+      name: String(record.name || ''),
+      modifiedTime: String(record.modifiedTime || ''),
+      webViewLink: String(record.webViewLink || ''),
+      html: String(record.html || ''),
+      plainText: String(record.plainText || ''),
+      cachedAt: Number.isFinite(Number(record.cachedAt)) ? Number(record.cachedAt) : Date.now(),
+    };
+    return await _runIdbWrite(db, GROUP_NOTES_STORE, (store) => store.put(payload), 4000);
+  } catch (err) {
+    console.warn('[PDFCache] setCachedGroupDoc failed', err);
+    return false;
+  }
+}
+
+export async function deleteCachedGroupDoc(docId) {
+  if (!docId) return false;
+  try {
+    const db = await getDB();
+    if (!db || !db.objectStoreNames.contains(GROUP_NOTES_STORE)) return false;
+    return await _runIdbWrite(db, GROUP_NOTES_STORE, (store) => store.delete(String(docId)), 3000);
+  } catch (err) {
+    console.warn('[PDFCache] deleteCachedGroupDoc failed', err);
+    return false;
+  }
+}
+
+// ── Compact PDF Plaintext Search Index (IDB v4: 'pdf_text_index') ──
+export async function getCachedPdfTextIndex(pdfId) {
+  if (!pdfId) return null;
+  try {
+    const db = await getDB();
+    if (!db || !db.objectStoreNames.contains(PDF_TEXT_INDEX_STORE)) return null;
+    const res = await _idbGetWithTimeout(db, PDF_TEXT_INDEX_STORE, String(pdfId), 2500);
+    return res || null;
+  } catch (err) {
+    console.warn('[PDFCache] getCachedPdfTextIndex failed', err);
+    return null;
+  }
+}
+
+export async function setCachedPdfTextIndex(record) {
+  if (!record || !record.pdf_id || !Array.isArray(record.pages)) return false;
+  try {
+    const db = await getDB();
+    if (!db || !db.objectStoreNames.contains(PDF_TEXT_INDEX_STORE)) return false;
+    const pages = record.pages.map((p) => String(p ?? ''));
+    const payload = {
+      pdf_id: String(record.pdf_id),
+      total_pages: Number.isFinite(Number(record.total_pages)) ? Number(record.total_pages) : pages.length,
+      pages,
+      updated_at: Number.isFinite(Number(record.updated_at)) ? Number(record.updated_at) : Date.now(),
+    };
+    return await _runIdbWrite(db, PDF_TEXT_INDEX_STORE, (store) => store.put(payload), 4000);
+  } catch (err) {
+    console.warn('[PDFCache] setCachedPdfTextIndex failed', err);
+    return false;
+  }
+}
+
+export async function deleteCachedPdfTextIndex(pdfId) {
+  if (!pdfId) return false;
+  try {
+    const db = await getDB();
+    if (!db || !db.objectStoreNames.contains(PDF_TEXT_INDEX_STORE)) return false;
+    return await _runIdbWrite(db, PDF_TEXT_INDEX_STORE, (store) => store.delete(String(pdfId)), 3000);
+  } catch (err) {
+    console.warn('[PDFCache] deleteCachedPdfTextIndex failed', err);
+    return false;
+  }
+}
+
+export async function listIndexedPdfIds() {
+  try {
+    const db = await getDB();
+    if (!db || !db.objectStoreNames.contains(PDF_TEXT_INDEX_STORE)) return [];
+    const keys = await _runIdbRequest(db, PDF_TEXT_INDEX_STORE, 'readonly', (store) => store.getAllKeys(), 3000, []);
+    return Array.isArray(keys) ? keys.map(String) : [];
+  } catch (err) {
+    console.warn('[PDFCache] listIndexedPdfIds failed', err);
+    return [];
+  }
 }

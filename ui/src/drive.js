@@ -1184,6 +1184,181 @@ async function driveListAll(q, fields = 'id,name,mimeType,parents') {
   return results;
 }
 
+// ── Helper: authenticated GET returning JSON or text with typed error codes ──
+async function _driveFetch(url, { timeoutMs = 20000, responseType = 'json' } = {}) {
+  if (!S.driveToken) {
+    await ensureDriveTokenFresh().catch(() => {});
+  }
+  if (!S.driveToken) {
+    const err = new Error('Google Drive sign-in required');
+    err.status = 401;
+    err.code = 'AUTH_EXPIRED';
+    throw err;
+  }
+
+  let r = await _fetchWithTimeout(url, { headers: { Authorization: `Bearer ${S.driveToken}` } }, timeoutMs);
+  if (r.status === 401) {
+    try {
+      await _requestToken(true, true);
+      r = await _fetchWithTimeout(url, { headers: { Authorization: `Bearer ${S.driveToken}` } }, timeoutMs);
+    } catch {
+      _onSessionExpired();
+      const err = new Error('Drive session expired');
+      err.status = 401;
+      err.code = 'AUTH_EXPIRED';
+      throw err;
+    }
+  }
+  if (r.status === 401) {
+    _onSessionExpired();
+    const err = new Error('Drive session expired');
+    err.status = 401;
+    err.code = 'AUTH_EXPIRED';
+    throw err;
+  }
+  if (!r.ok) {
+    const rawBody = await r.text().catch(() => '');
+    let parsedMsg = '';
+    let reasons = [];
+    try {
+      const j = JSON.parse(rawBody);
+      parsedMsg = j?.error?.message || '';
+      if (Array.isArray(j?.error?.errors)) {
+        reasons = j.error.errors.map(e => e?.reason).filter(Boolean);
+      }
+    } catch {}
+    let code = 'HTTP_ERROR';
+    if (r.status === 403) {
+      const isSizeLimit = reasons.includes('exportSizeLimitExceeded') || /exportSizeLimitExceeded/i.test(rawBody);
+      code = isSizeLimit ? 'EXPORT_SIZE_LIMIT' : 'FORBIDDEN';
+    } else if (r.status === 404) {
+      code = 'NOT_FOUND';
+    }
+    const err = new Error(parsedMsg || `Drive request failed (${r.status})`);
+    err.status = r.status;
+    err.code = code;
+    throw err;
+  }
+  return responseType === 'text' ? r.text() : r.json();
+}
+
+/**
+ * Parse a Google Docs or Drive URL (or bare 20-100 char ID) into a Drive file ID.
+ * Returns null for invalid or non-Google-Drive inputs.
+ */
+export function parseGoogleDocId(input) {
+  if (typeof input !== 'string') return null;
+  const trimmed = input.trim();
+  if (!trimmed) return null;
+
+  // Bare Drive file ID
+  if (/^[A-Za-z0-9_-]{20,100}$/.test(trimmed)) {
+    return trimmed;
+  }
+
+  // Normalize missing scheme for Google URLs
+  let candidate = trimmed;
+  if (/^(docs|drive)\.google\.com\//i.test(candidate)) {
+    candidate = 'https://' + candidate;
+  }
+
+  if (/^https?:\/\//i.test(candidate)) {
+    let url;
+    try {
+      url = new URL(candidate);
+    } catch {
+      return null;
+    }
+    if (!/(^|\.)(docs|drive)\.google\.com$/i.test(url.hostname)) {
+      return null;
+    }
+    const pathMatch = url.pathname.match(/\/(?:document|file)(?:\/u\/\d+)?\/d\/([A-Za-z0-9_-]{20,100})(?:\/|$)/);
+    if (pathMatch) return pathMatch[1];
+
+    const qId = url.searchParams.get('id');
+    if (qId && /^[A-Za-z0-9_-]{20,100}$/.test(qId)) return qId;
+    return null;
+  }
+
+  // Relative path form such as /document/d/<ID>/edit or ?id=<ID>
+  const relMatch = trimmed.match(/\/(?:document|file)(?:\/u\/\d+)?\/d\/([A-Za-z0-9_-]{20,100})(?:\/|\?|$)/);
+  if (relMatch) return relMatch[1];
+
+  const qMatch = trimmed.match(/[?&]id=([A-Za-z0-9_-]{20,100})(?:&|$)/);
+  if (qMatch) return qMatch[1];
+
+  return null;
+}
+
+/**
+ * List Google Docs accessible to the user (My Drive, Shared With Me, and Shared Drives).
+ */
+export async function driveListGoogleDocs({ query = '', pageToken = null, pageSize = 50 } = {}) {
+  const parts = [
+    "mimeType='application/vnd.google-apps.document'",
+    'trashed=false',
+  ];
+  const qStr = typeof query === 'string' ? query.trim() : '';
+  if (qStr) {
+    const escaped = qStr.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+    parts.push(`name contains '${escaped}'`);
+  }
+  const params = new URLSearchParams({
+    q: parts.join(' and '),
+    orderBy: 'modifiedTime desc',
+    pageSize: String(Math.max(1, Math.min(100, Number(pageSize) || 50))),
+    supportsAllDrives: 'true',
+    includeItemsFromAllDrives: 'true',
+    fields: 'nextPageToken,files(id,name,modifiedTime,webViewLink,owners(displayName,emailAddress),shared,driveId)',
+  });
+  if (pageToken) params.set('pageToken', pageToken);
+  const data = await _driveFetch(`https://www.googleapis.com/drive/v3/files?${params.toString()}`, {
+    timeoutMs: 20000,
+    responseType: 'json',
+  });
+  return {
+    files: Array.isArray(data?.files) ? data.files : [],
+    nextPageToken: data?.nextPageToken || null,
+  };
+}
+
+/**
+ * Fetch metadata for a single Google Drive file (supports Shared With Me & Shared Drives).
+ */
+export async function driveGetFileMeta(fileId) {
+  if (!fileId) {
+    const err = new Error('Missing fileId');
+    err.status = 400;
+    err.code = 'HTTP_ERROR';
+    throw err;
+  }
+  const params = new URLSearchParams({
+    fields: 'id,name,mimeType,modifiedTime,webViewLink',
+    supportsAllDrives: 'true',
+  });
+  return _driveFetch(
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?${params.toString()}`,
+    { timeoutMs: 20000, responseType: 'json' }
+  );
+}
+
+/**
+ * Export a Google Doc as HTML ('text/html') or plain text ('text/plain').
+ */
+export async function driveExportGoogleDoc(fileId, mimeType = 'text/html') {
+  if (!fileId) {
+    const err = new Error('Missing fileId');
+    err.status = 400;
+    err.code = 'HTTP_ERROR';
+    throw err;
+  }
+  const params = new URLSearchParams({ mimeType });
+  return _driveFetch(
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}/export?${params.toString()}`,
+    { timeoutMs: 20000, responseType: 'text' }
+  );
+}
+
 // ── Helper: authenticated GET ──
 async function driveGet(url) {
   let r = await _fetchWithTimeout(url, { headers: { Authorization: `Bearer ${S.driveToken}` } });

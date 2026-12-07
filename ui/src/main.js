@@ -8,7 +8,7 @@ import { renderLibrary, initLibraryModals, initLibrarySelection, initContextMenu
 import { renderColorDots, initColors, applySavedColorOrder } from './colors.js';
 import { setMode }            from './viewer.js';
 import { initAnnPanel }       from './annotate.js';
-import { initSearch, openSearch, closeSearch } from './search.js';
+import { initSearch, openSearch, closeSearch, setGroupDocsSearchProvider } from './search.js';
 import { initDrawControls, initPinchZoom } from './draw.js';
 import {
   initModals, initSidebar, initZoom, initNavButtons,
@@ -17,6 +17,7 @@ import {
   flushCurrentReadingPosition
 } from './ui.js';
 import { initNotepad } from './notepad.js';
+import { initGroupNotes, getLinkedGroupDocsForSubject, getGroupDocPlainText, openGroupDocAndHighlight } from './group-notes.js';
 import { initPanelFind } from './panel-find.js';
 import { initTableContextMenu, initTableLightbox } from './tablepicker.js';
 import { initDualView } from './dualview.js';
@@ -35,7 +36,7 @@ function setupGlobalErrorBoundary() {
     console.error('[Global Crash Boundary caught error]', event.error || event.message);
     errorCount++;
     if (errorCount <= 3) {
-      document.querySelectorAll('#ann-panel, #notepad-panel, #search-panel')
+      document.querySelectorAll('#ann-panel, #notepad-panel, #group-notes-panel, #search-panel')
         .forEach(el => el.classList.remove('open'));
     }
   });
@@ -69,7 +70,7 @@ async function init() {
 
   // 1. Setup crash boundary and pre-flight reset
   setupGlobalErrorBoundary();
-  document.querySelectorAll('#ann-panel, #notepad-panel, #search-panel')
+  document.querySelectorAll('#ann-panel, #notepad-panel, #group-notes-panel, #search-panel')
     .forEach(el => el.classList.remove('open'));
 
   // 2. Init Google Drive bar (guarded)
@@ -123,6 +124,12 @@ async function init() {
   safeInit(initZoom, 'Zoom');
   safeInit(initNavButtons, 'NavButtons');
   safeInit(initNotepad, 'Notepad');
+  safeInit(initGroupNotes, 'GroupNotes');
+  safeInit(() => setGroupDocsSearchProvider({
+    getLinkedGroupDocsForSubject,
+    getGroupDocPlainText,
+    openGroupDocAndHighlight,
+  }), 'GroupDocsSearchProvider');
   safeInit(initPanelFind, 'PanelFind');
   safeInit(initTableContextMenu, 'TableContextMenu');
   safeInit(initTableLightbox, 'TableLightbox');
@@ -1017,8 +1024,8 @@ function initCalendar() {
     const item = e.target.closest('.cal-item');
     if (!item) return;
 
-    // If edit button was clicked, let schedule modal handler process it
-    if (e.target.closest('.cal-edit-btn')) return;
+    // If edit button or Group Notes button was clicked, let their own handlers handle it
+    if (e.target.closest('.cal-edit-btn') || e.target.closest('.gn-cal-gnotes-btn')) return;
 
     const strong = item.querySelector('strong');
     if (!strong) return;

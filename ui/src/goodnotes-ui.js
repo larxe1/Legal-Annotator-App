@@ -898,9 +898,9 @@ export function getRecentPdfsForShelf(limit = 6) {
   return found;
 }
 
-export function openSubjectBinderByTitle(rawTitle) {
+export function findSubjectByTitle(rawTitle) {
   const activeSubjects = (S.subjects || []).filter(s => !isSubjectArchived(s.id));
-  if (!rawTitle || !activeSubjects.length) return false;
+  if (!rawTitle || !activeSubjects.length) return null;
   const q = rawTitle.toLowerCase();
   const codeMatch = q.match(/\b(\d{3})\b/);
   const code = codeMatch ? codeMatch[1] : null;
@@ -919,6 +919,11 @@ export function openSubjectBinderByTitle(rawTitle) {
       return keywords.some(kw => sn.includes(kw));
     });
   }
+  return matchedSubj || null;
+}
+
+export function openSubjectBinderByTitle(rawTitle) {
+  const matchedSubj = findSubjectByTitle(rawTitle);
 
   if (!matchedSubj) {
     toast(`Tip: Create or open "${rawTitle}" in the Library sidebar on the left.`);
@@ -1081,7 +1086,13 @@ export function renderStudyDesk(options = {}) {
       bar.innerHTML = `
         <span class="gn-cal-open-binder" style="display:inline-flex;align-items:center;gap:4px;" title="Open ${escDeskHtml(subjTitle)} binder in Library"><svg class="icon icon-sm" aria-hidden="true"><use href="#i-book"/></svg><span>Open Syllabus</span><svg class="icon icon-sm" aria-hidden="true"><use href="#i-arrow-right"/></svg></span>
         <button class="gn-cal-note-btn" type="button" style="display:inline-flex;align-items:center;gap:4px;" title="Open quick class notes for ${escDeskHtml(subjTitle)}"><svg class="icon icon-sm" aria-hidden="true"><use href="#i-note"/></svg><span>Note</span></button>
+        <button class="gn-cal-gnotes-btn" type="button" title="Open Group Notes (Google Docs) for ${escDeskHtml(subjTitle)}"><svg class="icon icon-sm" aria-hidden="true"><use href="#i-book"/></svg><span>Group Notes</span></button>
       `;
+      bar.querySelector('.gn-cal-gnotes-btn')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const subj = findSubjectByTitle(subjTitle);
+        import('./group-notes.js').then(m => m.openGroupNotesForSubject?.(subj?.id || null)).catch(() => {});
+      });
       item.appendChild(bar);
     }
   });

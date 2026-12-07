@@ -1,7 +1,7 @@
 {
-    "version":  "1.32.0",
-    "build":  108,
-    "updatedAt":  "2026-12-06T02:25:51Z",
+    "version":  "1.33.0",
+    "build":  109,
+    "updatedAt":  "2026-12-07T08:35:47Z",
     "downloadUrl":  "https://github.com/larxe1/Legal-Annotator-App/releases/latest/download/Legal-Annotator.exe",
-    "notes":  "Harden Windows auto-updater against Defender/OneDrive locks, add cross-device last-position resume for Folder Notes, and deduplicate cross-device Drive backups to save Supabase egress."
+    "notes":  "Add Subject Group Notes (read-only multi-Google-Doc reader with Drive picker, outline, and offline cache) and upgrade Ctrl+F into a unified focus-aware find bar with expandable multi-scope search across PDFs, Folder Notes, Notepads, Digests, Highlights, and Group Docs."
 }
