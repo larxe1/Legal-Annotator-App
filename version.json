@@ -1,7 +1,7 @@
 {
-    "version":  "1.34.0",
-    "build":  110,
-    "updatedAt":  "2026-12-13T12:38:29Z",
-    "downloadUrl":  "https://github.com/larxe1/Legal-Annotator-App/releases/latest/download/Legal-Annotator.exe",
-    "notes":  "Clean up Folder Notes toolbar (remove top-bar Group Notes, hide PDF-only controls, guard Notepad), add Folder Notes zoom, add Subject/Folder Default Reference PDF inheritance, and add two-way Codal Auto-Reference hover cards with lock, bullet saving, and PDF highlight backlinks."
+    "version": "1.35.0",
+    "build": 111,
+    "updatedAt": "2026-12-13T23:39:58Z",
+    "downloadUrl": "https://github.com/larxe1/Legal-Annotator-App/releases/latest/download/Legal-Annotator.exe",
+    "notes": "Upgrade Auto-Annotate for paragraph-focused notes and post-phrase tables, add parent-folder provision fallback picker, add fuzzy/not-found diagnostic reasons, add right-click Folder Auto-Annotate with Parent > Folder multi-tagging and per-note topic badges, add side-by-side Compare, Run Results undo, and PDF Duplicate Cleaner, and make Folder Notes hover popovers instant via local memory pre-warming."
 }

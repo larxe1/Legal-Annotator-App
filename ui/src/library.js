@@ -29,6 +29,7 @@ import {
   renderDocTabs,
 } from './goodnotes-ui.js';
 import { renderEditableSchedule } from './schedule.js';
+import { resolveDefaultRefPdfForFolder } from './codal-ref.js';
 
 let _pdfToLink = null;
 let _folderNotesId = null;
@@ -245,6 +246,30 @@ function ensureLibCtxMenuItems() {
         .catch(() => {});
     });
   }
+  if (!document.getElementById('lib-ctx-auto-annotate')) {
+    const autoAnnItem = document.createElement('div');
+    autoAnnItem.className = 'ctx-item';
+    autoAnnItem.id = 'lib-ctx-auto-annotate';
+    setCtxItemLabel(autoAnnItem, 'i-highlight', 'Auto-Annotate Folder Notes…');
+    const refPdfItem = document.getElementById('lib-ctx-ref-pdf');
+    if (refPdfItem && refPdfItem.nextSibling) {
+      menu.insertBefore(autoAnnItem, refPdfItem.nextSibling);
+    } else if (refPdfItem) {
+      menu.appendChild(autoAnnItem);
+    } else {
+      const exportBtn = document.getElementById('lib-ctx-export-pdf');
+      if (exportBtn) menu.insertBefore(autoAnnItem, exportBtn);
+      else menu.appendChild(autoAnnItem);
+    }
+    autoAnnItem.addEventListener('click', () => {
+      if (!_ctxTarget || !_ctxIsFolder || Array.isArray(_ctxTarget)) return;
+      const target = _ctxTarget;
+      hideLibCtxMenu();
+      import('./bulk-annotate.js')
+        .then(m => m.openBulkAnnotateForFolder?.(target))
+        .catch(() => {});
+    });
+  }
   if (!document.getElementById('ctx-folder-offline-remove')) {
     const remFoldItem = document.createElement('div');
     remFoldItem.className = 'ctx-item';
@@ -265,7 +290,7 @@ function ensureLibCtxMenuItems() {
   }
 }
 
-function showLibCtxMenu(item, x, y, isFolder = false) {
+export function showLibCtxMenu(item, x, y, isFolder = false) {
   let target = item;
   _ctxIsFolder = isFolder;
 
@@ -409,6 +434,18 @@ function showLibCtxMenu(item, x, y, isFolder = false) {
   if (sylBtn) sylBtn.style.display = (isFolder && !isMultiFolder) ? 'flex' : 'none';
   const refPdfBtn = document.getElementById('lib-ctx-ref-pdf');
   if (refPdfBtn) refPdfBtn.style.display = (isFolder && !isMultiFolder) ? 'flex' : 'none';
+  const autoAnnBtn = document.getElementById('lib-ctx-auto-annotate');
+  if (autoAnnBtn) {
+    const showAutoAnn = Boolean(isFolder && !isMultiFolder && item);
+    autoAnnBtn.style.display = showAutoAnn ? 'flex' : 'none';
+    if (showAutoAnn) {
+      const ref = resolveDefaultRefPdfForFolder(item.id);
+      const label = ref?.pdf?.name
+        ? `Auto-Annotate Folder Notes → ${ref.pdf.name}`
+        : 'Auto-Annotate Folder Notes…';
+      setCtxItemLabel(autoAnnBtn, 'i-highlight', label);
+    }
+  }
   if (exportBtn) exportBtn.style.display = 'flex';
   if (exportTablesBtn) exportTablesBtn.style.display = 'flex';
   if (printStudioBtn) printStudioBtn.style.display = 'flex';

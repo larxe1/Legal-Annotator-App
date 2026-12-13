@@ -8401,11 +8401,453 @@ body.theme-paper .ba-note-preview {
   .ba-controls-grid {
     grid-template-columns: 1fr;
   }
+  .ba-compare-grid,
+  .ba-dup-sides {
+    grid-template-columns: 1fr;
+  }
   .ba-modal-hd,
   .ba-modal-body,
   .ba-modal-ft {
     padding: 12px;
   }
+}
+
+/* ═════════════════════════════════════════════════════════════════════════════
+   RELEASE 2 — SMART AUTO-ANNOTATE MODAL VIEWS, DIFF, DIAGNOSTICS & DUPLICATES
+   ═════════════════════════════════════════════════════════════════════════════ */
+
+.ba-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+  padding: 3px;
+  border-radius: var(--radius-s);
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+[data-skin="casebook"] .ba-tabs {
+  background: var(--surface-2);
+}
+
+#ba-tab-annotate,
+#ba-tab-duplicates,
+.ba-tab {
+  border: none;
+  background: transparent;
+  color: var(--ink-muted);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 5px 11px;
+  border-radius: var(--radius-s);
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+}
+#ba-tab-annotate:hover,
+#ba-tab-duplicates:hover,
+.ba-tab:hover {
+  color: var(--ink);
+  background: var(--surface-2);
+}
+[data-skin="casebook"] #ba-tab-annotate:hover,
+[data-skin="casebook"] #ba-tab-duplicates:hover,
+[data-skin="casebook"] .ba-tab:hover {
+  background: var(--cb-hover);
+}
+#ba-tab-annotate.active,
+#ba-tab-duplicates.active,
+.ba-tab.active {
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+
+.ba-annotate-view,
+.ba-duplicates-view {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.ba-annotate-view[hidden],
+.ba-duplicates-view[hidden] {
+  display: none !important;
+}
+
+#ba-target-pdf-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 11px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-s);
+}
+[data-skin="folio"] #ba-target-pdf-bar,
+body.theme-paper #ba-target-pdf-bar {
+  background: var(--surface-2);
+}
+[data-skin="casebook"] #ba-target-pdf-bar {
+  background: var(--surface);
+  border-color: var(--cb-rule-strong);
+}
+#ba-target-pdf-select {
+  flex: 1;
+  min-width: 200px;
+}
+.ba-source-folder-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--border));
+}
+[data-skin="casebook"] .ba-source-folder-badge {
+  background: var(--cb-accent-tint);
+  border-color: var(--cb-accent-rule);
+}
+
+.ba-tag-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.ba-apply-tag-name {
+  font-size: 11.5px;
+  color: var(--accent);
+}
+.ba-tag-wrap:has(#ba-tag-input:not([hidden])) .ba-apply-tag-name {
+  display: none;
+}
+#ba-tag-input,
+.ba-tag-input {
+  min-width: 210px;
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-s);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  padding: 5px 9px;
+  outline: none;
+  transition: border-color var(--dur-fast);
+}
+[data-skin="casebook"] #ba-tag-input,
+[data-skin="casebook"] .ba-tag-input {
+  background: var(--surface-2);
+}
+#ba-tag-input:focus,
+.ba-tag-input:focus {
+  border-color: var(--accent);
+}
+
+#ba-fallback-picker {
+  padding: 12px;
+  border-radius: var(--radius-m);
+  border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--border));
+  background: var(--accent-soft);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+#ba-fallback-picker[hidden] {
+  display: none !important;
+}
+[data-skin="casebook"] #ba-fallback-picker {
+  background: var(--cb-accent-tint);
+  border-color: var(--cb-accent-rule);
+}
+.ba-fallback-hd {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--ink);
+}
+.ba-fallback-group-title {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--ink-muted);
+  margin-bottom: 5px;
+}
+.ba-fallback-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.ba-fallback-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-paper, var(--surface));
+  color: var(--ink);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+[data-skin="casebook"] .ba-fallback-chip {
+  background: var(--surface);
+}
+.ba-fallback-manual {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ba-diag-reason {
+  margin-top: 2px;
+  padding: 5px 8px;
+  border-radius: var(--radius-s);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--ink-muted);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+[data-skin="casebook"] .ba-diag-reason {
+  background: var(--surface);
+}
+
+.ba-compare-grid {
+  margin-top: 6px;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  padding: 10px;
+  border-radius: var(--radius-s);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+}
+[data-skin="casebook"] .ba-compare-grid {
+  background: var(--surface);
+}
+.ba-compare-col {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: var(--radius-s);
+  background: var(--surface-paper, var(--surface));
+  border: 1px solid var(--border);
+}
+[data-skin="casebook"] .ba-compare-col {
+  background: var(--surface-2);
+}
+.ba-compare-col-hd {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--ink-muted);
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 4px;
+}
+.ba-compare-note-card {
+  position: relative;
+  padding: 6px 8px;
+  border-radius: var(--radius-s);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ink);
+}
+.ba-compare-note-del {
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--danger);
+  border-radius: var(--radius-s);
+  padding: 1px 6px;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.ba-compare-note-del:hover {
+  border-color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+}
+
+.ba-run-results {
+  padding: 12px;
+  border-radius: var(--radius-m);
+  border: 1px solid color-mix(in srgb, var(--green) 40%, var(--border));
+  background: color-mix(in srgb, var(--green) 7%, var(--surface));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ba-run-results[hidden] {
+  display: none !important;
+}
+[data-skin="casebook"] .ba-run-results {
+  background: var(--cb-sage-tint, var(--surface-2));
+  border-color: var(--cb-sage-rule, var(--border));
+}
+.ba-run-results-hd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ink);
+}
+.ba-run-result-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 9px;
+  border-radius: var(--radius-s);
+  border: 1px solid var(--border);
+  background: var(--surface-paper, var(--surface));
+  font-size: 12px;
+}
+[data-skin="casebook"] .ba-run-result-row {
+  background: var(--surface);
+}
+.ba-run-result-acts {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ba-dup-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.ba-dup-summary {
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+.ba-dup-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.ba-dup-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-m);
+  background: var(--surface-paper, var(--surface));
+  overflow: hidden;
+}
+[data-skin="casebook"] .ba-dup-card {
+  background: var(--surface-2);
+}
+.ba-dup-card-hd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+}
+[data-skin="casebook"] .ba-dup-card-hd {
+  background: var(--surface);
+}
+.ba-dup-sides {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  padding: 10px 12px;
+}
+.ba-dup-side {
+  min-width: 0;
+  padding: 8px 10px;
+  border-radius: var(--radius-s);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--ink);
+}
+[data-skin="casebook"] .ba-dup-side {
+  background: var(--surface);
+}
+.ba-dup-card-acts {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border-top: 1px solid var(--border);
+  background: var(--surface-2);
+}
+[data-skin="casebook"] .ba-dup-card-acts {
+  background: var(--surface);
+}
+
+/* ── Tags Panel Header: Find Duplicates Trigger ── */
+.tp-hd-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+#tp-btn-find-dups,
+.tp-find-dups-btn {
+  padding: 3px 9px;
+  border-radius: var(--radius-s);
+  border: 1px solid var(--border, var(--navy-b));
+  background: var(--surface-2, rgba(255, 255, 255, 0.06));
+  color: var(--ink, #e8e4db);
+  font-family: var(--font-ui);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color var(--dur-fast) var(--ease-out), background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+}
+#tp-btn-find-dups:hover,
+.tp-find-dups-btn:hover {
+  border-color: var(--accent, var(--gold));
+  color: var(--accent, var(--gold));
+  background: var(--accent-soft, rgba(201, 168, 76, 0.14));
+}
+[data-skin="folio"] #tp-btn-find-dups {
+  background: var(--surface-paper);
+  border-color: var(--border);
+  color: var(--ink);
+}
+[data-skin="folio"] #tp-btn-find-dups:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+[data-skin="casebook"] #tp-btn-find-dups {
+  background: var(--surface-2);
+  border-color: var(--border);
+  color: var(--ink);
+}
+[data-skin="casebook"] #tp-btn-find-dups:hover {
+  background: var(--cb-hover);
+  border-color: var(--accent);
+  color: var(--accent);
 }
 
 /* ═════════════════════════════════════════════════════════════════════════════
@@ -8497,7 +8939,8 @@ body.theme-paper .ba-note-preview {
   color: var(--ink);
 }
 
-#folder-doc-ref-pill {
+#folder-doc-ref-pill,
+#folder-doc-auto-annotate-btn {
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -8514,10 +8957,17 @@ body.theme-paper .ba-note-preview {
   cursor: pointer;
   transition: background var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
 }
-#folder-doc-ref-pill[hidden] {
+#folder-doc-auto-annotate-btn {
+  border-color: color-mix(in srgb, var(--accent) 40%, var(--border));
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+#folder-doc-ref-pill[hidden],
+#folder-doc-auto-annotate-btn[hidden] {
   display: none;
 }
-#folder-doc-ref-pill:hover {
+#folder-doc-ref-pill:hover,
+#folder-doc-auto-annotate-btn:hover {
   border-color: var(--accent);
   color: var(--ink);
   background: var(--accent-soft);
@@ -8531,6 +8981,16 @@ body.theme-paper .ba-note-preview {
   background: var(--surface-2);
   border-color: var(--border);
   color: var(--ink-muted);
+}
+[data-skin="casebook"] #folder-doc-auto-annotate-btn {
+  background: var(--cb-accent-tint);
+  border-color: var(--cb-accent-rule);
+  color: var(--accent);
+}
+[data-skin="casebook"] #folder-doc-auto-annotate-btn:hover {
+  background: var(--cb-hover);
+  border-color: var(--accent);
+  color: var(--ink);
 }
 [data-skin="casebook"] #folder-doc-ref-pill.has-ref {
   background: var(--cb-accent-tint);

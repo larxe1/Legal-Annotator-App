@@ -110,6 +110,20 @@ function _ensureFolderDocZoomControls() {
   const zOut = document.getElementById('btn-folder-zout');
   const zLbl = document.getElementById('folder-zoom-lbl');
   const fdv = document.getElementById('folder-doc-viewer');
+  const autoAnnBtn = document.getElementById('folder-doc-auto-annotate-btn');
+
+  if (autoAnnBtn && !autoAnnBtn.dataset.autoAnnotateBound) {
+    autoAnnBtn.dataset.autoAnnotateBound = 'true';
+    autoAnnBtn.addEventListener('click', async () => {
+      await flushFolderDoc();
+      const folderId = _currentFolderDocId || S.activeFolderId;
+      const liveFold = (S.folders || []).find(f => f.id === folderId) || null;
+      if (!liveFold) return;
+      import('./bulk-annotate.js')
+        .then(m => m.openBulkAnnotateForFolder?.(liveFold))
+        .catch(() => {});
+    });
+  }
 
   if (zIn && !zIn.dataset.zoomBound) {
     zIn.dataset.zoomBound = 'true';
@@ -337,6 +351,7 @@ export async function openFolderDoc(fold) {
   _currentFolderDocId = targetFolderId;
   import('./codal-ref.js').then(m => m.updateFolderDocRefPill?.(liveFold.id)).catch(() => {});
   import('./codal-ref-hover.js').then(m => m.refreshFolderCitationHighlights?.()).catch(() => {});
+  import('./codal-ref-hover.js').then(m => m.prewarmCodalRefForFolder?.(liveFold.id)).catch(() => {});
 
   const hasSavedPos = (p) => !!(p && (p.updatedAt > 0 || p.scrollTop > 0 || p.ratio > 0));
   const localPos = parseFolderReadPosPayload(safeStorageGet('folder_read_pos_' + targetFolderId));

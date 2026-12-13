@@ -23,9 +23,11 @@ import {
 import {
   resolveDefaultRefPdfForFolder,
   ensurePdfProvisionIndex,
+  getCachedProvisionIndexSync,
   updateFolderDocRefPill,
   openRefPdfPickerModal,
   getCachedProvisionTextPages,
+  _resetCodalRefMemForTest,
 } from './codal-ref.js';
 import {
   extractNormalizedPageTokens,
@@ -34,15 +36,44 @@ import {
   createCanvasTextRatioMeasurer,
 } from './bulk-annotate-engine.js';
 
-const HOVER_INTENT_MS = 180;
+export const HOVER_INTENT_MS = 90;
 const HIDE_DELAY_MS = 240;
-const POINTER_THROTTLE_MS = 50;
+export const POINTER_THROTTLE_MS = 24;
+export const ANNS_CLOUD_TTL_MS = 120000;
+const ANNS_NOTE_CHUNK_SIZE = 150;
 const MAX_CSS_HIGHLIGHT_RANGES = 500;
+
+// Per-truePdfId in-memory annotation cache + inflight deduplication + generation guard
+const _annsCacheByPdf = new Map(); // truePdfId -> { anns, byKey, fetchedAt, isFromCloud, pageTextsLen, annsCount }
+const _annsInflightByPdf = new Map(); // truePdfId -> Promise<{ anns, byKey }>
+const _annsCacheGenByPdf = new Map(); // truePdfId -> number
+let _globalAnnsCacheGen = 0;
+
+function _getAnnsGen(truePdfId) {
+  return {
+    global: _globalAnnsCacheGen,
+    pdf: _annsCacheGenByPdf.get(truePdfId) || 0,
+  };
+}
+
+function _isAnnsGenSame(truePdfId, snap) {
+  return snap.global === _globalAnnsCacheGen && snap.pdf === (_annsCacheGenByPdf.get(truePdfId) || 0);
+}
+
+function _bumpAnnsGen(truePdfId = '') {
+  if (truePdfId) {
+    _annsCacheGenByPdf.set(truePdfId, (_annsCacheGenByPdf.get(truePdfId) || 0) + 1);
+    _annsInflightByPdf.delete(truePdfId);
+  } else {
+    _globalAnnsCacheGen += 1;
+    _annsInflightByPdf.clear();
+  }
+}
 
 let _initialized = false;
 let _cardEl = null;
 let _cardLocked = false;
-let _cardState = null; // { citation, textNode, folderId, targetPdf, truePdfId, provision, anns, addingBullet, attachToHeader }
+let _cardState = null; // { citation, textNode, folderId, targetPdf, truePdfId, provision, pageTexts, anns, addingBullet, attachToHeader }
 let _hoverTimer = null;
 let _hideTimer = null;
 let _inputDebounceTimer = null;
@@ -190,41 +221,214 @@ function _readLocalAnnsCopy(truePdfId) {
   }
 }
 
-async function _loadAnnotationsForTargetPdf(truePdfId, deps = {}) {
+function _buildAnnsByKey(anns, pageTexts = []) {
+  const byKey = new Map();
+  for (const ann of (anns || [])) {
+    if (!ann) continue;
+    const resolved = resolveHighlightProvisionKey(ann, pageTexts);
+    if (!resolved || !resolved.key) continue;
+    let bucket = byKey.get(resolved.key);
+    if (!bucket) {
+      bucket = { headerAnns: [], parAnns: new Map(), allMatching: [] };
+      byKey.set(resolved.key, bucket);
+    }
+    bucket.allMatching.push({ ann, resolved });
+    if (resolved.par) {
+      const pKey = String(resolved.par).toLowerCase();
+      if (!bucket.parAnns.has(pKey)) bucket.parAnns.set(pKey, ann);
+    } else {
+      bucket.headerAnns.push(ann);
+    }
+  }
+  return byKey;
+}
+
+function _ensureEntryByKey(entry, truePdfId, pageTextsOverride = null) {
+  const pageTexts = (Array.isArray(pageTextsOverride) && pageTextsOverride.length > 0)
+    ? pageTextsOverride
+    : getCachedProvisionTextPages(truePdfId);
+  const ptLen = Array.isArray(pageTexts) ? pageTexts.length : 0;
+  if (!entry.byKey || entry.pageTextsLen !== ptLen) {
+    entry.byKey = _buildAnnsByKey(entry.anns, pageTexts);
+    entry.pageTextsLen = ptLen;
+  }
+  return entry.byKey;
+}
+
+function _setAnnsCache(truePdfId, anns, { isFromCloud = false, fetchedAt = Date.now(), pageTextsOverride = null } = {}) {
+  if (!truePdfId) return null;
+  const list = Array.isArray(anns) ? anns : [];
+  const pageTexts = (Array.isArray(pageTextsOverride) && pageTextsOverride.length > 0)
+    ? pageTextsOverride
+    : getCachedProvisionTextPages(truePdfId);
+  const ptLen = Array.isArray(pageTexts) ? pageTexts.length : 0;
+  const entry = {
+    anns: list,
+    byKey: _buildAnnsByKey(list, pageTexts),
+    fetchedAt: isFromCloud ? fetchedAt : 0,
+    isFromCloud: Boolean(isFromCloud),
+    pageTextsLen: ptLen,
+    annsCount: list.length,
+  };
+  _annsCacheByPdf.set(truePdfId, entry);
+  return entry;
+}
+
+function _isCloudAnnsFresh(entry) {
+  return Boolean(entry && entry.isFromCloud && (Date.now() - entry.fetchedAt) < ANNS_CLOUD_TTL_MS);
+}
+
+function _getAnnotationsSyncOrCache(truePdfId) {
+  if (!truePdfId) return [];
+
+  const openTrueId = S.curPDF ? canonicalPdfId(S.curPDF, S.pdfs || []) : '';
+  if (openTrueId && openTrueId === truePdfId && Array.isArray(S.annotations)) {
+    const existing = _annsCacheByPdf.get(truePdfId);
+    if (existing && existing.anns === S.annotations && existing.annsCount === S.annotations.length) {
+      _ensureEntryByKey(existing, truePdfId);
+      return S.annotations;
+    }
+    const entry = _setAnnsCache(truePdfId, S.annotations, { isFromCloud: true });
+    return entry.anns;
+  }
+
+  const cached = _annsCacheByPdf.get(truePdfId);
+  if (cached) {
+    _ensureEntryByKey(cached, truePdfId);
+    return cached.anns;
+  }
+
+  const local = _readLocalAnnsCopy(truePdfId);
+  const entry = _setAnnsCache(truePdfId, local, { isFromCloud: false, fetchedAt: 0 });
+  return entry.anns;
+}
+
+export async function _loadAnnotationsForTargetPdf(truePdfId, deps = {}) {
+  if (!truePdfId) return { anns: [], byKey: new Map() };
+
   if (typeof deps.loadAnnotations === 'function') {
+    const genAtStart = _getAnnsGen(truePdfId);
     const res = await deps.loadAnnotations(truePdfId);
-    return Array.isArray(res) ? res : [];
+    if (!_isAnnsGenSame(truePdfId, genAtStart)) {
+      const freshAnns = _getAnnotationsSyncOrCache(truePdfId);
+      const freshEntry = _annsCacheByPdf.get(truePdfId);
+      return {
+        anns: freshAnns,
+        byKey: freshEntry ? _ensureEntryByKey(freshEntry, truePdfId) : _buildAnnsByKey(freshAnns, getCachedProvisionTextPages(truePdfId)),
+      };
+    }
+    const anns = Array.isArray(res) ? res : [];
+    const entry = _setAnnsCache(truePdfId, anns, { isFromCloud: true });
+    return { anns: entry.anns, byKey: entry.byKey };
   }
 
   const openTrueId = S.curPDF ? canonicalPdfId(S.curPDF, S.pdfs || []) : '';
   if (openTrueId && openTrueId === truePdfId && Array.isArray(S.annotations)) {
-    return S.annotations;
+    const existing = _annsCacheByPdf.get(truePdfId);
+    if (existing && existing.anns === S.annotations && existing.annsCount === S.annotations.length) {
+      const byKey = _ensureEntryByKey(existing, truePdfId);
+      return { anns: existing.anns, byKey };
+    }
+    const entry = _setAnnsCache(truePdfId, S.annotations, { isFromCloud: true });
+    return { anns: entry.anns, byKey: entry.byKey };
   }
 
-  // Non-open PDF: query Supabase directly WITHOUT mutating S.annotations!
-  try {
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) throw new Error('OFFLINE');
-    const { data: anns, error: annErr } = await db
-      .from('annotations').select('*')
-      .eq('pdf_file_id', truePdfId).order('created_at');
-    if (annErr) throw annErr;
-    const ids = (anns || []).map(a => a.id);
-    let notes = [];
-    if (ids.length) {
-      const { data: nd, error: noteErr } = await db
-        .from('annotation_notes').select('*')
-        .in('annotation_id', ids).order('order_index');
-      if (noteErr) throw noteErr;
-      notes = nd || [];
-    }
-    const merged = (anns || []).map(a => ({
-      ...a,
-      notes: notes.filter(n => n.annotation_id === a.id),
-    }));
-    return merged;
-  } catch {
-    return _readLocalAnnsCopy(truePdfId);
+  const cached = _annsCacheByPdf.get(truePdfId);
+  if (!deps.forceCloud && _isCloudAnnsFresh(cached)) {
+    const byKey = _ensureEntryByKey(cached, truePdfId);
+    return { anns: cached.anns, byKey };
   }
+
+  if (!deps.forceCloud && _annsInflightByPdf.has(truePdfId)) {
+    return _annsInflightByPdf.get(truePdfId);
+  }
+
+  const genAtStart = _getAnnsGen(truePdfId);
+  const task = (async () => {
+    try {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) throw new Error('OFFLINE');
+      const { data: anns, error: annErr } = await db
+        .from('annotations').select('*')
+        .eq('pdf_file_id', truePdfId).order('created_at');
+      if (annErr) throw annErr;
+      const ids = (anns || []).map(a => a.id).filter(Boolean);
+      const notes = [];
+      if (ids.length) {
+        for (let i = 0; i < ids.length; i += ANNS_NOTE_CHUNK_SIZE) {
+          const chunk = ids.slice(i, i + ANNS_NOTE_CHUNK_SIZE);
+          const { data: nd, error: noteErr } = await db
+            .from('annotation_notes').select('*')
+            .in('annotation_id', chunk).order('order_index');
+          if (noteErr) throw noteErr;
+          if (Array.isArray(nd) && nd.length) notes.push(...nd);
+        }
+      }
+      const notesByAnnId = new Map();
+      for (const n of notes) {
+        let arr = notesByAnnId.get(n.annotation_id);
+        if (!arr) {
+          arr = [];
+          notesByAnnId.set(n.annotation_id, arr);
+        }
+        arr.push(n);
+      }
+      const merged = (anns || []).map(a => ({
+        ...a,
+        notes: notesByAnnId.get(a.id) || [],
+      }));
+      if (!_isAnnsGenSame(truePdfId, genAtStart)) {
+        const freshAnns = _getAnnotationsSyncOrCache(truePdfId);
+        const freshEntry = _annsCacheByPdf.get(truePdfId);
+        return {
+          anns: freshAnns,
+          byKey: freshEntry ? _ensureEntryByKey(freshEntry, truePdfId) : _buildAnnsByKey(freshAnns, getCachedProvisionTextPages(truePdfId)),
+        };
+      }
+      safeStorageSet(`local_anns_${truePdfId}`, JSON.stringify(merged), merged);
+      const entry = _setAnnsCache(truePdfId, merged, { isFromCloud: true });
+      return { anns: entry.anns, byKey: entry.byKey };
+    } catch {
+      if (!_isAnnsGenSame(truePdfId, genAtStart)) {
+        const freshAnns = _getAnnotationsSyncOrCache(truePdfId);
+        const freshEntry = _annsCacheByPdf.get(truePdfId);
+        return {
+          anns: freshAnns,
+          byKey: freshEntry ? _ensureEntryByKey(freshEntry, truePdfId) : _buildAnnsByKey(freshAnns, getCachedProvisionTextPages(truePdfId)),
+        };
+      }
+      const local = _readLocalAnnsCopy(truePdfId);
+      const prev = _annsCacheByPdf.get(truePdfId);
+      const fallback = (local.length === 0 && prev?.anns?.length) ? prev.anns : local;
+      const entry = _setAnnsCache(truePdfId, fallback, { isFromCloud: false, fetchedAt: 0 });
+      return { anns: entry.anns, byKey: entry.byKey };
+    } finally {
+      if (_annsInflightByPdf.get(truePdfId) === task) {
+        _annsInflightByPdf.delete(truePdfId);
+      }
+    }
+  })();
+
+  _annsInflightByPdf.set(truePdfId, task);
+  return task;
+}
+
+export function _getAnnsCacheEntryForTest(truePdfId) {
+  return _annsCacheByPdf.get(truePdfId) || null;
+}
+
+export function _resetHoverCachesForTest() {
+  _annsCacheByPdf.clear();
+  _annsInflightByPdf.clear();
+  _annsCacheGenByPdf.clear();
+  _globalAnnsCacheGen = 0;
+  if (_inputDebounceTimer) {
+    clearTimeout(_inputDebounceTimer);
+    _inputDebounceTimer = null;
+  }
+  closePinnedCodalCard();
+  _renderSeq = 0;
+  _lastPointerMoveTs = 0;
+  _resetCodalRefMemForTest();
 }
 
 function _matchAnnotationsForProvision(anns, citationKey, pageTexts = []) {
@@ -373,10 +577,11 @@ export async function saveMentioningBulletToPdf({
     safeStorageSet(`local_anns_${pid}`, json, anns);
   });
 
-  const [targetAnns, provIndex] = await Promise.all([
+  const [{ anns: loadedAnns }, provIndex] = await Promise.all([
     _loadAnnotationsForTargetPdf(truePdfId, deps),
     ensureProvFn(truePdfId).catch(() => null),
   ]);
+  const targetAnns = Array.isArray(loadedAnns) ? loadedAnns : [];
 
   const pageTexts = provIndex?.pages || getCachedProvisionTextPages(truePdfId);
   const provision = provIndex?.provisions?.[citation.key] || null;
@@ -422,6 +627,7 @@ export async function saveMentioningBulletToPdf({
 
     // Immediately persist targetAnns to cancel any debounced `() => S.annotations` write
     // scheduled inside dbCreateAnnotation, even if createNoteFn or addTagFn throws below.
+    _bumpAnnsGen(truePdfId);
     saveLocalAnnsFn(truePdfId, targetAnns);
 
     const openTrueId = S.curPDF ? canonicalPdfId(S.curPDF, S.pdfs || []) : '';
@@ -455,7 +661,14 @@ export async function saveMentioningBulletToPdf({
   } finally {
     // Always persist targetAnns directly (cancelling any debounced S.annotations write even on error).
     if (createdNewHighlight || noteRec) {
+      _bumpAnnsGen(truePdfId);
       saveLocalAnnsFn(truePdfId, targetAnns);
+      const prev = _annsCacheByPdf.get(truePdfId);
+      const keepCloud = prev ? prev.isFromCloud : true;
+      _setAnnsCache(truePdfId, targetAnns, {
+        isFromCloud: keepCloud,
+        fetchedAt: keepCloud ? Date.now() : 0,
+      });
     }
   }
   broadcastFn(truePdfId);
@@ -598,6 +811,74 @@ function _renderProvisionBodyHtml(provision, par) {
   return _escHtml(body);
 }
 
+function _getMatchedAnnotationsForState(state) {
+  const { truePdfId, citation, anns, pageTexts } = state;
+  const resolvedPageTexts = (Array.isArray(pageTexts) && pageTexts.length > 0)
+    ? pageTexts
+    : getCachedProvisionTextPages(truePdfId);
+  const cachedEntry = _annsCacheByPdf.get(truePdfId);
+  if (cachedEntry && cachedEntry.anns === anns) {
+    const byKey = _ensureEntryByKey(cachedEntry, truePdfId, resolvedPageTexts);
+    return byKey.get(citation.key) || { headerAnns: [], parAnns: new Map(), allMatching: [] };
+  }
+  return _matchAnnotationsForProvision(anns || [], citation.key, resolvedPageTexts);
+}
+
+function _buildAnnsSection(state) {
+  const { allMatching } = _getMatchedAnnotationsForState(state);
+
+  const annsWrap = document.createElement('div');
+  annsWrap.className = 'codal-ref-card__anns';
+
+  const annsTitle = document.createElement('div');
+  annsTitle.style.cssText = 'font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.04em;color:var(--ink-muted);';
+  annsTitle.textContent = `Your Annotations (${allMatching.length})`;
+  annsWrap.appendChild(annsTitle);
+
+  if (allMatching.length === 0) {
+    const empty = document.createElement('div');
+    empty.style.cssText = 'font-size:11.5px;color:var(--ink-muted);';
+    empty.textContent = 'No annotations on this provision yet.';
+    annsWrap.appendChild(empty);
+  } else {
+    for (const { ann } of allMatching.slice(0, 6)) {
+      const item = document.createElement('div');
+      item.className = 'codal-ref-card__ann-item';
+
+      if (ann.highlighted_text) {
+        const q = document.createElement('div');
+        q.className = 'codal-ref-card__ann-quote';
+        const txt = String(ann.highlighted_text).trim();
+        q.textContent = txt.length > 110 ? `${txt.slice(0, 107)}…` : txt;
+        item.appendChild(q);
+      }
+
+      const notes = Array.isArray(ann.notes) ? ann.notes : [];
+      if (notes.length > 0) {
+        for (const n of notes.slice(0, 3)) {
+          const nDiv = document.createElement('div');
+          nDiv.className = 'codal-ref-card__ann-note';
+          nDiv.innerHTML = _stripNoteWrapper(n.note_html);
+          item.appendChild(nDiv);
+        }
+        if (notes.length > 3) {
+          const more = document.createElement('div');
+          more.style.cssText = 'font-size:11px;color:var(--ink-muted);margin-top:2px;';
+          more.textContent = `+ ${notes.length - 3} more note(s)`;
+          item.appendChild(more);
+        }
+      } else {
+        const noNote = document.createElement('div');
+        noNote.style.cssText = 'font-size:11px;color:var(--ink-muted);';
+        noNote.textContent = '(Highlight only — no notes yet)';
+        item.appendChild(noNote);
+      }
+      annsWrap.appendChild(item);
+    }
+  }
+  return annsWrap;
+}
+
 function _renderCardContents(cardEl, state) {
   if (!cardEl || !state) return;
   const { citation, targetPdf, truePdfId, provision, loadingMsg, anns, addingBullet } = state;
@@ -729,59 +1010,8 @@ function _renderCardContents(cardEl, state) {
   }
 
   // ── Existing Annotations Section ──
-  const pageTexts = getCachedProvisionTextPages(truePdfId);
-  const { headerAnns, allMatching } = _matchAnnotationsForProvision(anns || [], citation.key, pageTexts);
-
-  const annsWrap = document.createElement('div');
-  annsWrap.className = 'codal-ref-card__anns';
-
-  const annsTitle = document.createElement('div');
-  annsTitle.style.cssText = 'font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.04em;color:var(--ink-muted);';
-  annsTitle.textContent = `Your Annotations (${allMatching.length})`;
-  annsWrap.appendChild(annsTitle);
-
-  if (allMatching.length === 0) {
-    const empty = document.createElement('div');
-    empty.style.cssText = 'font-size:11.5px;color:var(--ink-muted);';
-    empty.textContent = 'No annotations on this provision yet.';
-    annsWrap.appendChild(empty);
-  } else {
-    for (const { ann } of allMatching.slice(0, 6)) {
-      const item = document.createElement('div');
-      item.className = 'codal-ref-card__ann-item';
-
-      if (ann.highlighted_text) {
-        const q = document.createElement('div');
-        q.className = 'codal-ref-card__ann-quote';
-        const txt = String(ann.highlighted_text).trim();
-        q.textContent = txt.length > 110 ? `${txt.slice(0, 107)}…` : txt;
-        item.appendChild(q);
-      }
-
-      const notes = Array.isArray(ann.notes) ? ann.notes : [];
-      if (notes.length > 0) {
-        for (const n of notes.slice(0, 3)) {
-          const nDiv = document.createElement('div');
-          nDiv.className = 'codal-ref-card__ann-note';
-          nDiv.innerHTML = _stripNoteWrapper(n.note_html);
-          item.appendChild(nDiv);
-        }
-        if (notes.length > 3) {
-          const more = document.createElement('div');
-          more.style.cssText = 'font-size:11px;color:var(--ink-muted);margin-top:2px;';
-          more.textContent = `+ ${notes.length - 3} more note(s)`;
-          item.appendChild(more);
-        }
-      } else {
-        const noNote = document.createElement('div');
-        noNote.style.cssText = 'font-size:11px;color:var(--ink-muted);';
-        noNote.textContent = '(Highlight only — no notes yet)';
-        item.appendChild(noNote);
-      }
-      annsWrap.appendChild(item);
-    }
-  }
-  cardEl.appendChild(annsWrap);
+  const { headerAnns } = _getMatchedAnnotationsForState(state);
+  cardEl.appendChild(_buildAnnsSection(state));
 
   // ── "+ Add Mentioning Bullet" Section ──
   const addWrap = document.createElement('div');
@@ -845,7 +1075,8 @@ function _renderCardContents(cardEl, state) {
           attachToHeader: Boolean(state.attachToHeader),
         });
         state.addingBullet = false;
-        state.anns = await _loadAnnotationsForTargetPdf(truePdfId);
+        const { anns: refreshedAnns } = await _loadAnnotationsForTargetPdf(truePdfId);
+        state.anns = refreshedAnns;
         _renderCardContents(cardEl, state);
         toast(`Saved bullet to ${state.attachToHeader ? _formatHeaderLabel(citation) : citeLabel}.`);
       } catch (err) {
@@ -889,9 +1120,9 @@ function _renderCardContents(cardEl, state) {
   cardEl.appendChild(addWrap);
 }
 
-async function _showHoverCardForCitation({ citation, textNode, anchorRect }) {
-  if (typeof document === 'undefined' || !citation) return;
-  if (_cardLocked && _cardEl) return;
+export async function _showHoverCardForCitation({ citation, textNode, anchorRect, deps = {} }) {
+  if (typeof document === 'undefined' || !citation) return null;
+  if (_cardLocked && _cardEl) return _cardState;
 
   const seq = ++_renderSeq;
   const folderId = _getActiveFolderId();
@@ -912,15 +1143,40 @@ async function _showHoverCardForCitation({ citation, textNode, anchorRect }) {
     document.body.appendChild(_cardEl);
   }
 
+  if (!targetPdf || !truePdfId) {
+    _cardState = {
+      citation,
+      textNode,
+      folderId,
+      targetPdf: null,
+      truePdfId: '',
+      provision: null,
+      pageTexts: [],
+      loadingMsg: '',
+      anns: [],
+      addingBullet: false,
+      attachToHeader: false,
+    };
+    _renderCardContents(_cardEl, _cardState);
+    _positionCardNearRect(_cardEl, anchorRect);
+    return _cardState;
+  }
+
+  const getSyncProvFn = deps.getCachedProvisionIndexSync || getCachedProvisionIndexSync;
+  const ensureProvFn = deps.ensurePdfProvisionIndex || ensurePdfProvisionIndex;
+  const provMem = getSyncProvFn(truePdfId);
+  const syncAnns = _getAnnotationsSyncOrCache(truePdfId);
+
   _cardState = {
     citation,
     textNode,
     folderId,
     targetPdf,
     truePdfId,
-    provision: null,
-    loadingMsg: targetPdf ? `Indexing ${targetPdf.name}…` : '',
-    anns: [],
+    provision: provMem ? (provMem.provisions?.[citation.key] || null) : null,
+    pageTexts: provMem?.pages || [],
+    loadingMsg: provMem ? '' : 'Loading provision…',
+    anns: syncAnns,
     addingBullet: false,
     attachToHeader: false,
   };
@@ -928,30 +1184,93 @@ async function _showHoverCardForCitation({ citation, textNode, anchorRect }) {
   _renderCardContents(_cardEl, _cardState);
   _positionCardNearRect(_cardEl, anchorRect);
 
-  if (!targetPdf || !truePdfId) return;
+  // Trigger background cloud annotation refresh at most once per TTL (never block codal text on Supabase)
+  const openTrueId = S.curPDF ? canonicalPdfId(S.curPDF, S.pdfs || []) : '';
+  const cachedAnnsEntry = _annsCacheByPdf.get(truePdfId);
+  const shouldBgRefresh = openTrueId !== truePdfId && !_isCloudAnnsFresh(cachedAnnsEntry);
+  if (shouldBgRefresh) {
+    _loadAnnotationsForTargetPdf(truePdfId, deps)
+      .then(({ anns }) => {
+        if (seq !== _renderSeq || !_cardEl || !_cardState || _cardState.truePdfId !== truePdfId) return;
+        if (_cardState.addingBullet) return;
+        _cardState.anns = anns || [];
+        if (_cardState.loadingMsg) return;
+        const existingAnnsWrap = _cardEl.querySelector?.('.codal-ref-card__anns');
+        if (existingAnnsWrap && existingAnnsWrap.parentNode) {
+          existingAnnsWrap.parentNode.replaceChild(_buildAnnsSection(_cardState), existingAnnsWrap);
+        } else {
+          _renderCardContents(_cardEl, _cardState);
+        }
+      })
+      .catch(() => {});
+  }
 
-  const [provIndex, anns] = await Promise.all([
-    ensurePdfProvisionIndex(truePdfId, {
-      onProgress: (p) => {
-        if (seq !== _renderSeq || !_cardEl || !_cardState) return;
-        const msg = p?.message || (p?.totalPages ? `Indexing ${targetPdf.name} (${p.page}/${p.totalPages})…` : `Indexing ${targetPdf.name}…`);
-        _cardState.loadingMsg = msg;
-        const meta = _cardEl.querySelector('.codal-ref-card__meta');
-        if (meta) meta.textContent = msg;
-      },
-    }).catch(() => null),
-    _loadAnnotationsForTargetPdf(truePdfId).catch(() => []),
-  ]);
+  if (provMem) {
+    return _cardState;
+  }
 
-  if (seq !== _renderSeq || !_cardEl || !_cardState) return;
+  const provIndex = await ensureProvFn(truePdfId, {
+    onProgress: (p) => {
+      if (seq !== _renderSeq || !_cardEl || !_cardState) return;
+      const msg = p?.message || (p?.totalPages ? `Indexing ${targetPdf.name} (${p.page}/${p.totalPages})…` : 'Loading provision…');
+      _cardState.loadingMsg = msg;
+      const meta = _cardEl.querySelector?.('.codal-ref-card__meta');
+      if (meta) meta.textContent = msg;
+    },
+  }).catch(() => null);
+
+  if (seq !== _renderSeq || !_cardEl || !_cardState) return null;
 
   _cardState.loadingMsg = '';
   _cardState.provision = provIndex?.provisions?.[citation.key] || null;
-  _cardState.anns = anns || [];
+  _cardState.pageTexts = provIndex?.pages || [];
+  _cardState.anns = _getAnnotationsSyncOrCache(truePdfId);
   _renderCardContents(_cardEl, _cardState);
   if (!_cardLocked) {
     _positionCardNearRect(_cardEl, anchorRect);
   }
+  return _cardState;
+}
+
+export async function prewarmCodalRefForFolder(folderId, deps = {}) {
+  if (!folderId) return null;
+  const resolved = resolveDefaultRefPdfForFolder(folderId);
+  const truePdfId = resolved?.truePdfId || '';
+  if (!truePdfId) return null;
+
+  // Prime _annsCacheByPdf synchronously from local_anns_<truePdfId> (or S.annotations)
+  _getAnnotationsSyncOrCache(truePdfId);
+
+  // Warm provision index from local caches without triggering remote Drive download
+  const ensureProvFn = deps.ensurePdfProvisionIndex || ensurePdfProvisionIndex;
+  const provPromise = ensureProvFn(truePdfId, { allowRemoteFetch: false })
+    .then((provIndex) => {
+      const entry = _annsCacheByPdf.get(truePdfId);
+      if (entry && provIndex?.pages?.length) {
+        _ensureEntryByKey(entry, truePdfId, provIndex.pages);
+      }
+      return provIndex;
+    })
+    .catch(() => null);
+
+  // Kick off 1 silent background cloud annotation refresh if stale or unfetched
+  const openTrueId = S.curPDF ? canonicalPdfId(S.curPDF, S.pdfs || []) : '';
+  const cached = _annsCacheByPdf.get(truePdfId);
+  let annsPromise = Promise.resolve(cached ? { anns: cached.anns, byKey: cached.byKey } : { anns: [], byKey: new Map() });
+  if (openTrueId !== truePdfId && !_isCloudAnnsFresh(cached)) {
+    annsPromise = _loadAnnotationsForTargetPdf(truePdfId, deps).catch(() => null);
+  }
+
+  await Promise.all([provPromise, annsPromise]);
+  return {
+    truePdfId,
+    provisionIndex: getCachedProvisionIndexSync(truePdfId),
+    annsEntry: _annsCacheByPdf.get(truePdfId) || null,
+  };
+}
+
+export function _getHoverCardStateForTest() {
+  return { cardEl: _cardEl, state: _cardState, locked: _cardLocked };
 }
 
 // ─── 5. Pointer Hit-Testing & Initialization ────────────────────────────────
@@ -1073,4 +1392,18 @@ export function initCodalRef() {
     updateFolderDocRefPill(activeId);
     refreshFolderCitationHighlights();
   }
+}
+
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('la:annotations-changed', (e) => {
+    const rawPdfId = e?.detail?.pdfId || '';
+    const truePdfId = rawPdfId ? canonicalPdfId(rawPdfId, S.pdfs || []) : '';
+    if (truePdfId) {
+      _annsCacheByPdf.delete(truePdfId);
+      _bumpAnnsGen(truePdfId);
+    } else {
+      _annsCacheByPdf.clear();
+      _bumpAnnsGen('');
+    }
+  });
 }

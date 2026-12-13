@@ -467,9 +467,15 @@ async function _extractPagesFromPdfDoc(pdfDoc, canonId, { onProgress, getOcrPage
   return { pages, total_pages: total };
 }
 
+export function getCachedProvisionIndexSync(truePdfId) {
+  const canonId = canonicalPdfId(truePdfId, S.pdfs || []);
+  if (!canonId) return null;
+  return _provisionIndexMem.get(canonId) || null;
+}
+
 export async function ensurePdfProvisionIndex(
   truePdfId,
-  { onProgress = null, forceRebuild = false, deps = {} } = {},
+  { onProgress = null, forceRebuild = false, allowRemoteFetch = true, deps = {} } = {},
 ) {
   const canonId = canonicalPdfId(truePdfId, S.pdfs || []);
   if (!canonId) return null;
@@ -478,17 +484,24 @@ export async function ensurePdfProvisionIndex(
     return _provisionIndexMem.get(canonId);
   }
 
-  if (!forceRebuild && _provisionInflight.has(canonId)) {
-    return _provisionInflight.get(canonId);
+  const prevInflight = !forceRebuild ? _provisionInflight.get(canonId) : null;
+  if (prevInflight && (!allowRemoteFetch || prevInflight.allowRemoteFetch)) {
+    return prevInflight.promise;
   }
 
   const getRefCache = deps.getCodalRefCache || getCodalRefCache;
   const setRefCache = deps.setCodalRefCache || setCodalRefCache;
   const getTextIndex = deps.getCachedPdfTextIndex || getCachedPdfTextIndex;
   const setTextIndex = deps.setCachedPdfTextIndex || setCachedPdfTextIndex;
+  const getPdfCache = deps.getCachedPDF || getCachedPDF;
 
   const task = (async () => {
     try {
+      if (allowRemoteFetch && prevInflight && !prevInflight.allowRemoteFetch) {
+        const localRes = await prevInflight.promise.catch(() => null);
+        if (localRes) return localRes;
+      }
+
       const cacheKey = `provisions:${canonId}`;
       const [cachedProv, cachedText] = await Promise.all([
         forceRebuild ? Promise.resolve(null) : getRefCache(cacheKey).catch(() => null),
@@ -574,14 +587,16 @@ export async function ensurePdfProvisionIndex(
         let data = null;
 
         if (deps.fetchPdfBytes) {
-          data = await deps.fetchPdfBytes(canonId, pdfObj);
+          if (allowRemoteFetch) {
+            data = await deps.fetchPdfBytes(canonId, pdfObj);
+          }
         } else if (driveId) {
           if (S.pdfCache && S.pdfCache[driveId]) {
             data = S.pdfCache[driveId];
           } else {
-            data = await getCachedPDF(driveId).catch(() => null);
+            data = await getPdfCache(driveId).catch(() => null);
           }
-          if (!data) {
+          if (!data && allowRemoteFetch) {
             const { driveFetchPDF } = await import('./drive.js');
             if (typeof onProgress === 'function') {
               onProgress({ stage: 'download', message: `Downloading ${pdfObj?.name || 'Reference PDF'}…` });
@@ -642,12 +657,14 @@ export async function ensurePdfProvisionIndex(
       _provisionIndexMem.set(canonId, memRec);
       return memRec;
     } finally {
-      _provisionInflight.delete(canonId);
+      if (_provisionInflight.get(canonId)?.promise === task) {
+        _provisionInflight.delete(canonId);
+      }
     }
   })();
 
   if (!forceRebuild) {
-    _provisionInflight.set(canonId, task);
+    _provisionInflight.set(canonId, { promise: task, allowRemoteFetch: Boolean(allowRemoteFetch) });
   }
   return task;
 }

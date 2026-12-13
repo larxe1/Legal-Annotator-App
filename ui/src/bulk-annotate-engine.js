@@ -4,6 +4,8 @@
 // Zero DOM-required side effects so it runs identically in browser & Node.
 // ═══════════════════════════════════════════════════════════════════════════
 
+import { parseCitationsInText, parseNoteSourceMeta } from './codal-ref-engine.js';
+
 // ───────────────────────────────────────────────────────────────────────────
 // 1. HTML -> MARKDOWN CONVERTER (Smart Paste from Gemini / NotebookLM)
 // ───────────────────────────────────────────────────────────────────────────
@@ -393,7 +395,28 @@ function _isStandaloneBoldLine(trimmed) {
   return /^(?:\*\*|__)(.+?)(?:\*\*|__)[\s.:—–\-]*$/.test(trimmed) && !/^[*_]{3,}$/.test(trimmed);
 }
 
-function _detectProvisionHeader(line, prevLineWasBreak) {
+const PROVISION_PAR_SUFFIX_RE = /^\s*(?:\(\s*(?:\d{1,2}[A-Za-z]?|[A-Za-z])\s*\)|\[\s*(?:\d{1,2}[A-Za-z]?|[A-Za-z])\s*\]|,?\s*(?:pars?\.?|para\.?|paragraphs?)\s*(?:\(\s*(?:\d{1,2}[A-Za-z]?|[A-Za-z])\s*\)|\[\s*(?:\d{1,2}[A-Za-z]?|[A-Za-z])\s*\]|(?:\d{1,2}[A-Za-z]?|[A-Za-z])(?![A-Za-z0-9])))/i;
+
+const STANDALONE_PAR_SUBHEADING_RE = /^(?:\d+[\.\)]\s+)?(?:Paragraph|Para\.?|Par\.?)\s*(?:\(\s*(\d{1,2}[A-Za-z]?|[A-Za-z])\s*\)|\[\s*(\d{1,2}[A-Za-z]?|[A-Za-z])\s*\]|(\d{1,2}[A-Za-z]?|[A-Za-z])(?![A-Za-z0-9]))(.*)$/i;
+
+const MD_TABLE_DIVIDER_RE = /^\|?(?=[\s:|-]*-)[\s:|-]+\|[\s:|-]*$/;
+
+function _formatProvisionShortLabel(kind, num) {
+  if (kind === 'article') return `Art. ${num}`;
+  if (kind === 'section') return `Sec. ${num}`;
+  if (kind === 'rule') return `Rule ${num}`;
+  if (kind === 'paragraph') return `Par. ${num}`;
+  return `${kind} ${num}`;
+}
+
+function _formatParagraphLabel(parentProvision, paragraphKey) {
+  if (parentProvision && parentProvision.num) {
+    return `${_formatProvisionShortLabel(parentProvision.kind, parentProvision.num)}(${paragraphKey})`;
+  }
+  return `Par. (${paragraphKey})`;
+}
+
+function _detectProvisionHeader(line, prevLineWasBreak, currentSec = null) {
   const trimmed = line.trim();
   if (!trimmed) return null;
   // NEVER split on blockquotes, tables, horizontal rules, or list items
@@ -424,6 +447,15 @@ function _detectProvisionHeader(line, prevLineWasBreak) {
   const rawPrefix = pm[1];
   const num = pm[2];
   const rest = (pm[3] || '').trim();
+
+  // Do not treat paragraph-targeted headings (e.g. `Article 2205(1)`, `Art. 2205[2]`, `Art. 2205, par. 1`)
+  // as full section headers; they belong to `_detectParagraphSubheading`.
+  if (PROVISION_PAR_SUFFIX_RE.test(rest)) return null;
+
+  // Inside an enclosing Article/Section, `Par. 2` / `Paragraph 2` is a paragraph subheading, not a new section.
+  if (/^par/i.test(rawPrefix) && currentSec?.sectionNumber && currentSec.sectionNumber.kind !== 'paragraph') {
+    return null;
+  }
 
   if (!isHeading && !isBold) {
     // Guard plain lines so commentary prose ("Section 8 requires that...") doesn't split sections.
@@ -464,6 +496,134 @@ function _detectProvisionHeader(line, prevLineWasBreak) {
     sectionNumber: { kind, num, rawLabel },
     sectionTitle,
   };
+}
+
+function _detectParagraphSubheading(line, currentSec = null, currentMode = 'preamble') {
+  const trimmed = String(line || '').trim();
+  if (!trimmed) return null;
+  if (/^>/.test(trimmed) || /^\|/.test(trimmed) || /^[-*_]{3,}\s*$/.test(trimmed)) return null;
+  // Unordered bullets are commentary or phrase bullets, never paragraph subheadings
+  if (/^[•\-\*]\s+/.test(trimmed)) return null;
+
+  let isHeading = false;
+  let isBold = false;
+  let inner = trimmed;
+
+  const hMatch = trimmed.match(/^(#{1,6})\s+(.*)$/);
+  if (hMatch) {
+    isHeading = true;
+    inner = _stripInlineMd(hMatch[2]);
+  } else if (_isStandaloneBoldLine(trimmed)) {
+    isBold = true;
+    inner = _stripInlineMd(trimmed);
+  } else {
+    inner = _stripInlineMd(trimmed);
+  }
+
+  // Inside permutations, only explicit markdown headings can break out as paragraph subheadings
+  if (currentMode === 'permutations' && !isHeading) return null;
+
+  // Reject Q&A lines, questions, and quoted/backtick phrase headers (e.g. `###### 1. \`Sec. 3(a): "..."\``)
+  if (/^(?:\d+[\.\)]\s+)?(?:Q|A|Question|Answer)\s*:/i.test(inner)) return null;
+  if (/\?\s*$/.test(inner)) return null;
+  if (/[`"“”]/.test(trimmed)) return null;
+  if (!isHeading && !isBold && inner.length > 160) return null;
+
+  // 1. Check explicit provision + paragraph citation (e.g. `1. Loss... (Article 2205[1])`, `Article 2205(1)`, `Art. 2205(2)`)
+  const cites = parseCitationsInText(inner).filter(c => c && c.par);
+  if (cites.length === 1) {
+    const c = cites[0];
+    if (!isHeading && !isBold) {
+      const afterCite = inner.slice(c.end).replace(/^[\)\]\s:.,—–\-]+/, '').trim();
+      const beforeCite = inner.slice(0, c.start).trim();
+      const inTrailingParens = /\($/.test(beforeCite) && /^\s*\)[\s.:—–\-]*$/.test(inner.slice(c.end));
+      const atStart = /^(?:\d+[\.\)]\s*)?$/.test(beforeCite);
+      if (!inTrailingParens && !atStart) return null;
+      if (afterCite && PLAIN_PROSE_VERBS_RE.test(afterCite)) return null;
+    }
+    const parentProvision = { kind: c.kind, num: c.num };
+    const paragraphKey = String(c.par).toLowerCase();
+    return {
+      rawHeading: trimmed.replace(/^#{1,6}\s+/, '').trim(),
+      parentProvision,
+      paragraphKey,
+      label: _formatParagraphLabel(parentProvision, paragraphKey),
+    };
+  }
+
+  // 2. Check standalone paragraph heading (e.g. `Paragraph (1)`, `Par. 2`, `#### Paragraph (1) — Loss...`)
+  const spm = inner.match(STANDALONE_PAR_SUBHEADING_RE);
+  if (spm) {
+    const paragraphKey = String(spm[1] || spm[2] || spm[3]).toLowerCase();
+    const rest = (spm[4] || '').trim();
+    if (!isHeading && !isBold && rest) {
+      const startsSep = /^[:—–\-.]/.test(rest);
+      const afterSep = rest.replace(/^[:—–\-.\s]+/, '');
+      if (!startsSep && PLAIN_PROSE_VERBS_RE.test(afterSep)) return null;
+      if (!startsSep && rest.length > 100) return null;
+    }
+    const parentSecNum = currentSec?.sectionNumber;
+    const parentProvision =
+      parentSecNum && parentSecNum.kind !== 'paragraph' && parentSecNum.num
+        ? { kind: parentSecNum.kind, num: parentSecNum.num }
+        : null;
+    if (parentProvision || isHeading || isBold) {
+      return {
+        rawHeading: trimmed.replace(/^#{1,6}\s+/, '').trim(),
+        parentProvision,
+        paragraphKey,
+        label: _formatParagraphLabel(parentProvision, paragraphKey),
+      };
+    }
+  }
+
+  return null;
+}
+
+function _escapeRegexChars(str) {
+  return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function _extractParagraphClauseFromText(text, paragraphKey) {
+  if (!text || !paragraphKey) return '';
+  const src = String(text);
+  const escKey = _escapeRegexChars(paragraphKey);
+  const patterns = [
+    new RegExp(`(?:^|[\\n:;])\\s*(\\(\\s*${escKey}\\s*\\)\\s+[^\\n]*)`, 'i'),
+    new RegExp(`(?:^|[\\s:;])(\\(\\s*${escKey}\\s*\\)\\s+[^\\n]*)`, 'i'),
+    new RegExp(`(?:^|\\n)\\s*((?:${escKey}[\\.\\)]|\\[${escKey}\\])\\s+[^\\n]*)`, 'i'),
+  ];
+
+  let startIdx = -1;
+  for (const re of patterns) {
+    const m = re.exec(src);
+    if (m && m[1]) {
+      startIdx = m.index + m[0].indexOf(m[1]);
+      break;
+    }
+  }
+  if (startIdx < 0) return '';
+
+  const tail = src.slice(startIdx, Math.min(src.length, startIdx + 800));
+  // Stop right before the next numbered/lettered paragraph marker or next provision header
+  const nextMarkerRe = /\n\s*(?:\(\s*(?:\d{1,2}[A-Za-z]?|[A-Za-z])\s*\)|(?:\d{1,2}|[A-Za-z])[\.\)]\s+|(?:Art\.?|Article|Sec\.?|Section|Rule)\s+\d+)|\n\s*\n/i;
+  const nm = nextMarkerRe.exec(tail.slice(3));
+  const rawClause = nm ? tail.slice(0, nm.index + 3) : tail;
+  return rawClause.replace(/\s+/g, ' ').trim();
+}
+
+function _isPipeTableStart(lines, idx) {
+  if (!Array.isArray(lines) || idx < 0 || idx + 1 >= lines.length) return false;
+  const cur = String(lines[idx] || '').trim();
+  const next = String(lines[idx + 1] || '').trim();
+  return cur.includes('|') && MD_TABLE_DIVIDER_RE.test(next);
+}
+
+function _nextNonBlankIndex(lines, startIdx) {
+  for (let k = startIdx; k < lines.length; k++) {
+    if (String(lines[k] || '').trim()) return k;
+  }
+  return -1;
 }
 
 function _detectSubheadingCandidate(trimmed) {
@@ -746,6 +906,11 @@ function _buildHeaderAnchorCandidates(section, rawCodalQuote) {
         addCand(`Par. ${sn.num}. ${title}`);
         addCand(`Paragraph ${sn.num}. ${title}`);
       }
+    } else if (sn.kind === 'rule') {
+      if (title) {
+        addCand(`Rule ${sn.num}. ${title}`);
+        addCand(`Rule ${sn.num} ${title}`);
+      }
     }
   }
 
@@ -765,6 +930,9 @@ function _buildHeaderAnchorCandidates(section, rawCodalQuote) {
     } else if (sn.kind === 'paragraph') {
       addCand(`Par. ${sn.num}.`);
       addCand(`Paragraph ${sn.num}.`);
+    } else if (sn.kind === 'rule') {
+      addCand(`Rule ${sn.num}.`);
+      addCand(`Rule ${sn.num}`);
     }
   }
 
@@ -810,7 +978,7 @@ export function parseCodalAnnotations(rawText) {
     }
 
     // Check section header split first so a `### Section 1` top heading isn't swallowed as ruleHeading
-    const prov = _detectProvisionHeader(line, prevLineWasBreak);
+    const prov = _detectProvisionHeader(line, prevLineWasBreak, currentSec);
     if (prov) {
       currentSec = {
         ...prov,
@@ -822,7 +990,8 @@ export function parseCodalAnnotations(rawText) {
     }
 
     // Check top-level Rule/Title/Chapter/Reviewer heading before first section
-    if (!currentSec && !ruleHeading && !/^>/.test(trimmed)) {
+    // (never swallow a top-level paragraph-targeted subheading such as `### 1. Loss... (Article 2205[1])`)
+    if (!currentSec && !ruleHeading && !/^>/.test(trimmed) && !_detectParagraphSubheading(line, null, 'preamble')) {
       const rm = trimmed.match(RULE_HEADING_RE);
       if (rm && rm[1]) {
         ruleHeading = _stripInlineMd(rm[1]).trim();
@@ -871,25 +1040,49 @@ export function parseCodalAnnotations(rawText) {
       permutationsHeading: '',
       permutationsMarkdown: '',
       phrases: [],
+      paragraphs: [],
+      omitEmptyHeader: false,
     };
 
     const quoteLines = [];
     const overviewLines = [];
     const permutationsLines = [];
     let currentPhrase = null;
-    let mode = 'preamble'; // 'preamble' | 'overview' | 'phrases' | 'permutations'
+    let currentParagraph = null;
+    let mode = 'preamble'; // 'preamble' | 'overview' | 'phrases' | 'permutations' | 'paragraph'
     let quotePhaseOpen = true;
+    let activeContainerPhrase = false;
+
+    const appendToOverview = (ln) => {
+      if (overviewLines.length > 0 && overviewLines[overviewLines.length - 1].trim() !== '' && ln.trim() !== '') {
+        // Ensure clean block separation when routing post-phrase blocks back to overview
+        if (mode !== 'overview') {
+          overviewLines.push('');
+        }
+      }
+      overviewLines.push(ln);
+    };
 
     const flushPhrase = () => {
       if (currentPhrase) {
         currentPhrase.commentaryMarkdown = _cleanSectionMarkdown(currentPhrase._lines);
         delete currentPhrase._lines;
         delete currentPhrase._isBulletSubphrase;
+        delete currentPhrase._underContainerHeading;
         // Skip empty container headings (e.g. `Sec. 3(e): "..."` whose commentary lives in bullet sub-phrases)
         if (currentPhrase.commentaryMarkdown) {
           sec.phrases.push(currentPhrase);
         }
         currentPhrase = null;
+      }
+    };
+
+    const flushParagraph = () => {
+      if (currentParagraph) {
+        currentParagraph.commentaryMarkdown = _cleanSectionMarkdown(currentParagraph._lines);
+        delete currentParagraph._lines;
+        sec.paragraphs.push(currentParagraph);
+        currentParagraph = null;
       }
     };
 
@@ -931,6 +1124,16 @@ export function parseCodalAnnotations(rawText) {
             continue;
           }
         }
+        const enteringUnderContainer = Boolean(
+          phraseHit.isBullet &&
+          (activeContainerPhrase || (currentPhrase && !currentPhrase._isBulletSubphrase && !currentPhrase._lines.some(l => l.trim().length > 0)))
+        );
+        if (!phraseHit.isBullet) {
+          activeContainerPhrase = false;
+        } else if (enteringUnderContainer) {
+          activeContainerPhrase = true;
+        }
+        flushParagraph();
         flushPhrase();
         mode = 'phrases';
         currentPhrase = {
@@ -940,6 +1143,27 @@ export function parseCodalAnnotations(rawText) {
           commentaryMarkdown: '',
           _lines: phraseHit.trailingInlineComment ? [phraseHit.trailingInlineComment] : [],
           _isBulletSubphrase: Boolean(phraseHit.isBullet),
+          _underContainerHeading: enteringUnderContainer,
+        };
+        continue;
+      }
+
+      // Check paragraph-targeted subheading (e.g. `1. Loss... (Article 2205[1])`, `Art. 2205(2)`, `Paragraph (1)`, `Par. 2`)
+      const parHit = _detectParagraphSubheading(line, sec, mode);
+      if (parHit) {
+        flushPhrase();
+        flushParagraph();
+        activeContainerPhrase = false;
+        mode = 'paragraph';
+        currentParagraph = {
+          index: sec.paragraphs.length + 1,
+          rawHeading: parHit.rawHeading,
+          parentProvision: parHit.parentProvision,
+          paragraphKey: parHit.paragraphKey,
+          label: parHit.label,
+          targetText: '',
+          commentaryMarkdown: '',
+          _lines: [],
         };
         continue;
       }
@@ -949,12 +1173,16 @@ export function parseCodalAnnotations(rawText) {
       if (subCand) {
         const subKind = _classifySubheading(subCand.text);
         if (subKind === 'phrases') {
+          flushParagraph();
           flushPhrase();
+          activeContainerPhrase = false;
           mode = 'phrases';
           continue;
         }
         if (subKind === 'permutations') {
+          flushParagraph();
           flushPhrase();
+          activeContainerPhrase = false;
           mode = 'permutations';
           if (!sec.permutationsHeading) {
             sec.permutationsHeading = subCand.text;
@@ -964,7 +1192,9 @@ export function parseCodalAnnotations(rawText) {
           continue;
         }
         if (subKind === 'overview') {
+          flushParagraph();
           flushPhrase();
+          activeContainerPhrase = false;
           mode = 'overview';
           if (!sec.overviewHeading) {
             sec.overviewHeading = subCand.text;
@@ -975,8 +1205,66 @@ export function parseCodalAnnotations(rawText) {
         }
       }
 
+      // Post-phrase unquoted doctrinal bullets & comparison tables (e.g., Art. 2208):
+      // Inside `mode === 'phrases'`, if we encounter a standalone bold heading / subheading
+      // followed by a Markdown table, OR a Markdown table directly, OR a top-level unquoted
+      // doctrinal bullet after non-container phrase bullets, flush the active phrase and route
+      // that block back to the parent section's `overviewMarkdown`.
+      if (mode === 'phrases' && currentPhrase) {
+        // Case A: Standalone bold heading or unclassified heading followed by a Markdown pipe table
+        const isBoldOrUnclassifiedHeading = _isStandaloneBoldLine(trimmed) || /^#{2,6}\s+/.test(trimmed);
+        if (isBoldOrUnclassifiedHeading) {
+          const nextNonBlank = _nextNonBlankIndex(raw.bodyLines, i + 1);
+          const followedByTable = nextNonBlank >= 0 && _isPipeTableStart(raw.bodyLines, nextNonBlank);
+          const followedByUnquotedBulletAfterPhraseBullets =
+            currentPhrase._isBulletSubphrase &&
+            !currentPhrase._underContainerHeading &&
+            nextNonBlank >= 0 &&
+            /^[•\-\*]\s+/.test(raw.bodyLines[nextNonBlank]) &&
+            !_detectPhraseHeader(raw.bodyLines[nextNonBlank], 'phrases');
+
+          if (followedByTable || followedByUnquotedBulletAfterPhraseBullets) {
+            flushPhrase();
+            activeContainerPhrase = false;
+            appendToOverview(line);
+            mode = 'overview';
+            continue;
+          }
+        }
+
+        // Case B: Direct Markdown pipe table in phrases mode
+        if (_isPipeTableStart(raw.bodyLines, i)) {
+          flushPhrase();
+          activeContainerPhrase = false;
+          appendToOverview(line);
+          mode = 'overview';
+          continue;
+        }
+
+        // Case C: Top-level (zero-indent) unquoted doctrinal bullet with bold lead-in after phrase bullets
+        // (preserving Sec. 3(e)-style sub-bullets nested under an empty container phrase heading).
+        const isTopLevelUnquotedBoldBullet =
+          !/^\s/.test(line) &&
+          /^[•\-\*]\s+(?:\*\*(?:(?!\*\*).)+\*\*|__(?:(?!__).)+__)/.test(line) &&
+          currentPhrase._isBulletSubphrase &&
+          !currentPhrase._underContainerHeading;
+        if (isTopLevelUnquotedBoldBullet) {
+          flushPhrase();
+          activeContainerPhrase = false;
+          appendToOverview(line);
+          mode = 'overview';
+          continue;
+        }
+      }
+
       // Route line by active mode
-      if (mode === 'phrases') {
+      if (mode === 'paragraph') {
+        if (currentParagraph) {
+          currentParagraph._lines.push(line);
+        } else {
+          overviewLines.push(line);
+        }
+      } else if (mode === 'phrases') {
         if (currentPhrase) {
           currentPhrase._lines.push(line);
         } else if (trimmed) {
@@ -992,9 +1280,13 @@ export function parseCodalAnnotations(rawText) {
     }
 
     flushPhrase();
-    // Re-number phrases sequentially after filtering out empty container headings
+    flushParagraph();
+    // Re-number phrases & paragraphs sequentially
     for (let pi = 0; pi < sec.phrases.length; pi++) {
       sec.phrases[pi].index = pi + 1;
+    }
+    for (let pri = 0; pri < sec.paragraphs.length; pri++) {
+      sec.paragraphs[pri].index = pri + 1;
     }
 
     const rawCodalQuote = quoteLines.join('\n').trim();
@@ -1003,6 +1295,13 @@ export function parseCodalAnnotations(rawText) {
       .map(l => _stripInlineMd(l))
       .join('\n')
       .trim();
+
+    // Populate paragraph targetText from codalQuote when available, else `(<parKey>)`
+    for (const par of sec.paragraphs) {
+      const quotedPar = _extractParagraphClauseFromText(sec.codalQuote, par.paragraphKey);
+      par.targetText = quotedPar || `(${par.paragraphKey})`;
+    }
+
     sec.overviewMarkdown = _cleanSectionMarkdown(overviewLines);
     sec.permutationsMarkdown = _cleanSectionMarkdown(permutationsLines);
     if (sec.overviewMarkdown && !sec.overviewHeading) {
@@ -1012,20 +1311,274 @@ export function parseCodalAnnotations(rawText) {
       sec.permutationsHeading = 'Permutations';
     }
     sec.headerAnchorCandidates = _buildHeaderAnchorCandidates(sec, rawCodalQuote);
+
+    // Omit empty header when a section has paragraph sub-sections and no commentary outside them
+    sec.omitEmptyHeader = Boolean(
+      sec.paragraphs.length > 0 &&
+      !sec.overviewMarkdown &&
+      !sec.permutationsMarkdown &&
+      sec.phrases.length === 0
+    );
     return sec;
   });
 
-  // Drop phantom unnamed preamble section when explicit sections follow it and it holds no phrases
+  // Drop phantom unnamed preamble section when explicit sections follow it and it holds no phrases/paragraphs
   if (
     sections.length > 1 &&
     !sections[0].sectionHeading &&
     !sections[0].sectionNumber &&
-    sections[0].phrases.length === 0
+    sections[0].phrases.length === 0 &&
+    sections[0].paragraphs.length === 0
   ) {
     sections.shift();
   }
 
   return { ruleHeading, sections };
+}
+
+// ───────────────────────────────────────────────────────────────────────────
+// 2B. NO-HEADER SUBFOLDER FALLBACK TARGET COLLECTOR & BUILDER
+// ───────────────────────────────────────────────────────────────────────────
+
+function _htmlOrTextToPlainBlocks(input) {
+  if (!input || typeof input !== 'string') return '';
+  let s = input;
+  if (/<[a-z][\s\S]*>/i.test(s)) {
+    s = s
+      .replace(/<(script|style|svg|button|noscript)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ')
+      .replace(/<br\s*\/?>/gi, '\n')
+      .replace(/<\/(?:p|div|li|tr|h[1-6]|blockquote|section|article)>/gi, '\n')
+      .replace(/<[^>]+>/g, ' ');
+    s = _decodeHtmlEntities(s);
+  }
+  return s.replace(/\r\n?/g, '\n').replace(/[ \t]+/g, ' ').trim();
+}
+
+function _buildCitationSnippet(text, start, end, maxLen = 130) {
+  if (!text) return '';
+  const lineStart = Math.max(0, text.lastIndexOf('\n', start) + 1);
+  const nextNl = text.indexOf('\n', end);
+  const lineEnd = nextNl >= 0 ? nextNl : text.length;
+  const line = text.slice(lineStart, lineEnd).replace(/\s+/g, ' ').trim();
+  if (line.length <= maxLen) return line;
+  const relStart = Math.max(0, start - lineStart);
+  const winStart = Math.max(0, relStart - Math.floor(maxLen / 3));
+  const winEnd = Math.min(line.length, winStart + maxLen);
+  let out = line.slice(winStart, winEnd).trim();
+  if (winStart > 0) out = `…${out}`;
+  if (winEnd < line.length) out = `${out}…`;
+  return out;
+}
+
+function _extractTargetsFromFolderContent(htmlOrText, folderName, folderId = null) {
+  const plain = _htmlOrTextToPlainBlocks(htmlOrText);
+  const combined = [String(folderName || '').trim(), plain].filter(Boolean).join('\n');
+  if (!combined) return [];
+
+  const citations = parseCitationsInText(combined);
+  const byId = new Map();
+
+  const addTarget = (kind, num, par, snippet) => {
+    const cleanKind = String(kind || 'article').toLowerCase();
+    const cleanNum = String(num || '').trim();
+    if (!cleanNum) return;
+    const cleanPar = par ? String(par).toLowerCase() : null;
+    const key = `${cleanKind}:${cleanNum.toLowerCase()}`;
+    const id = cleanPar ? `${key}|${cleanPar}` : key;
+    const label = cleanPar
+      ? _formatParagraphLabel({ kind: cleanKind, num: cleanNum }, cleanPar)
+      : _formatProvisionShortLabel(cleanKind, cleanNum);
+
+    if (byId.has(id)) {
+      byId.get(id).count += 1;
+      return;
+    }
+    byId.set(id, {
+      id,
+      key,
+      kind: cleanKind,
+      num: cleanNum,
+      par: cleanPar,
+      label,
+      count: 1,
+      snippet: snippet || '',
+      sourceFolderId: folderId || null,
+      sourceFolderName: String(folderName || '').trim(),
+    });
+  };
+
+  for (const c of citations) {
+    addTarget(c.kind, c.num, c.par, _buildCitationSnippet(combined, c.start, c.end));
+  }
+
+  // Also detect quoted paragraphs inside codal quotes (e.g. ancestor has `> Art. 2205. ... (1) ... (2) ...`)
+  const md = /<[a-z][\s\S]*>/i.test(String(htmlOrText || ''))
+    ? convertPastedHtmlToMarkdown(htmlOrText)
+    : String(htmlOrText || '');
+  if (md.trim()) {
+    const parsed = parseCodalAnnotations(md);
+    for (const sec of parsed.sections || []) {
+      if (sec.sectionNumber && sec.sectionNumber.num && sec.sectionNumber.kind !== 'paragraph') {
+        const { kind, num } = sec.sectionNumber;
+        addTarget(kind, num, null, sec.sectionHeading || _formatProvisionShortLabel(kind, num));
+        if (sec.codalQuote) {
+          const parRe = /(?:^|[\n:;])\s*\(\s*(\d{1,2}[A-Za-z]?|[a-z])\s*\)\s+([^\n]+)/gi;
+          let pm;
+          while ((pm = parRe.exec(sec.codalQuote)) !== null) {
+            const pKey = String(pm[1]).toLowerCase();
+            addTarget(kind, num, pKey, `(${pm[1]}) ${pm[2].trim().slice(0, 110)}`);
+          }
+        }
+      }
+      for (const par of sec.paragraphs || []) {
+        if (par.parentProvision?.num) {
+          addTarget(par.parentProvision.kind, par.parentProvision.num, par.paragraphKey, par.rawHeading || par.label);
+        }
+      }
+    }
+  }
+
+  return Array.from(byId.values());
+}
+
+export function collectFallbackProvisionTargets({ folderHtml = '', folderName = '', ancestors = [] } = {}) {
+  const folderMentions = _extractTargetsFromFolderContent(folderHtml, folderName, null);
+  const ancestorGroups = [];
+
+  if (Array.isArray(ancestors)) {
+    for (const anc of ancestors) {
+      if (!anc) continue;
+      const ancHtml = anc.html ?? anc.notes ?? anc.text ?? '';
+      const ancName = anc.name || anc.folderName || 'Parent Folder';
+      const ancId = anc.id || anc.folderId || '';
+      const mentions = _extractTargetsFromFolderContent(ancHtml, ancName, ancId);
+      if (mentions.length > 0) {
+        ancestorGroups.push({
+          folderId: ancId,
+          folderName: ancName,
+          mentions,
+        });
+      }
+    }
+  }
+
+  return { folderMentions, ancestorGroups };
+}
+
+export function buildParsedFromSelectedTargets(rawMarkdown, selectedTargets) {
+  const cleanMd = String(rawMarkdown || '')
+    .replace(/\r\n?/g, '\n')
+    .replace(/[\u200b\ufeff]/g, '')
+    .trim();
+  const targets = Array.isArray(selectedTargets) ? selectedTargets : [];
+  if (!targets.length) {
+    return { ruleHeading: null, sections: [] };
+  }
+
+  const sections = [];
+
+  for (let idx = 0; idx < targets.length; idx++) {
+    const rawTarget = targets[idx];
+    if (!rawTarget) continue;
+
+    let spec = null;
+    let manualPhrase = '';
+
+    if (typeof rawTarget === 'string') {
+      const trimmed = rawTarget.trim();
+      if (!trimmed) continue;
+      const cites = parseCitationsInText(trimmed);
+      if (cites.length === 1 && cites[0].start === 0 && cites[0].end >= trimmed.replace(/[.\s]+$/, '').length) {
+        spec = {
+          kind: cites[0].kind,
+          num: cites[0].num,
+          par: cites[0].par || null,
+          label: cites[0].par
+            ? _formatParagraphLabel({ kind: cites[0].kind, num: cites[0].num }, cites[0].par)
+            : _formatProvisionShortLabel(cites[0].kind, cites[0].num),
+        };
+      } else {
+        manualPhrase = trimmed;
+      }
+    } else if (typeof rawTarget === 'object') {
+      if (rawTarget.kind && rawTarget.num) {
+        const kind = String(rawTarget.kind).toLowerCase();
+        const num = String(rawTarget.num).trim();
+        const par = rawTarget.par ? String(rawTarget.par).toLowerCase() : null;
+        spec = {
+          kind,
+          num,
+          par,
+          label: rawTarget.label || (par ? _formatParagraphLabel({ kind, num }, par) : _formatProvisionShortLabel(kind, num)),
+          targetText: rawTarget.targetText || '',
+        };
+      } else if (rawTarget.targetText || rawTarget.label) {
+        manualPhrase = String(rawTarget.targetText || rawTarget.label).trim();
+      }
+    }
+
+    if (spec) {
+      const shortLabel = _formatProvisionShortLabel(spec.kind, spec.num);
+      const secNumber = { kind: spec.kind, num: spec.num, rawLabel: shortLabel };
+      const baseSec = {
+        id: `sec-fallback-${idx}`,
+        sectionHeading: `${shortLabel}.`,
+        sectionNumber: secNumber,
+        sectionTitle: '',
+        headerAnchorCandidates: [],
+        codalQuote: '',
+        overviewHeading: '',
+        overviewMarkdown: '',
+        permutationsHeading: '',
+        permutationsMarkdown: '',
+        phrases: [],
+        paragraphs: [],
+        omitEmptyHeader: false,
+      };
+      baseSec.headerAnchorCandidates = _buildHeaderAnchorCandidates(baseSec, '');
+
+      if (spec.par) {
+        baseSec.omitEmptyHeader = true;
+        baseSec.paragraphs.push({
+          index: 1,
+          rawHeading: spec.label,
+          parentProvision: { kind: spec.kind, num: spec.num },
+          paragraphKey: spec.par,
+          label: spec.label,
+          targetText: spec.targetText || `(${spec.par})`,
+          commentaryMarkdown: cleanMd,
+        });
+      } else {
+        baseSec.overviewMarkdown = cleanMd;
+      }
+      sections.push(baseSec);
+    } else if (manualPhrase) {
+      sections.push({
+        id: `sec-fallback-${idx}`,
+        sectionHeading: '',
+        sectionNumber: null,
+        sectionTitle: '',
+        headerAnchorCandidates: [],
+        codalQuote: '',
+        overviewHeading: '',
+        overviewMarkdown: '',
+        permutationsHeading: '',
+        permutationsMarkdown: '',
+        phrases: [
+          {
+            index: 1,
+            rawHeading: manualPhrase,
+            targetText: manualPhrase,
+            commentaryMarkdown: cleanMd,
+          },
+        ],
+        paragraphs: [],
+        omitEmptyHeader: true,
+      });
+    }
+  }
+
+  return { ruleHeading: null, sections };
 }
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -2351,7 +2904,7 @@ function _trimHeaderSpanEnd(stream, rawStart, rawEnd) {
 }
 
 // ───────────────────────────────────────────────────────────────────────────
-// 7. DUPLICATE DETECTION
+// 7. DUPLICATE DETECTION & DUPLICATE CLEANER SCANNER
 // ───────────────────────────────────────────────────────────────────────────
 
 function _rectIntersectionArea(a, b) {
@@ -2363,11 +2916,178 @@ function _rectIntersectionArea(a, b) {
   return (x2 - x1) * (y2 - y1);
 }
 
-function _detectDuplicate(matchRects, matchPages, matchText, existingAnnotations) {
-  if (!Array.isArray(existingAnnotations) || !existingAnnotations.length || !matchPages.length) {
-    return { isDuplicate: false, existingAnnId: null, duplicateAction: 'create' };
+function _htmlToPlainForSimilarity(html) {
+  if (!html || typeof html !== 'string') return '';
+  const stripped = _decodeHtmlEntities(html.replace(/<[^>]+>/g, ' '));
+  return _normalizeStringForAlnum(stripped);
+}
+
+function _textSimilarityFast(a, b) {
+  if (!a && !b) return 1;
+  if (!a || !b) return 0;
+  if (a === b) return 1;
+  const maxLen = Math.max(a.length, b.length);
+  const minLen = Math.min(a.length, b.length);
+  if (minLen / maxLen < 0.65) return minLen / maxLen;
+  if (maxLen <= 1500) {
+    return _stringSimilarity(a, b);
+  }
+  // For very long notes, combine word-set overlap with prefix similarity
+  const aWords = a.split(' ').filter(Boolean);
+  const bWords = b.split(' ').filter(Boolean);
+  const aFreq = new Map();
+  for (const w of aWords) aFreq.set(w, (aFreq.get(w) || 0) + 1);
+  let common = 0;
+  for (const w of bWords) {
+    const cnt = aFreq.get(w) || 0;
+    if (cnt > 0) {
+      common++;
+      aFreq.set(w, cnt - 1);
+    }
+  }
+  const bagSim = (2 * common) / Math.max(1, aWords.length + bWords.length);
+  const prefixSim = _stringSimilarity(a.slice(0, 600), b.slice(0, 600));
+  return 0.6 * bagSim + 0.4 * prefixSim;
+}
+
+function _normalizeAnnRects(ann) {
+  const annRectsRaw = Array.isArray(ann?.rects) ? ann.rects : [];
+  return annRectsRaw
+    .filter(r => r && (r.n === 1 || (r.x >= 0 && r.x <= 1 && r.y >= 0 && r.y <= 1 && r.w > 0 && r.w <= 1 && r.h > 0 && r.h <= 1)))
+    .map(r => ({
+      x: r.x,
+      y: r.y,
+      w: r.w,
+      h: r.h,
+      p: typeof r.p === 'number' ? r.p : ann.page,
+    }));
+}
+
+function _getAnnPageSet(ann) {
+  const pages = new Set();
+  if (typeof ann?.page === 'number') pages.add(ann.page);
+  if (Array.isArray(ann?.rects)) {
+    for (const r of ann.rects) {
+      if (r && typeof r.p === 'number') pages.add(r.p);
+    }
+  }
+  return pages;
+}
+
+function _computeRectOverlapRatio(rectsA, areaA, rectsB, areaB) {
+  if (areaA <= 0 || areaB <= 0 || !rectsA.length || !rectsB.length) return 0;
+  const minArea = Math.min(areaA, areaB);
+  if (minArea <= 0) return 0;
+  let inter = 0;
+  for (const ra of rectsA) {
+    for (const rb of rectsB) {
+      if (ra.p === rb.p) {
+        inter += _rectIntersectionArea(ra, rb);
+      }
+    }
+  }
+  return Math.min(inter, minArea) / minArea;
+}
+
+function _collectIncomingNormalizedNotes(opts) {
+  const out = [];
+  if (!opts || typeof opts !== 'object') return out;
+  if (Array.isArray(opts.incomingNotesPlain)) {
+    for (const s of opts.incomingNotesPlain) {
+      const n = _normalizeStringForAlnum(String(s || ''));
+      if (n) out.push(n);
+    }
+  } else if (typeof opts.incomingNotesPlain === 'string' && opts.incomingNotesPlain.trim()) {
+    const n = _normalizeStringForAlnum(opts.incomingNotesPlain);
+    if (n) out.push(n);
+  }
+  if (!out.length && Array.isArray(opts.incomingNotesHtml)) {
+    for (const h of opts.incomingNotesHtml) {
+      const n = _htmlToPlainForSimilarity(h);
+      if (n) out.push(n);
+    }
+  }
+  return out;
+}
+
+function _evaluateDuplicateAnnotation(ann, sourceFolderId, incomingPlainList) {
+  const notes = Array.isArray(ann?.notes) ? ann.notes : [];
+  let sameFolderNoteCount = 0;
+  let hasSimilarNote = false;
+
+  for (const n of notes) {
+    if (!n) continue;
+    const noteHtml = typeof n.note_html === 'string' ? n.note_html : '';
+    if (sourceFolderId) {
+      const meta = parseNoteSourceMeta(noteHtml);
+      if (meta.folderId && String(meta.folderId) === sourceFolderId) {
+        sameFolderNoteCount++;
+      }
+    }
+    if (!hasSimilarNote && incomingPlainList.length > 0 && noteHtml) {
+      const exPlain = _htmlToPlainForSimilarity(noteHtml);
+      if (exPlain) {
+        for (const inPlain of incomingPlainList) {
+          if (_textSimilarityFast(exPlain, inPlain) >= 0.8) {
+            hasSimilarNote = true;
+            break;
+          }
+        }
+      }
+    }
   }
 
+  if (sourceFolderId) {
+    if (sameFolderNoteCount > 0) {
+      return {
+        isDuplicate: true,
+        existingAnnId: ann.id || null,
+        duplicateReason: 'same_folder',
+        duplicateAction: 'skip',
+        sameFolderNoteCount,
+      };
+    }
+    if (hasSimilarNote) {
+      return {
+        isDuplicate: true,
+        existingAnnId: ann.id || null,
+        duplicateReason: 'similar_note',
+        duplicateAction: 'skip',
+        sameFolderNoteCount: 0,
+      };
+    }
+    return {
+      isDuplicate: true,
+      existingAnnId: ann.id || null,
+      duplicateReason: 'cross_folder',
+      duplicateAction: 'append',
+      sameFolderNoteCount: 0,
+    };
+  }
+
+  return {
+    isDuplicate: true,
+    existingAnnId: ann.id || null,
+    duplicateReason: hasSimilarNote ? 'similar_note' : null,
+    duplicateAction: 'skip',
+    sameFolderNoteCount: 0,
+  };
+}
+
+export function _detectDuplicate(matchRects, matchPages, matchText, existingAnnotations, opts = {}) {
+  const noDup = {
+    isDuplicate: false,
+    existingAnnId: null,
+    duplicateReason: null,
+    duplicateAction: 'create',
+    sameFolderNoteCount: 0,
+  };
+  if (!Array.isArray(existingAnnotations) || !existingAnnotations.length || !matchPages.length) {
+    return noDup;
+  }
+
+  const sourceFolderId = opts?.sourceFolderId ? String(opts.sourceFolderId) : '';
+  const incomingPlainList = _collectIncomingNormalizedNotes(opts);
   const matchPageSet = new Set(matchPages);
   const normMatchText = _normalizeStringForAlnum(matchText || '');
 
@@ -2381,14 +3101,11 @@ function _detectDuplicate(matchRects, matchPages, matchText, existingAnnotations
   }));
   const candArea = candRects.reduce((acc, r) => acc + Math.max(0, r.w * r.h), 0);
 
+  let firstMatchEval = null;
+
   for (const ann of existingAnnotations) {
     if (!ann) continue;
-    const annRectsRaw = Array.isArray(ann.rects) ? ann.rects : [];
-    const annPages = new Set();
-    if (typeof ann.page === 'number') annPages.add(ann.page);
-    for (const r of annRectsRaw) {
-      if (typeof r.p === 'number') annPages.add(r.p);
-    }
+    const annPages = _getAnnPageSet(ann);
 
     let sharesPage = false;
     for (const p of annPages) {
@@ -2399,58 +3116,637 @@ function _detectDuplicate(matchRects, matchPages, matchText, existingAnnotations
     }
     if (!sharesPage) continue;
 
-    // Check 1: Rect intersection >= 35% of smaller annotation area
-    const annNormRects = annRectsRaw
-      .filter(r => r && (r.n === 1 || (r.x >= 0 && r.x <= 1 && r.y >= 0 && r.y <= 1 && r.w > 0 && r.w <= 1 && r.h > 0 && r.h <= 1)))
-      .map(r => ({
-        x: r.x,
-        y: r.y,
-        w: r.w,
-        h: r.h,
-        p: typeof r.p === 'number' ? r.p : ann.page,
-      }));
+    let isMatch = false;
 
+    // Check 1: Rect intersection >= 35% of smaller annotation area
+    const annNormRects = _normalizeAnnRects(ann);
     if (candArea > 0 && annNormRects.length > 0) {
       const annArea = annNormRects.reduce((acc, r) => acc + Math.max(0, r.w * r.h), 0);
-      const minArea = Math.min(candArea, annArea);
-      if (minArea > 0) {
-        let inter = 0;
-        for (const cr of candRects) {
-          for (const ar of annNormRects) {
-            if (cr.p === ar.p) {
-              inter += _rectIntersectionArea(cr, ar);
-            }
-          }
-        }
-        if (Math.min(inter, minArea) / minArea >= 0.35) {
-          return {
-            isDuplicate: true,
-            existingAnnId: ann.id || null,
-            duplicateAction: 'skip',
-          };
-        }
+      if (_computeRectOverlapRatio(candRects, candArea, annNormRects, annArea) >= 0.35) {
+        isMatch = true;
       }
     }
 
     // Check 2: Same-page text similarity >= 80%
-    if (normMatchText) {
+    if (!isMatch && normMatchText) {
       const annText = _normalizeStringForAlnum(ann.highlighted_text || '');
-      if (annText && _stringSimilarity(normMatchText, annText) >= 0.8) {
-        return {
-          isDuplicate: true,
-          existingAnnId: ann.id || null,
-          duplicateAction: 'skip',
+      if (annText && _textSimilarityFast(normMatchText, annText) >= 0.8) {
+        isMatch = true;
+      }
+    }
+
+    if (isMatch) {
+      const evalRes = _evaluateDuplicateAnnotation(ann, sourceFolderId, incomingPlainList);
+      // Prefer a same-folder match immediately if multiple duplicate annotations already exist
+      if (evalRes.sameFolderNoteCount > 0 || !sourceFolderId) {
+        return evalRes;
+      }
+      if (!firstMatchEval) {
+        firstMatchEval = evalRes;
+      }
+    }
+  }
+
+  return firstMatchEval || noDup;
+}
+
+export function findDuplicateGroupsInAnnotations(annotations) {
+  const list = Array.isArray(annotations) ? annotations.filter(Boolean) : [];
+  if (!list.length) {
+    return { highlightGroups: [], noteGroups: [] };
+  }
+
+  // Part A: Same-page overlapping / text-similar highlight groups via Union-Find
+  const n = list.length;
+  const parent = Array.from({ length: n }, (_, i) => i);
+  const find = (x) => {
+    while (parent[x] !== x) {
+      parent[x] = parent[parent[x]];
+      x = parent[x];
+    }
+    return x;
+  };
+  const union = (a, b) => {
+    const ra = find(a);
+    const rb = find(b);
+    if (ra !== rb) parent[rb] = ra;
+  };
+
+  const pre = list.map(ann => {
+    const rects = _normalizeAnnRects(ann);
+    const area = rects.reduce((acc, r) => acc + Math.max(0, r.w * r.h), 0);
+    return {
+      ann,
+      pages: _getAnnPageSet(ann),
+      rects,
+      area,
+      normText: _normalizeStringForAlnum(ann.highlighted_text || ''),
+    };
+  });
+
+  // Bucket indices by page to avoid O(N^2) across unrelated pages
+  const byPage = new Map();
+  for (let i = 0; i < n; i++) {
+    for (const p of pre[i].pages) {
+      if (!byPage.has(p)) byPage.set(p, []);
+      byPage.get(p).push(i);
+    }
+  }
+
+  const pairReasons = [];
+  const seenPairs = new Set();
+
+  for (const idxs of byPage.values()) {
+    if (idxs.length < 2) continue;
+    for (let a = 0; a < idxs.length; a++) {
+      for (let b = a + 1; b < idxs.length; b++) {
+        const i = Math.min(idxs[a], idxs[b]);
+        const j = Math.max(idxs[a], idxs[b]);
+        const pk = `${i}:${j}`;
+        if (seenPairs.has(pk)) continue;
+        seenPairs.add(pk);
+
+        const pi = pre[i];
+        const pj = pre[j];
+        const hasRectOverlap = _computeRectOverlapRatio(pi.rects, pi.area, pj.rects, pj.area) >= 0.35;
+        const hasTextSim = Boolean(
+          pi.normText &&
+          pj.normText &&
+          _textSimilarityFast(pi.normText, pj.normText) >= 0.8
+        );
+
+        if (hasRectOverlap || hasTextSim) {
+          union(i, j);
+          pairReasons.push({ i, j, hasRectOverlap, hasTextSim });
+        }
+      }
+    }
+  }
+
+  const compMembers = new Map();
+  for (let i = 0; i < n; i++) {
+    const r = find(i);
+    if (!compMembers.has(r)) compMembers.set(r, []);
+    compMembers.get(r).push(i);
+  }
+
+  const compFlags = new Map();
+  for (const pr of pairReasons) {
+    const r = find(pr.i);
+    const f = compFlags.get(r) || { rect: false, text: false };
+    if (pr.hasRectOverlap) f.rect = true;
+    if (pr.hasTextSim) f.text = true;
+    compFlags.set(r, f);
+  }
+
+  const rawHighlightGroups = [];
+  for (const [root, idxs] of compMembers.entries()) {
+    if (idxs.length < 2) continue;
+    const flags = compFlags.get(root) || { rect: false, text: false };
+    const reason = flags.rect && flags.text ? 'both' : flags.rect ? 'rect_overlap' : 'text_similarity';
+    const anns = idxs
+      .map(idx => list[idx])
+      .sort((a, b) => {
+        const pgDiff = (Number(a.page) || 0) - (Number(b.page) || 0);
+        if (pgDiff !== 0) return pgDiff;
+        const noteDiff = (Array.isArray(b.notes) ? b.notes.length : 0) - (Array.isArray(a.notes) ? a.notes.length : 0);
+        if (noteDiff !== 0) return noteDiff;
+        return String(a.id || '').localeCompare(String(b.id || ''));
+      });
+    const page = Number(anns[0]?.page) || Array.from(pre[idxs[0]].pages)[0] || 1;
+    rawHighlightGroups.push({ page, reason, anns });
+  }
+
+  rawHighlightGroups.sort((a, b) => a.page - b.page || String(a.anns[0]?.id || '').localeCompare(String(b.anns[0]?.id || '')));
+  const highlightGroups = rawHighlightGroups.map((g, idx) => ({
+    id: `dup-hl-${g.page}-${idx + 1}`,
+    page: g.page,
+    reason: g.reason,
+    anns: g.anns,
+  }));
+
+  // Part B: Intra-highlight duplicate notes (>= 80% normalized similarity)
+  const noteGroups = [];
+  for (let ai = 0; ai < list.length; ai++) {
+    const ann = list[ai];
+    const notes = Array.isArray(ann.notes) ? ann.notes.filter(Boolean) : [];
+    if (notes.length < 2) continue;
+
+    const plains = notes.map(nt => _htmlToPlainForSimilarity(nt.note_html || ''));
+    const np = Array.from({ length: notes.length }, (_, k) => k);
+    const nFind = (x) => {
+      while (np[x] !== x) {
+        np[x] = np[np[x]];
+        x = np[x];
+      }
+      return x;
+    };
+    const nUnion = (a, b) => {
+      const ra = nFind(a);
+      const rb = nFind(b);
+      if (ra !== rb) np[rb] = ra;
+    };
+
+    for (let i = 0; i < notes.length; i++) {
+      if (!plains[i]) continue;
+      for (let j = i + 1; j < notes.length; j++) {
+        if (!plains[j]) continue;
+        if (_textSimilarityFast(plains[i], plains[j]) >= 0.8) {
+          nUnion(i, j);
+        }
+      }
+    }
+
+    const groupsMap = new Map();
+    for (let i = 0; i < notes.length; i++) {
+      const r = nFind(i);
+      if (!groupsMap.has(r)) groupsMap.set(r, []);
+      groupsMap.get(r).push(notes[i]);
+    }
+
+    let gIdx = 0;
+    for (const grpNotes of groupsMap.values()) {
+      if (grpNotes.length < 2) continue;
+      gIdx++;
+      noteGroups.push({
+        id: `dup-note-${ann.id || ai}-${gIdx}`,
+        annId: ann.id || null,
+        page: Number(ann.page) || 1,
+        highlightedText: ann.highlighted_text || '',
+        notes: grpNotes,
+      });
+    }
+  }
+
+  noteGroups.sort((a, b) => a.page - b.page || a.id.localeCompare(b.id));
+  return { highlightGroups, noteGroups };
+}
+
+// ───────────────────────────────────────────────────────────────────────────
+// 8. HIERARCHICAL ANTI-TOC MATCHER, PARAGRAPH ANCHORING & DIAGNOSTICS
+// ───────────────────────────────────────────────────────────────────────────
+
+function _truncateDiagSnippet(str, maxLen = 120) {
+  const clean = String(str || '').replace(/\u00ad/g, '').replace(/\s+/g, ' ').trim();
+  if (clean.length <= maxLen) return clean;
+  return `${clean.slice(0, maxLen - 1).trimEnd()}…`;
+}
+
+function _getStreamDiagnosticsContext(stream, pageFrom, pageTo) {
+  if (!stream || !Array.isArray(stream.pageOrder) || !stream.pageOrder.length) {
+    return {
+      scopePages: [pageFrom || 0, pageTo || 0],
+      hadOcrPages: 0,
+      hasScopeText: false,
+      isScopeRestricted: false,
+    };
+  }
+  const minAvail = stream.pageOrder[0];
+  const maxAvail = stream.pageOrder[stream.pageOrder.length - 1];
+  const from = typeof pageFrom === 'number' && Number.isFinite(pageFrom) ? pageFrom : minAvail;
+  const to = typeof pageTo === 'number' && Number.isFinite(pageTo) ? pageTo : maxAvail;
+
+  let hadOcrPages = 0;
+  let hasScopeText = false;
+  for (const p of stream.pageOrder) {
+    if (p < from || p > to) continue;
+    const info = stream.pages.get(p);
+    if (!info) continue;
+    if (!hasScopeText && info.rawEnd > info.rawStart && stream.rawText.slice(info.rawStart, info.rawEnd).trim().length > 0) {
+      hasScopeText = true;
+    }
+    if (Array.isArray(info.tokens) && info.tokens.some(t => t && t.isOcr)) {
+      hadOcrPages++;
+    }
+  }
+
+  return {
+    scopePages: [from, to],
+    hadOcrPages,
+    hasScopeText,
+    isScopeRestricted: from > minAvail || to < maxAvail,
+  };
+}
+
+function _spanHasOcrOrBreakArtifact(stream, rawStart, rawEnd, queryText) {
+  if (!stream) return false;
+  const rawSlice = stream.rawText.slice(rawStart, rawEnd);
+  if (rawSlice.includes('\u00ad')) return true;
+
+  const end = Math.min(stream.charMap.length, rawEnd);
+  for (let i = Math.max(0, rawStart); i < end; i++) {
+    const cm = stream.charMap[i];
+    if (!cm) continue;
+    const pg = stream.pages.get(cm.pageNum);
+    const tok = pg?.tokens?.[cm.tokenIdx];
+    if (tok?.isOcr) return true;
+  }
+
+  // Check if OCR/PDF split a word across a whitespace break (e.g. "obli gation" vs "obligation")
+  const qWords = _normalizeStringForAlnum(queryText || '').split(' ').filter(Boolean);
+  const mWords = _normalizeStringForAlnum(rawSlice).split(' ').filter(Boolean);
+  if (qWords.length > 0 && mWords.length > 1) {
+    const qSet = new Set(qWords);
+    for (let k = 0; k < mWords.length - 1; k++) {
+      const joined = mWords[k] + mWords[k + 1];
+      if (joined.length >= 5 && qSet.has(joined) && !qSet.has(mWords[k])) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function _findClosestPartialMatchInRange(stream, queryText, rawMin, rawMax) {
+  const qAlnum = _normalizeStringForAlnum(queryText || '');
+  if (!qAlnum || !stream?.alnumWords?.length) return null;
+  const qWords = qAlnum.split(' ').filter(Boolean);
+  const M = qWords.length;
+  if (!M) return null;
+
+  const allWords = stream.alnumWords;
+  let wLo = 0;
+  let wHi = allWords.length;
+  while (wLo < wHi) {
+    const mid = (wLo + wHi) >>> 1;
+    if (allWords[mid].rawStart < rawMin) wLo = mid + 1;
+    else wHi = mid;
+  }
+  const winWords = [];
+  for (let i = wLo; i < allWords.length; i++) {
+    if (allWords[i].rawEnd > rawMax) break;
+    winWords.push(allWords[i]);
+  }
+  if (!winWords.length) return null;
+
+  const qSet = new Set(qWords);
+  const qPrefixes = new Set(qWords.filter(w => w.length >= 3).map(w => w.slice(0, 3)));
+  const candidateStarts = [];
+  const seenStarts = new Set();
+
+  for (let wi = 0; wi < winWords.length && candidateStarts.length < 160; wi++) {
+    const w = winWords[wi].word;
+    if (qSet.has(w) || (w.length >= 3 && qPrefixes.has(w.slice(0, 3)))) {
+      for (let off = 0; off <= Math.min(M, 2); off++) {
+        const s = wi - off;
+        if (s >= 0 && !seenStarts.has(s)) {
+          seenStarts.add(s);
+          candidateStarts.push(s);
+          if (candidateStarts.length >= 160) break;
+        }
+      }
+    }
+  }
+
+  if (!candidateStarts.length) return null;
+
+  let best = null;
+  const minL = Math.max(1, M - 2);
+  const maxL = Math.min(winWords.length, M + 2);
+
+  for (const sIdx of candidateStarts) {
+    for (let L = minL; L <= maxL; L++) {
+      const eIdx = sIdx + L;
+      if (eIdx > winWords.length) continue;
+
+      const candWords = [];
+      for (let k = sIdx; k < eIdx; k++) candWords.push(winWords[k].word);
+      const candStr = candWords.join(' ');
+
+      const charSim = _textSimilarityFast(qAlnum, candStr);
+      let matchedTokens = 0;
+      for (let qi = 0; qi < M; qi++) {
+        const qw = qWords[qi];
+        for (let ci = 0; ci < candWords.length; ci++) {
+          if (qw === candWords[ci] || (Math.abs(qw.length - candWords[ci].length) <= 2 && _stringSimilarity(qw, candWords[ci]) >= 0.75)) {
+            matchedTokens++;
+            break;
+          }
+        }
+      }
+      const score = Math.round((0.6 * charSim + 0.4 * (matchedTokens / M)) * 1000) / 1000;
+      if (!best || score > best.score) {
+        const rawStart = winWords[sIdx].rawStart;
+        const rawEnd = winWords[eIdx - 1].rawEnd;
+        best = {
+          rawStart,
+          rawEnd,
+          score,
+          page: _getPageAtRawPos(stream, rawStart),
+          snippet: _truncateDiagSnippet(stream.rawText.slice(rawStart, rawEnd), 120),
         };
       }
     }
   }
 
-  return { isDuplicate: false, existingAnnId: null, duplicateAction: 'create' };
+  return best;
 }
 
-// ───────────────────────────────────────────────────────────────────────────
-// 8. HIERARCHICAL ANTI-TOC MATCHER & SINGLE-TARGET REMATCH
-// ───────────────────────────────────────────────────────────────────────────
+function _buildMatchedDiagnostic(stream, hit, geo, queryText, diagCtx) {
+  const snippet = _truncateDiagSnippet(stream.rawText.slice(hit.rawStart, hit.rawEnd), 120);
+  const score = Math.round((hit.confidence || 0) * 1000) / 1000;
+  if (hit.status === 'exact') {
+    return {
+      code: 'EXACT',
+      reason: `Exact match on p. ${geo.page}.`,
+      closestPage: geo.page,
+      closestScore: score,
+      closestSnippet: snippet,
+      scopePages: diagCtx.scopePages,
+      hadOcrPages: diagCtx.hadOcrPages,
+    };
+  }
+  const pct = Math.round(score * 100);
+  const isOcrBreak = _spanHasOcrOrBreakArtifact(stream, hit.rawStart, hit.rawEnd, queryText);
+  if (isOcrBreak) {
+    return {
+      code: 'FUZZY_OCR_BREAK',
+      reason: `Fuzzy match (${pct}%) on p. ${geo.page} due to OCR or line-break text artifacts.`,
+      closestPage: geo.page,
+      closestScore: score,
+      closestSnippet: snippet,
+      scopePages: diagCtx.scopePages,
+      hadOcrPages: diagCtx.hadOcrPages,
+    };
+  }
+  return {
+    code: 'FUZZY_TOKEN_DIFF',
+    reason: `Fuzzy match (${pct}%) on p. ${geo.page} with minor wording or punctuation differences from PDF text.`,
+    closestPage: geo.page,
+    closestScore: score,
+    closestSnippet: snippet,
+    scopePages: diagCtx.scopePages,
+    hadOcrPages: diagCtx.hadOcrPages,
+  };
+}
+
+function _buildUnmatchedDiagnostic({
+  stream,
+  diagCtx,
+  kind,
+  label,
+  targetText,
+  parentHeaderFound,
+  parentHeaderPage,
+  parentHeaderLabel,
+  parentRejectedToc,
+  windowStart,
+  windowEnd,
+  scopeRawStart,
+  scopeRawEnd,
+  headerCandidates,
+  paragraphKey,
+}) {
+  const [pFrom, pTo] = diagCtx.scopePages;
+  const scopeLabel = pFrom && pTo ? `pp. ${pFrom}–${pTo}` : 'the selected pages';
+  const shortTarget = _truncateDiagSnippet(targetText || label || '', 65);
+
+  if (!stream || !stream.rawText || !diagCtx.hasScopeText) {
+    return {
+      code: 'NO_TEXT_LAYER',
+      reason: `No extractable text layer found in ${scopeLabel}. Run OCR on this PDF first.`,
+      closestPage: null,
+      closestScore: 0,
+      closestSnippet: '',
+      scopePages: diagCtx.scopePages,
+      hadOcrPages: diagCtx.hadOcrPages,
+    };
+  }
+
+  // Check NOT_IN_PAGE_SCOPE when user restricted pages and non-TOC target exists elsewhere in stream
+  if (diagCtx.isScopeRestricted) {
+    let outsideHit = null;
+    const queries = kind === 'header' && Array.isArray(headerCandidates) && headerCandidates.length
+      ? headerCandidates
+      : [targetText].filter(Boolean);
+    const isNonTocHit = (h) => {
+      if (!h) return false;
+      if (kind !== 'header') return true;
+      const near = stream.rawText.slice(h.rawStart, Math.min(stream.rawText.length, h.rawEnd + 140));
+      return !/(?:\.\s*){4,}|…{2,}/.test(near);
+    };
+    for (const q of queries) {
+      if (scopeRawStart > 0) {
+        const cand = _matchFourStages(stream, q, 0, scopeRawStart);
+        if (isNonTocHit(cand)) outsideHit = cand;
+      }
+      if (!outsideHit && scopeRawEnd < stream.rawText.length) {
+        const cand = _matchFourStages(stream, q, scopeRawEnd, stream.rawText.length);
+        if (isNonTocHit(cand)) outsideHit = cand;
+      }
+      if (outsideHit) break;
+    }
+    if (outsideHit) {
+      const foundPage = _getPageAtRawPos(stream, outsideHit.rawStart);
+      const outSnippet = _truncateDiagSnippet(stream.rawText.slice(outsideHit.rawStart, outsideHit.rawEnd), 120);
+      return {
+        code: 'NOT_IN_PAGE_SCOPE',
+        reason: `Found "${label || shortTarget}" on p. ${foundPage}, which is outside the selected page scope (${scopeLabel}).`,
+        closestPage: foundPage,
+        closestScore: Math.round((outsideHit.confidence || 0) * 1000) / 1000,
+        closestSnippet: outSnippet,
+        scopePages: diagCtx.scopePages,
+        hadOcrPages: diagCtx.hadOcrPages,
+      };
+    }
+  }
+
+  // Check REJECTED_TOC_ONLY for headers (or paragraphs whose parent header only existed in TOC)
+  if (parentRejectedToc) {
+    const tocPage = _getPageAtRawPos(stream, parentRejectedToc.rawStart);
+    const tocSnippet = _truncateDiagSnippet(
+      stream.rawText.slice(parentRejectedToc.rawStart, Math.min(stream.rawText.length, parentRejectedToc.rawEnd + 80)),
+      120
+    );
+    return {
+      code: 'REJECTED_TOC_ONLY',
+      reason: `Only found "${parentHeaderLabel || label}" in a Table of Contents entry on p. ${tocPage}; no codal body text matched in ${scopeLabel}.`,
+      closestPage: tocPage,
+      closestScore: 0,
+      closestSnippet: tocSnippet,
+      scopePages: diagCtx.scopePages,
+      hadOcrPages: diagCtx.hadOcrPages,
+    };
+  }
+
+  // Check HEADER_FOUND_PHRASE_MISSING for phrase or paragraph whose parent header WAS anchored
+  if ((kind === 'phrase' || kind === 'paragraph') && parentHeaderFound) {
+    const partial = _findClosestPartialMatchInRange(stream, targetText, windowStart, windowEnd);
+    const pct = partial ? Math.round(partial.score * 100) : 0;
+    const hdrName = parentHeaderLabel || 'parent provision';
+    const pgPart = parentHeaderPage ? ` on p. ${parentHeaderPage}` : '';
+    const reason = kind === 'paragraph'
+      ? `Found ${hdrName}${pgPart}, but paragraph (${paragraphKey || '?'}) was not found inside ${hdrName}${partial && pct >= 20 ? ` (closest text reached ${pct}% similarity)` : ''}.`
+      : (partial && pct >= 15
+        ? `Found ${hdrName}${pgPart}, but target phrase "${shortTarget}" only reached ${pct}% similarity inside ${hdrName}.`
+        : `Found ${hdrName}${pgPart}, but target phrase "${shortTarget}" was not found inside ${hdrName}.`);
+    return {
+      code: 'HEADER_FOUND_PHRASE_MISSING',
+      reason,
+      closestPage: partial?.page ?? parentHeaderPage ?? null,
+      closestScore: partial?.score ?? 0,
+      closestSnippet: partial?.snippet ?? '',
+      scopePages: diagCtx.scopePages,
+      hadOcrPages: diagCtx.hadOcrPages,
+    };
+  }
+
+  // Default: PROVISION_NOT_FOUND
+  const partial = _findClosestPartialMatchInRange(stream, targetText || label, scopeRawStart, scopeRawEnd);
+  const pct = partial ? Math.round(partial.score * 100) : 0;
+  const closestNote = partial && pct >= 25 && partial.page
+    ? ` (closest text on p. ${partial.page} at ${pct}% similarity)`
+    : '';
+  return {
+    code: 'PROVISION_NOT_FOUND',
+    reason: `Provision "${label || shortTarget}" was not found in ${scopeLabel}${closestNote}.`,
+    closestPage: partial?.page ?? null,
+    closestScore: partial?.score ?? 0,
+    closestSnippet: partial?.snippet ?? '',
+    scopePages: diagCtx.scopePages,
+    hadOcrPages: diagCtx.hadOcrPages,
+  };
+}
+
+export function formatDiagnosticDebugText(items, context = {}) {
+  const list = Array.isArray(items) ? items.filter(Boolean) : (items ? [items] : []);
+  const lines = ['Auto-Annotate Match Diagnostics'];
+  if (context?.pdfName) lines.push(`PDF: ${context.pdfName}`);
+  if (context?.sourceFolderName) lines.push(`Source Folder: ${context.sourceFolderName}`);
+  if (context?.pageScope) {
+    lines.push(`Page Scope: ${context.pageScope}`);
+  } else if (list[0]?.diagnostic?.scopePages?.length === 2) {
+    lines.push(`Page Scope: pp. ${list[0].diagnostic.scopePages[0]}-${list[0].diagnostic.scopePages[1]}`);
+  }
+  lines.push(`Items: ${list.length}`);
+  lines.push('');
+
+  for (let i = 0; i < list.length; i++) {
+    const it = list[i];
+    const d = it.diagnostic || {};
+    const statusStr = String(it.status || 'unknown').toUpperCase();
+    const codeStr = d.code || statusStr;
+    const pageStr = it.page ? `p. ${it.page}` : 'unmatched';
+    const pctStr = typeof it.confidence === 'number' && it.confidence > 0
+      ? ` (${Math.round(it.confidence * 100)}%)`
+      : '';
+    lines.push(`${i + 1}. [${codeStr}] ${it.label || it.key || 'Item'} (${it.kind || 'item'}) - ${pageStr}${pctStr}`);
+    if (it.targetText) {
+      lines.push(`   Target: ${_truncateDiagSnippet(it.targetText, 160)}`);
+    }
+    if (it.matchedText) {
+      lines.push(`   Matched: ${_truncateDiagSnippet(it.matchedText, 160)}`);
+    }
+    if (d.reason) {
+      lines.push(`   Reason: ${d.reason}`);
+    }
+    if (d.closestPage || d.closestSnippet) {
+      const cPct = typeof d.closestScore === 'number' ? `${Math.round(d.closestScore * 100)}%` : '0%';
+      lines.push(`   Closest: p. ${d.closestPage ?? '?'} (${cPct}) ${d.closestSnippet ? `"${d.closestSnippet}"` : ''}`.trimEnd());
+    }
+    if (Array.isArray(d.scopePages) && d.scopePages.length === 2) {
+      lines.push(`   Scope: pp. ${d.scopePages[0]}-${d.scopePages[1]} | OCR pages: ${d.hadOcrPages || 0}`);
+    }
+  }
+
+  return lines.join('\n').trim();
+}
+
+function _findNextProvisionBoundary(stream, fromRawPos, maxRawEnd) {
+  const capEnd = Math.min(maxRawEnd, fromRawPos + 12000);
+  if (capEnd <= fromRawPos) return fromRawPos;
+  const slice = stream.rawText.slice(fromRawPos, capEnd);
+  // Look for a subsequent provision header starting on a new line
+  const nextProvRe = /\n[ \t]*(?:Art\.?|Article|Sec\.?|Section|Rule)\s+\d+[A-Za-z\-]*\s*[\.\—\–\-]/i;
+  const m = nextProvRe.exec(slice);
+  if (m && m.index > 10) {
+    return fromRawPos + m.index;
+  }
+  return capEnd;
+}
+
+function _findParagraphSpanInWindow(stream, winStart, winEnd, paragraphKey) {
+  if (!stream || !paragraphKey || winEnd <= winStart) return null;
+  const winRaw = stream.rawText.slice(winStart, winEnd);
+  const escKey = _escapeRegexChars(paragraphKey);
+
+  const patterns = [
+    new RegExp(`(?:^|[\\n:;])[ \\t]*(\\(\\s*${escKey}\\s*\\)\\s+)`, 'i'),
+    new RegExp(`(?:^|[\\s:;])(\\(\\s*${escKey}\\s*\\)\\s+)`, 'i'),
+    new RegExp(`(?:^|\\n)[ \\t]*((?:${escKey}[\\.\\)]|\\[${escKey}\\])\\s+)`, 'i'),
+  ];
+
+  let relStart = -1;
+  let markerLen = 0;
+  for (const re of patterns) {
+    const m = re.exec(winRaw);
+    if (m && m[1]) {
+      relStart = m.index + m[0].indexOf(m[1]);
+      markerLen = m[1].length;
+      break;
+    }
+  }
+  if (relStart < 0) return null;
+
+  const afterMarker = winRaw.slice(relStart + markerLen, Math.min(winRaw.length, relStart + 900));
+  const nextStopRe = /\n[ \t]*(?:\(\s*(?:\d{1,2}[A-Za-z]?|[A-Za-z])\s*\)|(?:\d{1,2}|[A-Za-z])[\.\)]\s+|(?:Art\.?|Article|Sec\.?|Section|Rule)\s+\d+)|\n[ \t]*\n/i;
+  const stopMatch = nextStopRe.exec(afterMarker);
+  let relEnd = stopMatch
+    ? relStart + markerLen + stopMatch.index
+    : Math.min(winRaw.length, relStart + markerLen + afterMarker.length);
+
+  while (relEnd > relStart && /\s/.test(winRaw[relEnd - 1])) {
+    relEnd--;
+  }
+  if (relEnd <= relStart) return null;
+
+  return {
+    rawStart: winStart + relStart,
+    rawEnd: winStart + relEnd,
+    confidence: 0.98,
+    status: 'exact',
+  };
+}
 
 function _findRuleAnchorPositions(parsed, stream, scopeRawStart, scopeRawEnd) {
   if (!parsed?.ruleHeading) return { ruleKey: null, positions: [] };
@@ -2497,6 +3793,11 @@ function _scoreHeaderCandidate(cand, section, stream, ctx) {
   }
   for (let pi = 0; pi < Math.min(2, (section.phrases || []).length); pi++) {
     refParts.push(section.phrases[pi].targetText);
+  }
+  for (let pri = 0; pri < Math.min(2, (section.paragraphs || []).length); pri++) {
+    if (section.paragraphs[pri].targetText && section.paragraphs[pri].targetText.length > 6) {
+      refParts.push(section.paragraphs[pri].targetText);
+    }
   }
   const refAlnum = _normalizeStringForAlnum(refParts.join(' '));
   const refWords = Array.from(new Set(refAlnum.split(' ').filter(w => w.length >= 3)));
@@ -2619,7 +3920,7 @@ function _collectHeaderCandidatesInStream(section, stream, scopeRawStart, scopeR
 
   for (let ci = 0; ci < candidates.length; ci++) {
     const candStr = candidates[ci];
-    const isNumberOnly = /^(?:Sec\.?|Section|Art\.?|Article|Par\.?|Paragraph)\s+\d+[A-Za-z\-]*\.?$/i.test(candStr.trim());
+    const isNumberOnly = /^(?:Sec\.?|Section|Art\.?|Article|Par\.?|Paragraph|Rule)\s+\d+[A-Za-z\-]*\.?$/i.test(candStr.trim());
 
     const normQ = _normalizeStringForNorm(candStr);
     const normHits = _findAllNormMatchesInRange(stream, normQ, scopeRawStart, scopeRawEnd);
@@ -2643,6 +3944,56 @@ function _collectHeaderCandidatesInStream(section, stream, scopeRawStart, scopeR
   return collected;
 }
 
+function _locateProvisionWindow(parentProvision, stream, scopeRawStart, scopeRawEnd, ctx, cacheMap) {
+  if (!parentProvision || !parentProvision.num) {
+    return { hit: null, rejectedToc: null, windowStart: scopeRawStart, windowEnd: scopeRawEnd, headerCandidates: [] };
+  }
+  const cacheKey = `${parentProvision.kind}:${String(parentProvision.num).toLowerCase()}`;
+  if (cacheMap && cacheMap.has(cacheKey)) {
+    return cacheMap.get(cacheKey);
+  }
+
+  const shortLabel = _formatProvisionShortLabel(parentProvision.kind, parentProvision.num);
+  const synthSec = {
+    sectionHeading: `${shortLabel}.`,
+    sectionNumber: { kind: parentProvision.kind, num: parentProvision.num, rawLabel: shortLabel },
+    sectionTitle: '',
+    codalQuote: '',
+    phrases: [],
+    paragraphs: [],
+    headerAnchorCandidates: [],
+  };
+  synthSec.headerAnchorCandidates = _buildHeaderAnchorCandidates(synthSec, '');
+
+  const candidates = _collectHeaderCandidatesInStream(synthSec, stream, scopeRawStart, scopeRawEnd);
+  let bestCand = null;
+  let bestEval = null;
+  for (const cand of candidates) {
+    const ev = _scoreHeaderCandidate(cand, synthSec, stream, ctx);
+    if (!bestEval || ev.totalScore > bestEval.totalScore) {
+      bestCand = cand;
+      bestEval = ev;
+    }
+  }
+
+  let rejectedToc = null;
+  if (bestCand && bestEval && bestEval.tocPenalty <= -50 && bestEval.bodyScore < 20) {
+    rejectedToc = bestCand;
+    bestCand = null;
+  }
+
+  const result = {
+    hit: bestCand,
+    rejectedToc,
+    windowStart: bestCand ? bestCand.rawEnd : scopeRawStart,
+    windowEnd: bestCand ? _findNextProvisionBoundary(stream, bestCand.rawEnd, scopeRawEnd) : scopeRawEnd,
+    headerCandidates: synthSec.headerAnchorCandidates,
+    label: shortLabel,
+  };
+  if (cacheMap) cacheMap.set(cacheKey, result);
+  return result;
+}
+
 export function matchCodalSectionsToPdf(parsed, stream, opts = {}) {
   const sectionsInput = Array.isArray(parsed?.sections) ? parsed.sections : [];
   const existingAnnotations = Array.isArray(opts?.existingAnnotations) ? opts.existingAnnotations : [];
@@ -2650,15 +4001,54 @@ export function matchCodalSectionsToPdf(parsed, stream, opts = {}) {
     ? opts.measureTextRatio
     : createCanvasTextRatioMeasurer();
   const combineNotes = Boolean(opts?.combineOverviewAndPermutations);
+  const sourceFolderId = opts?.sourceFolderId ? String(opts.sourceFolderId) : '';
+  const diagCtx = _getStreamDiagnosticsContext(stream, opts.pageFrom, opts.pageTo);
 
   if (!stream || !stream.rawText) {
-    const emptySections = sectionsInput.map((sec, sIdx) => ({
-      section: sec,
-      headerMatch: {
-        key: `${sec.id || `sec-${sIdx}`}:header`,
-        kind: 'header',
-        label: sec.sectionNumber?.rawLabel || 'Section Header',
-        targetText: sec.headerAnchorCandidates?.[0] || sec.sectionHeading || '',
+    const noTextDiag = (label, targetText) => ({
+      code: 'NO_TEXT_LAYER',
+      reason: `No extractable text layer found for "${label || _truncateDiagSnippet(targetText, 50)}". Run OCR on this PDF first.`,
+      closestPage: null,
+      closestScore: 0,
+      closestSnippet: '',
+      scopePages: diagCtx.scopePages,
+      hadOcrPages: diagCtx.hadOcrPages,
+    });
+
+    const emptySections = sectionsInput.map((sec, sIdx) => {
+      const secId = sec.id || `sec-${sIdx}`;
+      const omitHeader = Boolean(sec.omitEmptyHeader);
+      const headerLabel = sec.sectionNumber?.rawLabel || 'Section Header';
+      const headerTarget = sec.headerAnchorCandidates?.[0] || sec.sectionHeading || '';
+      const headerMatch = omitHeader
+        ? null
+        : {
+            key: `${secId}:header`,
+            kind: 'header',
+            label: headerLabel,
+            targetText: headerTarget,
+            matchedText: '',
+            status: 'unmatched',
+            confidence: 0,
+            page: null,
+            pages: [],
+            rects: [],
+            isDuplicate: false,
+            existingAnnId: null,
+            duplicateReason: null,
+            duplicateAction: 'create',
+            sameFolderNoteCount: 0,
+            notesHtml: buildSectionNotePayloads(sec, { combineOverviewAndPermutations: combineNotes }),
+            diagnostic: noTextDiag(headerLabel, headerTarget),
+          };
+
+      const paragraphMatches = (sec.paragraphs || []).map(par => ({
+        key: `${secId}:par-${par.index}`,
+        kind: 'paragraph',
+        label: par.label || `Par. (${par.paragraphKey})`,
+        parentProvision: par.parentProvision || null,
+        paragraphKey: par.paragraphKey,
+        targetText: par.targetText || `(${par.paragraphKey})`,
         matchedText: '',
         status: 'unmatched',
         confidence: 0,
@@ -2667,11 +4057,15 @@ export function matchCodalSectionsToPdf(parsed, stream, opts = {}) {
         rects: [],
         isDuplicate: false,
         existingAnnId: null,
+        duplicateReason: null,
         duplicateAction: 'create',
-        notesHtml: buildSectionNotePayloads(sec, { combineOverviewAndPermutations: combineNotes }),
-      },
-      phraseMatches: (sec.phrases || []).map(ph => ({
-        key: `${sec.id || `sec-${sIdx}`}:phrase-${ph.index}`,
+        sameFolderNoteCount: 0,
+        notesHtml: par.commentaryMarkdown ? [renderCodalMarkdownToHtml(par.commentaryMarkdown)] : [],
+        diagnostic: noTextDiag(par.label, par.targetText),
+      }));
+
+      const phraseMatches = (sec.phrases || []).map(ph => ({
+        key: `${secId}:phrase-${ph.index}`,
         kind: 'phrase',
         label: `Phrase ${ph.index}`,
         targetText: ph.targetText,
@@ -2683,13 +4077,20 @@ export function matchCodalSectionsToPdf(parsed, stream, opts = {}) {
         rects: [],
         isDuplicate: false,
         existingAnnId: null,
+        duplicateReason: null,
         duplicateAction: 'create',
+        sameFolderNoteCount: 0,
         notesHtml: ph.commentaryMarkdown ? [renderCodalMarkdownToHtml(ph.commentaryMarkdown)] : [],
-      })),
-    }));
+        diagnostic: noTextDiag(`Phrase ${ph.index}`, ph.targetText),
+      }));
+
+      return { section: sec, headerMatch, paragraphMatches, phraseMatches };
+    });
+
     let total = 0;
     for (const s of emptySections) {
-      if (s.section.headerAnchorCandidates?.length || s.section.sectionHeading) total++;
+      if (s.headerMatch && (s.section.headerAnchorCandidates?.length || s.section.sectionHeading)) total++;
+      total += s.paragraphMatches.length;
       total += s.phraseMatches.length;
     }
     return {
@@ -2703,6 +4104,7 @@ export function matchCodalSectionsToPdf(parsed, stream, opts = {}) {
 
   // Pass 1: Anchor every section header using Anti-TOC Guard
   const headerRawMatches = [];
+  const headerRejectedTocs = [];
   let prevSectionRawEnd = -1;
 
   for (let sIdx = 0; sIdx < sectionsInput.length; sIdx++) {
@@ -2710,6 +4112,7 @@ export function matchCodalSectionsToPdf(parsed, stream, opts = {}) {
     const hasHeader = Boolean(sec.headerAnchorCandidates && sec.headerAnchorCandidates.length > 0);
     if (!hasHeader) {
       headerRawMatches.push(null);
+      headerRejectedTocs.push(null);
       continue;
     }
 
@@ -2730,20 +4133,28 @@ export function matchCodalSectionsToPdf(parsed, stream, opts = {}) {
     }
 
     // Reject pure TOC hits when body text was expected
-    const expectsBody = Boolean((sec.codalQuote && sec.codalQuote.length > 20) || (sec.phrases && sec.phrases.length > 0));
-    if (bestCand && bestEval && bestEval.tocPenalty <= -50 && bestEval.bodyScore < 5 && expectsBody) {
+    let rejectedToc = null;
+    const expectsBody = Boolean(
+      (sec.codalQuote && sec.codalQuote.length > 20) ||
+      (sec.phrases && sec.phrases.length > 0) ||
+      (sec.paragraphs && sec.paragraphs.length > 0)
+    );
+    if (bestCand && bestEval && bestEval.tocPenalty <= -50 && bestEval.bodyScore < 20 && expectsBody) {
+      rejectedToc = bestCand;
       bestCand = null;
     }
 
     headerRawMatches.push(bestCand);
+    headerRejectedTocs.push(rejectedToc);
     if (bestCand) {
       prevSectionRawEnd = bestCand.rawEnd;
     }
   }
 
-  // Pass 2: Build section windows and match all phrases inside each section window
+  // Pass 2: Build section windows and match headers, paragraphs, and phrases
   const resultSections = [];
   const stats = { total: 0, matched: 0, fuzzy: 0, duplicate: 0, unmatched: 0 };
+  const provisionWindowCache = new Map();
 
   const countItem = (item) => {
     stats.total++;
@@ -2760,7 +4171,9 @@ export function matchCodalSectionsToPdf(parsed, stream, opts = {}) {
     const sec = sectionsInput[sIdx];
     const secId = sec.id || `sec-${sIdx}`;
     const hdrHit = headerRawMatches[sIdx];
-    const hasHeader = Boolean((sec.headerAnchorCandidates && sec.headerAnchorCandidates.length > 0) || sec.sectionHeading);
+    const hdrRejectedToc = headerRejectedTocs[sIdx];
+    const omitHeader = Boolean(sec.omitEmptyHeader);
+    const hasHeader = !omitHeader && Boolean((sec.headerAnchorCandidates && sec.headerAnchorCandidates.length > 0) || sec.sectionHeading);
 
     // Determine sectionWindow = [headerMatch.rawEnd, nextSectionStartOrCap] (capped at +12,000 chars)
     let windowStart = scopeRawStart;
@@ -2778,54 +4191,258 @@ export function matchCodalSectionsToPdf(parsed, stream, opts = {}) {
       windowEnd = Math.max(windowStart, nextStart);
     }
 
-    // Build headerMatch item
+    const hdrPage = hdrHit ? _getPageAtRawPos(stream, hdrHit.rawStart) : null;
+    const hdrLabel = sec.sectionNumber?.rawLabel || sec.sectionHeading || 'Section Header';
+
+    // Build headerMatch item (null when section explicitly omits an empty header)
     const headerNotesHtml = buildSectionNotePayloads(sec, { combineOverviewAndPermutations: combineNotes });
-    let headerMatch;
-    if (hdrHit) {
-      const geo = _buildRectsForRawSpan(stream, hdrHit.rawStart, hdrHit.rawEnd, measureTextRatio);
-      const matchedText = _cleanMatchedSnippet(stream.rawText, hdrHit.rawStart, hdrHit.rawEnd);
-      const dup = _detectDuplicate(geo.rects, geo.pages, matchedText, existingAnnotations);
-      headerMatch = {
-        key: `${secId}:header`,
-        kind: 'header',
-        label: sec.sectionNumber?.rawLabel || 'Section Header',
-        targetText: sec.headerAnchorCandidates?.[0] || sec.sectionHeading || '',
-        matchedText,
-        status: geo.rects.length ? hdrHit.status : 'unmatched',
-        confidence: geo.rects.length ? hdrHit.confidence : 0,
-        page: geo.page,
-        pages: geo.pages,
-        rects: geo.rects,
-        isDuplicate: dup.isDuplicate,
-        existingAnnId: dup.existingAnnId,
-        duplicateAction: dup.duplicateAction,
-        windowStart,
-        windowEnd,
-        notesHtml: headerNotesHtml,
-      };
-    } else {
-      headerMatch = {
-        key: `${secId}:header`,
-        kind: 'header',
-        label: sec.sectionNumber?.rawLabel || 'Section Header',
-        targetText: sec.headerAnchorCandidates?.[0] || sec.sectionHeading || '',
-        matchedText: '',
-        status: 'unmatched',
-        confidence: 0,
-        page: null,
-        pages: [],
-        rects: [],
-        isDuplicate: false,
-        existingAnnId: null,
-        duplicateAction: 'create',
-        windowStart,
-        windowEnd,
-        notesHtml: headerNotesHtml,
-      };
+    let headerMatch = null;
+    if (!omitHeader) {
+      const headerTarget = sec.headerAnchorCandidates?.[0] || sec.sectionHeading || '';
+      if (hdrHit) {
+        const geo = _buildRectsForRawSpan(stream, hdrHit.rawStart, hdrHit.rawEnd, measureTextRatio);
+        const matchedText = _cleanMatchedSnippet(stream.rawText, hdrHit.rawStart, hdrHit.rawEnd);
+        const dup = _detectDuplicate(geo.rects, geo.pages, matchedText, existingAnnotations, {
+          sourceFolderId,
+          incomingNotesHtml: headerNotesHtml,
+        });
+        const status = geo.rects.length ? hdrHit.status : 'unmatched';
+        const diagnostic = status !== 'unmatched'
+          ? _buildMatchedDiagnostic(stream, hdrHit, geo, headerTarget, diagCtx)
+          : _buildUnmatchedDiagnostic({
+              stream,
+              diagCtx,
+              kind: 'header',
+              label: hdrLabel,
+              targetText: headerTarget,
+              parentHeaderFound: false,
+              parentRejectedToc: hdrRejectedToc,
+              scopeRawStart,
+              scopeRawEnd,
+              headerCandidates: sec.headerAnchorCandidates,
+            });
+        headerMatch = {
+          key: `${secId}:header`,
+          kind: 'header',
+          label: sec.sectionNumber?.rawLabel || 'Section Header',
+          targetText: headerTarget,
+          matchedText,
+          status,
+          confidence: geo.rects.length ? hdrHit.confidence : 0,
+          page: geo.page,
+          pages: geo.pages,
+          rects: geo.rects,
+          isDuplicate: dup.isDuplicate,
+          existingAnnId: dup.existingAnnId,
+          duplicateReason: dup.duplicateReason,
+          duplicateAction: dup.duplicateAction,
+          sameFolderNoteCount: dup.sameFolderNoteCount,
+          windowStart,
+          windowEnd,
+          notesHtml: headerNotesHtml,
+          diagnostic,
+        };
+      } else {
+        headerMatch = {
+          key: `${secId}:header`,
+          kind: 'header',
+          label: sec.sectionNumber?.rawLabel || 'Section Header',
+          targetText: headerTarget,
+          matchedText: '',
+          status: 'unmatched',
+          confidence: 0,
+          page: null,
+          pages: [],
+          rects: [],
+          isDuplicate: false,
+          existingAnnId: null,
+          duplicateReason: null,
+          duplicateAction: 'create',
+          sameFolderNoteCount: 0,
+          windowStart,
+          windowEnd,
+          notesHtml: headerNotesHtml,
+          diagnostic: _buildUnmatchedDiagnostic({
+            stream,
+            diagCtx,
+            kind: 'header',
+            label: hdrLabel,
+            targetText: headerTarget,
+            parentHeaderFound: false,
+            parentHeaderLabel: hdrLabel,
+            parentRejectedToc: hdrRejectedToc,
+            scopeRawStart,
+            scopeRawEnd,
+            headerCandidates: sec.headerAnchorCandidates,
+          }),
+        };
+      }
+
+      if (hasHeader) {
+        countItem(headerMatch);
+      }
     }
 
-    if (hasHeader) {
-      countItem(headerMatch);
+    // Match paragraph-targeted subheadings anchored inside their parent provision's PDF text window
+    const paragraphMatches = [];
+    for (const par of sec.paragraphs || []) {
+      const notesHtml = par.commentaryMarkdown ? [renderCodalMarkdownToHtml(par.commentaryMarkdown)] : [];
+      const parProv = par.parentProvision || (sec.sectionNumber && sec.sectionNumber.kind !== 'paragraph'
+        ? { kind: sec.sectionNumber.kind, num: sec.sectionNumber.num }
+        : null);
+
+      const sameAsSecProv = Boolean(
+        parProv &&
+        sec.sectionNumber &&
+        parProv.kind === sec.sectionNumber.kind &&
+        String(parProv.num).toLowerCase() === String(sec.sectionNumber.num).toLowerCase()
+      );
+
+      let parWinStart = windowStart;
+      let parWinEnd = windowEnd;
+      let parentFound = false;
+      let parentPage = hdrPage;
+      let parentLabel = parProv ? _formatProvisionShortLabel(parProv.kind, parProv.num) : hdrLabel;
+      let parentRejectedToc = null;
+      let parentHeaderCandidates = sec.headerAnchorCandidates || [];
+
+      if (sameAsSecProv && hdrHit) {
+        parentFound = true;
+        parWinStart = hdrHit.rawEnd;
+        parWinEnd = Math.min(windowEnd, _findNextProvisionBoundary(stream, hdrHit.rawEnd, windowEnd));
+      } else if (sameAsSecProv && hdrRejectedToc) {
+        parentFound = false;
+        parentRejectedToc = hdrRejectedToc;
+      } else if (parProv) {
+        const located = _locateProvisionWindow(
+          parProv,
+          stream,
+          scopeRawStart,
+          scopeRawEnd,
+          { prevSectionRawEnd: -1, ruleInfo, curPage: opts.curPage },
+          provisionWindowCache
+        );
+        parentFound = Boolean(located.hit);
+        parentPage = located.hit ? _getPageAtRawPos(stream, located.hit.rawStart) : null;
+        parentRejectedToc = located.rejectedToc;
+        parentHeaderCandidates = located.headerCandidates;
+        parWinStart = located.windowStart;
+        parWinEnd = located.windowEnd;
+      } else if (hdrHit) {
+        parentFound = true;
+        parWinStart = hdrHit.rawEnd;
+        parWinEnd = Math.min(windowEnd, _findNextProvisionBoundary(stream, hdrHit.rawEnd, windowEnd));
+      }
+
+      let hit = null;
+      if (parentFound && parWinEnd > parWinStart) {
+        const hasQuotedClause = Boolean(
+          par.targetText &&
+          par.targetText.trim().length > (`(${par.paragraphKey})`.length + 2)
+        );
+        if (hasQuotedClause) {
+          hit = _matchFourStages(stream, par.targetText, parWinStart, parWinEnd);
+        }
+        if (!hit) {
+          hit = _findParagraphSpanInWindow(stream, parWinStart, parWinEnd, par.paragraphKey);
+        }
+      }
+
+      let item;
+      if (hit) {
+        const geo = _buildRectsForRawSpan(stream, hit.rawStart, hit.rawEnd, measureTextRatio);
+        const matchedText = _cleanMatchedSnippet(stream.rawText, hit.rawStart, hit.rawEnd);
+        const dup = _detectDuplicate(geo.rects, geo.pages, matchedText, existingAnnotations, {
+          sourceFolderId,
+          incomingNotesHtml: notesHtml,
+        });
+        const status = geo.rects.length ? hit.status : 'unmatched';
+        const diagnostic = status !== 'unmatched'
+          ? _buildMatchedDiagnostic(stream, hit, geo, par.targetText || matchedText, diagCtx)
+          : _buildUnmatchedDiagnostic({
+              stream,
+              diagCtx,
+              kind: 'paragraph',
+              label: par.label,
+              targetText: par.targetText,
+              parentHeaderFound: parentFound,
+              parentHeaderPage: parentPage,
+              parentHeaderLabel: parentLabel,
+              parentRejectedToc,
+              windowStart: parWinStart,
+              windowEnd: parWinEnd,
+              scopeRawStart,
+              scopeRawEnd,
+              headerCandidates: parentHeaderCandidates,
+              paragraphKey: par.paragraphKey,
+            });
+        item = {
+          key: `${secId}:par-${par.index}`,
+          kind: 'paragraph',
+          label: par.label || `Par. (${par.paragraphKey})`,
+          parentProvision: parProv,
+          paragraphKey: par.paragraphKey,
+          targetText: par.targetText || `(${par.paragraphKey})`,
+          matchedText,
+          status,
+          confidence: geo.rects.length ? hit.confidence : 0,
+          page: geo.page,
+          pages: geo.pages,
+          rects: geo.rects,
+          isDuplicate: dup.isDuplicate,
+          existingAnnId: dup.existingAnnId,
+          duplicateReason: dup.duplicateReason,
+          duplicateAction: dup.duplicateAction,
+          sameFolderNoteCount: dup.sameFolderNoteCount,
+          windowStart: parWinStart,
+          windowEnd: parWinEnd,
+          notesHtml,
+          diagnostic,
+        };
+      } else {
+        item = {
+          key: `${secId}:par-${par.index}`,
+          kind: 'paragraph',
+          label: par.label || `Par. (${par.paragraphKey})`,
+          parentProvision: parProv,
+          paragraphKey: par.paragraphKey,
+          targetText: par.targetText || `(${par.paragraphKey})`,
+          matchedText: '',
+          status: 'unmatched',
+          confidence: 0,
+          page: null,
+          pages: [],
+          rects: [],
+          isDuplicate: false,
+          existingAnnId: null,
+          duplicateReason: null,
+          duplicateAction: 'create',
+          sameFolderNoteCount: 0,
+          windowStart: parWinStart,
+          windowEnd: parWinEnd,
+          notesHtml,
+          diagnostic: _buildUnmatchedDiagnostic({
+            stream,
+            diagCtx,
+            kind: 'paragraph',
+            label: par.label || parentLabel,
+            targetText: parentFound ? (par.targetText || `(${par.paragraphKey})`) : parentLabel,
+            parentHeaderFound: parentFound,
+            parentHeaderPage: parentPage,
+            parentHeaderLabel: parentLabel,
+            parentRejectedToc,
+            windowStart: parWinStart,
+            windowEnd: parWinEnd,
+            scopeRawStart,
+            scopeRawEnd,
+            headerCandidates: parentHeaderCandidates,
+            paragraphKey: par.paragraphKey,
+          }),
+        };
+      }
+
+      paragraphMatches.push(item);
+      countItem(item);
     }
 
     // Match phrases sequentially inside sectionWindow, preferring non-overlapping spans
@@ -2884,24 +4501,48 @@ export function matchCodalSectionsToPdf(parsed, stream, opts = {}) {
       if (hit) {
         const geo = _buildRectsForRawSpan(stream, hit.rawStart, hit.rawEnd, measureTextRatio);
         const matchedText = _cleanMatchedSnippet(stream.rawText, hit.rawStart, hit.rawEnd);
-        const dup = _detectDuplicate(geo.rects, geo.pages, matchedText, existingAnnotations);
+        const dup = _detectDuplicate(geo.rects, geo.pages, matchedText, existingAnnotations, {
+          sourceFolderId,
+          incomingNotesHtml: notesHtml,
+        });
+        const status = geo.rects.length ? hit.status : 'unmatched';
+        const diagnostic = status !== 'unmatched'
+          ? _buildMatchedDiagnostic(stream, hit, geo, ph.targetText, diagCtx)
+          : _buildUnmatchedDiagnostic({
+              stream,
+              diagCtx,
+              kind: 'phrase',
+              label: `Phrase ${ph.index}`,
+              targetText: ph.targetText,
+              parentHeaderFound: Boolean(hdrHit),
+              parentHeaderPage: hdrPage,
+              parentHeaderLabel: hdrLabel,
+              parentRejectedToc: hdrRejectedToc,
+              windowStart,
+              windowEnd,
+              scopeRawStart,
+              scopeRawEnd,
+            });
         item = {
           key: `${secId}:phrase-${ph.index}`,
           kind: 'phrase',
           label: `Phrase ${ph.index}`,
           targetText: ph.targetText,
           matchedText,
-          status: geo.rects.length ? hit.status : 'unmatched',
+          status,
           confidence: geo.rects.length ? hit.confidence : 0,
           page: geo.page,
           pages: geo.pages,
           rects: geo.rects,
           isDuplicate: dup.isDuplicate,
           existingAnnId: dup.existingAnnId,
+          duplicateReason: dup.duplicateReason,
           duplicateAction: dup.duplicateAction,
+          sameFolderNoteCount: dup.sameFolderNoteCount,
           windowStart,
           windowEnd,
           notesHtml,
+          diagnostic,
         };
         matchedSpans.push({ rawStart: hit.rawStart, rawEnd: hit.rawEnd });
         if (hit.rawStart >= cursor - 20 && hit.rawEnd > cursor) {
@@ -2921,10 +4562,27 @@ export function matchCodalSectionsToPdf(parsed, stream, opts = {}) {
           rects: [],
           isDuplicate: false,
           existingAnnId: null,
+          duplicateReason: null,
           duplicateAction: 'create',
+          sameFolderNoteCount: 0,
           windowStart,
           windowEnd,
           notesHtml,
+          diagnostic: _buildUnmatchedDiagnostic({
+            stream,
+            diagCtx,
+            kind: 'phrase',
+            label: `Phrase ${ph.index}`,
+            targetText: ph.targetText,
+            parentHeaderFound: Boolean(hdrHit),
+            parentHeaderPage: hdrPage,
+            parentHeaderLabel: hdrLabel,
+            parentRejectedToc: hdrRejectedToc,
+            windowStart,
+            windowEnd,
+            scopeRawStart,
+            scopeRawEnd,
+          }),
         };
       }
 
@@ -2935,6 +4593,7 @@ export function matchCodalSectionsToPdf(parsed, stream, opts = {}) {
     resultSections.push({
       section: sec,
       headerMatch,
+      paragraphMatches,
       phraseMatches,
     });
   }
@@ -2944,7 +4603,9 @@ export function matchCodalSectionsToPdf(parsed, stream, opts = {}) {
 
 export function rematchSingleTarget(queryText, stream, opts = {}) {
   const cleanQuery = String(queryText || '').trim();
-  const baseUnmatched = {
+  const diagCtx = _getStreamDiagnosticsContext(stream, opts.pageFrom, opts.pageTo);
+
+  const makeUnmatched = (diagnostic) => ({
     targetText: cleanQuery,
     matchedText: '',
     status: 'unmatched',
@@ -2954,11 +4615,24 @@ export function rematchSingleTarget(queryText, stream, opts = {}) {
     rects: [],
     isDuplicate: false,
     existingAnnId: null,
+    duplicateReason: null,
     duplicateAction: 'create',
-  };
+    sameFolderNoteCount: 0,
+    diagnostic,
+  });
 
-  if (!cleanQuery || !stream || !stream.rawText) {
-    return baseUnmatched;
+  if (!cleanQuery || !stream || !stream.rawText || !diagCtx.hasScopeText) {
+    return makeUnmatched({
+      code: 'NO_TEXT_LAYER',
+      reason: !cleanQuery
+        ? 'Target text is empty.'
+        : `No extractable text layer found in pp. ${diagCtx.scopePages[0]}–${diagCtx.scopePages[1]}. Run OCR on this PDF first.`,
+      closestPage: null,
+      closestScore: 0,
+      closestSnippet: '',
+      scopePages: diagCtx.scopePages,
+      hadOcrPages: diagCtx.hadOcrPages,
+    });
   }
 
   const measureTextRatio = typeof opts?.measureTextRatio === 'function'
@@ -2973,12 +4647,31 @@ export function rematchSingleTarget(queryText, stream, opts = {}) {
     typeof opts.windowEnd === 'number' &&
     opts.windowEnd > opts.windowStart;
 
-  if (hasWindow) {
-    const wStart = Math.max(scopeRawStart, opts.windowStart);
-    const wEnd = Math.min(scopeRawEnd, opts.windowEnd);
-    if (wEnd > wStart) {
-      hit = _matchFourStages(stream, cleanQuery, wStart, wEnd, { preferCurPage: opts.curPage });
+  const wStart = hasWindow ? Math.max(scopeRawStart, opts.windowStart) : scopeRawStart;
+  const wEnd = hasWindow ? Math.min(scopeRawEnd, opts.windowEnd) : scopeRawEnd;
+
+  // Paragraph citation fast-path (e.g. `Art. 2208(4)` or `Article 2205[1]`):
+  // resolve directly inside the parent provision window BEFORE fuzzy matching so
+  // `art 2208 4` never fuzzy-matches `art 2208 in` on the header line.
+  if (scopeRawEnd > scopeRawStart) {
+    const cites = parseCitationsInText(cleanQuery).filter(c => c && c.par);
+    if (cites.length === 1 && cites[0].start === 0 && cites[0].end >= cleanQuery.replace(/[.\s]+$/, '').length) {
+      const located = _locateProvisionWindow(
+        { kind: cites[0].kind, num: cites[0].num },
+        stream,
+        scopeRawStart,
+        scopeRawEnd,
+        { prevSectionRawEnd: -1, ruleInfo: null, curPage: opts.curPage },
+        null
+      );
+      if (located.hit) {
+        hit = _findParagraphSpanInWindow(stream, located.windowStart, located.windowEnd, cites[0].par);
+      }
     }
+  }
+
+  if (!hit && hasWindow && wEnd > wStart) {
+    hit = _matchFourStages(stream, cleanQuery, wStart, wEnd, { preferCurPage: opts.curPage });
   }
 
   // Fallback to full scoped stream if not found in section window
@@ -2987,16 +4680,52 @@ export function rematchSingleTarget(queryText, stream, opts = {}) {
   }
 
   if (!hit) {
-    return baseUnmatched;
+    return makeUnmatched(
+      _buildUnmatchedDiagnostic({
+        stream,
+        diagCtx,
+        kind: hasWindow ? (opts.kind || 'phrase') : (opts.kind || 'header'),
+        label: opts.label || cleanQuery,
+        targetText: cleanQuery,
+        parentHeaderFound: Boolean(hasWindow && (opts.windowStart > scopeRawStart || opts.parentHeaderLabel)),
+        parentHeaderPage: hasWindow ? _getPageAtRawPos(stream, wStart) : null,
+        parentHeaderLabel: opts.parentHeaderLabel || '',
+        parentRejectedToc: null,
+        windowStart: wStart,
+        windowEnd: wEnd,
+        scopeRawStart,
+        scopeRawEnd,
+      })
+    );
   }
 
   const geo = _buildRectsForRawSpan(stream, hit.rawStart, hit.rawEnd, measureTextRatio);
   if (!geo.rects.length) {
-    return baseUnmatched;
+    return makeUnmatched(
+      _buildUnmatchedDiagnostic({
+        stream,
+        diagCtx,
+        kind: opts.kind || 'phrase',
+        label: opts.label || cleanQuery,
+        targetText: cleanQuery,
+        parentHeaderFound: Boolean(hasWindow),
+        parentHeaderPage: hasWindow ? _getPageAtRawPos(stream, wStart) : null,
+        parentHeaderLabel: opts.parentHeaderLabel || '',
+        parentRejectedToc: null,
+        windowStart: wStart,
+        windowEnd: wEnd,
+        scopeRawStart,
+        scopeRawEnd,
+      })
+    );
   }
 
   const matchedText = _cleanMatchedSnippet(stream.rawText, hit.rawStart, hit.rawEnd);
-  const dup = _detectDuplicate(geo.rects, geo.pages, matchedText, existingAnnotations);
+  const dup = _detectDuplicate(geo.rects, geo.pages, matchedText, existingAnnotations, {
+    sourceFolderId: opts?.sourceFolderId,
+    incomingNotesPlain: opts?.incomingNotesPlain,
+    incomingNotesHtml: opts?.incomingNotesHtml,
+  });
 
   return {
     targetText: cleanQuery,
@@ -3008,6 +4737,9 @@ export function rematchSingleTarget(queryText, stream, opts = {}) {
     rects: geo.rects,
     isDuplicate: dup.isDuplicate,
     existingAnnId: dup.existingAnnId,
+    duplicateReason: dup.duplicateReason,
     duplicateAction: dup.duplicateAction,
+    sameFolderNoteCount: dup.sameFolderNoteCount,
+    diagnostic: _buildMatchedDiagnostic(stream, hit, geo, cleanQuery, diagCtx),
   };
 }

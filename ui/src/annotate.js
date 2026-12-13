@@ -27,6 +27,7 @@ import {
   parseNoteSourceMeta,
   wrapNoteWithSourceMeta,
   resolveHighlightProvisionKey,
+  canonicalPdfId,
 } from './codal-ref-engine.js';
 
 export {
@@ -39,9 +40,11 @@ function _escHtml(str) {
   return String(str ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
 }
 
-function _notifyAnnotationsChanged() {
+function _notifyAnnotationsChanged(pdfId = null) {
   if (typeof window !== 'undefined') {
-    window.dispatchEvent(new CustomEvent('la:annotations-changed'));
+    window.dispatchEvent(
+      new CustomEvent('la:annotations-changed', pdfId ? { detail: { pdfId } } : undefined),
+    );
   }
 }
 
@@ -91,20 +94,220 @@ export async function createAnnotation(pageNum, rects, text, mode_) {
   }
 }
 
+function _resolveBatchTarget(opts = {}) {
+  const pdfList = Array.isArray(S.pdfs) ? S.pdfs : [];
+  const trueId = canonicalPdfId(opts.targetPdfId || S.curPDF, pdfList);
+  const openId = canonicalPdfId(S.curPDF, pdfList);
+  const isOpen = Boolean(openId && trueId && openId === trueId);
+
+  let annsList;
+  if (isOpen) {
+    if (!Array.isArray(S.annotations)) S.annotations = [];
+    annsList = S.annotations;
+  } else if (Array.isArray(opts.targetAnnotations)) {
+    annsList = opts.targetAnnotations;
+  } else if (trueId) {
+    try {
+      const raw = safeStorageGet('local_anns_' + trueId, '');
+      const parsed = raw ? JSON.parse(raw) : [];
+      annsList = Array.isArray(parsed) ? parsed : [];
+    } catch {
+      annsList = [];
+    }
+  } else {
+    annsList = [];
+  }
+
+  return { trueId, openId, isOpen, annsList };
+}
+
+function _maybeWrapBatchNote(html, opts = {}) {
+  const raw = String(html ?? '');
+  if (!raw) return '';
+  if (!opts.sourceFolderId && !opts.sourceTopic) return raw;
+  if (/^\s*<div\b[^>]*\bdata-note-type\s*=\s*["'](?:case|general)["']/i.test(raw)) {
+    return raw;
+  }
+  return wrapNoteWithSourceMeta(raw, {
+    folderId: opts.sourceFolderId || '',
+    topic: opts.sourceTopic || '',
+    type: 'general',
+  });
+}
+
+function _htmlToNormalizedPlain(html) {
+  let s = String(html ?? '');
+  if (!s) return '';
+  s = s
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'");
+  return s.toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+function _levenshteinBounded(a, b) {
+  if (a === b) return 0;
+  const m = a.length;
+  const n = b.length;
+  if (m === 0) return n;
+  if (n === 0) return m;
+  let prev = new Uint16Array(n + 1);
+  let curr = new Uint16Array(n + 1);
+  for (let j = 0; j <= n; j++) prev[j] = j;
+  for (let i = 1; i <= m; i++) {
+    curr[0] = i;
+    const ca = a.charCodeAt(i - 1);
+    for (let j = 1; j <= n; j++) {
+      const cost = ca === b.charCodeAt(j - 1) ? 0 : 1;
+      const del = prev[j] + 1;
+      const ins = curr[j - 1] + 1;
+      const sub = prev[j - 1] + cost;
+      curr[j] = del < ins ? (del < sub ? del : sub) : (ins < sub ? ins : sub);
+    }
+    const tmp = prev;
+    prev = curr;
+    curr = tmp;
+  }
+  return prev[n];
+}
+
+function _textSimilarity(a, b) {
+  if (!a && !b) return 1;
+  if (!a || !b) return 0;
+  if (a === b) return 1;
+  const maxLen = Math.max(a.length, b.length);
+  const minLen = Math.min(a.length, b.length);
+  if (minLen / maxLen < 0.8) return minLen / maxLen;
+  const sa = a.length > 1500 ? a.slice(0, 1500) : a;
+  const sb = b.length > 1500 ? b.slice(0, 1500) : b;
+  return Math.max(0, 1 - _levenshteinBounded(sa, sb) / Math.max(sa.length, sb.length));
+}
+
+function _cleanupDeletedAnnTags({ annId, trueId, isOpen }) {
+  if (!annId) return;
+  if (isOpen) {
+    onAnnDeleted(annId);
+    return;
+  }
+  if (!trueId) return;
+  try {
+    const raw = safeStorageGet('local_pdf_tags_v1_' + trueId, '');
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (parsed?.annTags && parsed.annTags[annId]) {
+      delete parsed.annTags[annId];
+      parsed.updatedAt = Date.now();
+      safeStorageSet('local_pdf_tags_v1_' + trueId, JSON.stringify(parsed));
+    }
+  } catch {}
+}
+
+function _readStoredAnnTags(trueId, annId) {
+  if (!trueId || !annId) return [];
+  try {
+    const rawTags = safeStorageGet('local_pdf_tags_v1_' + trueId, '');
+    const parsedTags = rawTags ? JSON.parse(rawTags) : null;
+    const list = parsedTags?.annTags?.[annId];
+    return Array.isArray(list) ? list : [];
+  } catch {
+    return [];
+  }
+}
+
+function _collectAnnTagsForTarget({ ann, trueId, isOpen }) {
+  const out = new Set();
+  for (const t of (Array.isArray(ann?.tags) ? ann.tags : [])) {
+    const clean = String(t || '').trim();
+    if (clean) out.add(clean);
+  }
+  if (isOpen) {
+    for (const t of getAnnTags(ann)) {
+      const clean = String(t || '').trim();
+      if (clean) out.add(clean);
+    }
+  } else if (trueId) {
+    for (const t of _readStoredAnnTags(trueId, ann?.id)) {
+      const clean = String(t || '').trim();
+      if (clean) out.add(clean);
+    }
+  }
+  return out;
+}
+
+function _removeAnnFromListInPlace(annsList, annId) {
+  if (!Array.isArray(annsList)) return;
+  const targetId = String(annId);
+  for (let idx = annsList.length - 1; idx >= 0; idx--) {
+    if (String(annsList[idx]?.id) === targetId) {
+      annsList.splice(idx, 1);
+    }
+  }
+}
+
+function _finalizeTargetMutation({ trueId, isOpen, annsList, touchedPageSet, affectedSelAnnIds }) {
+  const touchedPages = Array.from(touchedPageSet || [])
+    .map(Number)
+    .filter(p => Number.isFinite(p) && p > 0)
+    .sort((a, b) => a - b);
+
+  if (isOpen) {
+    invalidateAnnotationPageIndex();
+    if (trueId) {
+      updateAnnBadge(trueId);
+      scheduleDebouncedLocalAnnsSave(trueId, () => S.annotations);
+    }
+    for (const p of touchedPages) {
+      drawPageAnnotations(p);
+    }
+    if (S.selAnn && document.getElementById('ann-panel')?.classList.contains('open')) {
+      if (affectedSelAnnIds?.has(String(S.selAnn.id))) {
+        renderNotes(S.selAnn);
+        renderAnnPanelTagsSection(S.selAnn);
+      }
+      updateAnnPanelNav(S.selAnn);
+    }
+  } else if (trueId) {
+    updateAnnBadge(trueId);
+    safeStorageSet('local_anns_' + trueId, JSON.stringify(annsList), annsList);
+  }
+
+  _notifyAnnotationsChanged(trueId);
+  broadcastAnnotationsChanged(trueId);
+  autosave('saved');
+  return touchedPages;
+}
+
 /**
- * Persist and render a batch of bulk-created highlights and appended notes.
- * Suppresses per-item sync broadcasts and emits one batch update at the end.
+ * Persist and render a batch of bulk-created highlights and appended/replaced notes.
+ * Supports both open and non-open target PDFs; suppresses per-item sync broadcasts
+ * and emits one batch update at the end.
  */
 export async function createAnnotationBatch(entries, opts = {}) {
-  if (!S.curPDF || !Array.isArray(entries) || !entries.length) {
-    return { createdAnnIds: [], appendedNotes: [], touchedPages: [], totalNotesCreated: 0 };
+  const { trueId, isOpen, annsList } = _resolveBatchTarget(opts);
+  if (!trueId || !Array.isArray(entries) || !entries.length) {
+    return {
+      targetPdfId: trueId || '',
+      createdAnnIds: [],
+      appendedNotes: [],
+      replacedNotes: [],
+      itemResults: [],
+      touchedPages: [],
+      totalNotesCreated: 0,
+    };
   }
-  if (!Array.isArray(S.annotations)) S.annotations = [];
 
-  const trueId = S.curPDF.linked_pdf_id || S.curPDF.id;
   const createdAnnIds = [];
   const appendedNotes = [];
+  const replacedNotes = [];
+  const itemResults = [];
   const touchedPageSet = new Set();
+  const affectedSelAnnIds = new Set();
   let totalNotesCreated = 0;
 
   const collectPages = (ann) => {
@@ -112,6 +315,9 @@ export async function createAnnotationBatch(entries, opts = {}) {
       touchedPageSet.add(p);
     }
   };
+
+  let mutated = false;
+  let completed = false;
 
   autosave('saving');
   try {
@@ -122,20 +328,74 @@ export async function createAnnotationBatch(entries, opts = {}) {
         continue;
       }
 
-      const existing = (entry.action === 'append' && entry.existingAnnId)
-        ? S.annotations.find(a => String(a.id) === String(entry.existingAnnId))
+      const requestedAction = entry.action === 'replace'
+        ? 'replace'
+        : (entry.action === 'append' ? 'append' : 'create');
+      const existing = ((requestedAction === 'append' || requestedAction === 'replace') && entry.existingAnnId)
+        ? annsList.find(a => String(a.id) === String(entry.existingAnnId))
         : null;
+      const tagToApply = String(entry.tag || opts.tag || '').trim();
+      const itemCreatedNoteIds = [];
+      const itemDeletedNotes = [];
+      let tagApplied = null;
 
       if (existing) {
         if (!Array.isArray(existing.notes)) existing.notes = [];
-        for (const html of (entry.notes || [])) {
+        if (!existing.pdf_file_id) existing.pdf_file_id = trueId;
+
+        if (requestedAction === 'replace') {
+          const generalNotes = existing.notes.filter(n => getNoteType(n) !== 'case');
+          const srcFolderId = opts.sourceFolderId ? String(opts.sourceFolderId) : '';
+          const hasSameFolderNotes = Boolean(
+            srcFolderId && generalNotes.some(n => parseNoteSourceMeta(n?.note_html).folderId === srcFolderId),
+          );
+          const notesToDelete = hasSameFolderNotes
+            ? generalNotes.filter(n => parseNoteSourceMeta(n?.note_html).folderId === srcFolderId)
+            : generalNotes.filter(n => !parseNoteSourceMeta(n?.note_html).folderId);
+
+          const deleteIdSet = new Set(notesToDelete.map(n => String(n.id)));
+          for (const delNote of notesToDelete) {
+            await dbDelNote(delNote.id);
+            mutated = true;
+            const snapshot = {
+              ...delNote,
+              annId: existing.id,
+              annotation_id: delNote.annotation_id || existing.id,
+            };
+            replacedNotes.push(snapshot);
+            itemDeletedNotes.push(snapshot);
+          }
+          existing.notes = existing.notes.filter(n => !deleteIdSet.has(String(n.id)));
+        }
+
+        for (const rawHtml of (entry.notes || [])) {
+          const html = _maybeWrapBatchNote(rawHtml, opts);
           if (!html) continue;
           const note = await dbCreateNote(existing.id, html, existing.notes.length, { skipBroadcast: true });
           existing.notes.push(note);
+          mutated = true;
           appendedNotes.push({ annId: existing.id, noteId: note.id });
+          itemCreatedNoteIds.push(note.id);
           totalNotesCreated++;
         }
+
+        if (tagToApply) {
+          await addTagToAnn(existing, tagToApply, { skipSaveAnn: true, skipRedraw: !isOpen });
+          tagApplied = tagToApply;
+        }
+
+        affectedSelAnnIds.add(String(existing.id));
         collectPages(existing);
+        itemResults.push({
+          key: entry.key ?? String(i),
+          label: entry.label || existing.highlighted_text || entry.highlighted_text || '',
+          page: Number(existing.page) || Number(entry.page) || getAnnotationPages(existing)[0] || 1,
+          action: requestedAction,
+          annId: existing.id,
+          createdNoteIds: itemCreatedNoteIds,
+          deletedNotes: itemDeletedNotes,
+          tagApplied,
+        });
       } else {
         const page = Number(entry.page) || getAnnotationPages({ rects: entry.rects })[0] || 1;
         const ann = {
@@ -147,107 +407,141 @@ export async function createAnnotationBatch(entries, opts = {}) {
           hex_color: normalizeHexColor(entry.hex_color || opts.color || S.activeColor) || '#c9a84c',
           highlight_mode: 'text',
           notes: [],
-          tags: opts.tag ? [opts.tag] : [],
+          tags: tagToApply ? [tagToApply] : [],
         };
         await dbCreateAnnotation(ann, { skipBroadcast: true });
-        S.annotations.push(ann);
-        S.annCounts[trueId] = (S.annCounts[trueId] || 0) + 1;
-        if (opts.tag) {
-          addTagToAnn(ann, opts.tag, { skipSaveAnn: true });
+        annsList.push(ann);
+        mutated = true;
+        if (!isOpen && trueId) {
+          // Immediately cancel dbCreateAnnotation's 800ms S.annotations debounced write
+          safeStorageSet('local_anns_' + trueId, JSON.stringify(annsList), annsList);
         }
+        if (!S.annCounts || typeof S.annCounts !== 'object') S.annCounts = {};
+        S.annCounts[trueId] = (S.annCounts[trueId] || 0) + 1;
+
+        if (tagToApply) {
+          await addTagToAnn(ann, tagToApply, { skipSaveAnn: true, skipRedraw: !isOpen });
+          tagApplied = tagToApply;
+        }
+
         const notesList = Array.isArray(entry.notes) ? entry.notes : [];
         for (let idx = 0; idx < notesList.length; idx++) {
-          const html = notesList[idx];
+          const html = _maybeWrapBatchNote(notesList[idx], opts);
           if (!html) continue;
           const note = await dbCreateNote(ann.id, html, ann.notes.length, { skipBroadcast: true });
           ann.notes.push(note);
+          itemCreatedNoteIds.push(note.id);
           totalNotesCreated++;
         }
+
         createdAnnIds.push(ann.id);
         collectPages(ann);
+        itemResults.push({
+          key: entry.key ?? String(i),
+          label: entry.label || ann.highlighted_text || '',
+          page: ann.page,
+          action: 'create',
+          annId: ann.id,
+          createdNoteIds: itemCreatedNoteIds,
+          deletedNotes: [],
+          tagApplied,
+        });
       }
 
       opts.onProgress?.(i + 1, entries.length);
     }
 
-    const touchedPages = Array.from(touchedPageSet).sort((a, b) => a - b);
-    invalidateAnnotationPageIndex();
-    updateAnnBadge(trueId);
-    scheduleDebouncedLocalAnnsSave(trueId, () => S.annotations);
-    for (const p of touchedPages) {
-      drawPageAnnotations(p);
-    }
-    if (S.selAnn && document.getElementById('ann-panel')?.classList.contains('open')) {
-      const selId = String(S.selAnn.id);
-      if (appendedNotes.some(n => String(n.annId) === selId)) {
-        renderNotes(S.selAnn);
-      }
-      updateAnnPanelNav(S.selAnn);
-    }
-    _notifyAnnotationsChanged();
-    broadcastAnnotationsChanged(trueId);
-    autosave('saved');
-    return { createdAnnIds, appendedNotes, touchedPages, totalNotesCreated };
+    const touchedPages = _finalizeTargetMutation({
+      trueId,
+      isOpen,
+      annsList,
+      touchedPageSet,
+      affectedSelAnnIds,
+    });
+    completed = true;
+    return {
+      targetPdfId: trueId,
+      createdAnnIds,
+      appendedNotes,
+      replacedNotes,
+      itemResults,
+      touchedPages,
+      totalNotesCreated,
+    };
   } catch (e) {
     autosave('err');
     throw e;
+  } finally {
+    if (!completed && !isOpen && trueId && mutated) {
+      safeStorageSet('local_anns_' + trueId, JSON.stringify(annsList), annsList);
+    }
   }
 }
 
 /**
- * Undo a prior createAnnotationBatch() call by removing created highlights and appended notes.
+ * Undo a prior createAnnotationBatch() call by removing created highlights,
+ * removing appended notes, and restoring replaced notes.
  */
-export async function undoAnnotationBatch(batchResult) {
+export async function undoAnnotationBatch(batchResult, opts = {}) {
   if (!batchResult || typeof batchResult !== 'object') {
-    return { removedAnns: 0, removedNotes: 0 };
+    return { removedAnns: 0, removedNotes: 0, restoredNotes: 0 };
   }
   const createdAnnIds = Array.isArray(batchResult.createdAnnIds) ? batchResult.createdAnnIds : [];
   const appendedNotes = Array.isArray(batchResult.appendedNotes) ? batchResult.appendedNotes : [];
-  if (!createdAnnIds.length && !appendedNotes.length) {
-    return { removedAnns: 0, removedNotes: 0 };
+  const replacedNotes = Array.isArray(batchResult.replacedNotes) ? batchResult.replacedNotes : [];
+  if (!createdAnnIds.length && !appendedNotes.length && !replacedNotes.length) {
+    return { removedAnns: 0, removedNotes: 0, restoredNotes: 0 };
   }
 
-  const trueId = S.curPDF?.linked_pdf_id || S.curPDF?.id || S.currentPdfId || null;
+  const { trueId, isOpen, annsList } = _resolveBatchTarget({
+    targetPdfId: opts.targetPdfId || batchResult.targetPdfId,
+    targetAnnotations: opts.targetAnnotations,
+  });
+
   const touchedPageSet = new Set(
     Array.isArray(batchResult.touchedPages)
       ? batchResult.touchedPages.map(Number).filter(p => Number.isFinite(p) && p > 0)
-      : []
+      : [],
   );
+  const affectedSelAnnIds = new Set();
   let removedAnns = 0;
   let removedNotes = 0;
-  let selAnnAffected = false;
+  let restoredNotes = 0;
 
   autosave('saving');
   try {
     for (const annId of createdAnnIds) {
-      const existing = Array.isArray(S.annotations)
-        ? S.annotations.find(a => String(a.id) === String(annId))
-        : null;
+      const existing = annsList.find(a => String(a.id) === String(annId));
       if (existing) {
         for (const p of getAnnotationPages(existing)) touchedPageSet.add(p);
         if (trueId) {
+          if (!S.annCounts || typeof S.annCounts !== 'object') S.annCounts = {};
           S.annCounts[trueId] = Math.max(0, (S.annCounts[trueId] || 0) - 1);
         }
       }
-      if (S.selAnn && String(S.selAnn.id) === String(annId)) {
-        closeAnnPanel();
+      if (isOpen) {
+        if (S.selAnn && String(S.selAnn.id) === String(annId)) {
+          closeAnnPanel();
+        }
+        clearAnnMark(annId);
       }
-      clearAnnMark(annId);
+      if (!Array.isArray(S.annotations)) S.annotations = [];
       await dbDelAnnotation(annId);
-      if (Array.isArray(S.annotations)) {
-        S.annotations = S.annotations.filter(a => String(a.id) !== String(annId));
+      if (!isOpen) {
+        _removeAnnFromListInPlace(annsList, annId);
       }
-      onAnnDeleted(annId);
+      _cleanupDeletedAnnTags({ annId, trueId, isOpen });
       removedAnns++;
     }
 
+    const activeList = isOpen ? (Array.isArray(S.annotations) ? S.annotations : []) : annsList;
+
     for (const item of appendedNotes) {
-      if (!item || !item.noteId) continue;
-      const { annId, noteId } = item;
+      const noteId = item?.noteId ?? item?.id;
+      const annId = item?.annId ?? item?.annotation_id;
+      if (!noteId) continue;
       await dbDelNote(noteId);
-      const ann = Array.isArray(S.annotations)
-        ? S.annotations.find(a => String(a.id) === String(annId))
-        : null;
+      const ann = activeList.find(a => String(a.id) === String(annId));
       if (ann && Array.isArray(ann.notes)) {
         for (const p of getAnnotationPages(ann)) touchedPageSet.add(p);
         const idx = ann.notes.findIndex(n => String(n.id) === String(noteId));
@@ -255,31 +549,201 @@ export async function undoAnnotationBatch(batchResult) {
           ann.notes.splice(idx, 1);
         }
       }
-      if (S.selAnn && String(S.selAnn.id) === String(annId)) {
-        selAnnAffected = true;
-      }
+      if (annId) affectedSelAnnIds.add(String(annId));
       removedNotes++;
     }
 
-    const touchedPages = Array.from(touchedPageSet).sort((a, b) => a - b);
-    invalidateAnnotationPageIndex();
+    const sortedReplaced = [...replacedNotes].sort(
+      (a, b) => (Number(a?.order_index) || 0) - (Number(b?.order_index) || 0),
+    );
+    for (const rep of sortedReplaced) {
+      const annId = rep?.annId ?? rep?.annotation_id;
+      const noteHtml = rep?.note_html ?? rep?.note?.note_html;
+      if (!annId || !noteHtml) continue;
+      const ann = activeList.find(a => String(a.id) === String(annId));
+      if (!ann) continue;
+      if (!Array.isArray(ann.notes)) ann.notes = [];
+      const orderIdx = Number.isFinite(Number(rep.order_index)) ? Number(rep.order_index) : ann.notes.length;
+      const restored = await dbCreateNote(ann.id, noteHtml, orderIdx, { skipBroadcast: true });
+      ann.notes.push(restored);
+      ann.notes.sort((a, b) => (Number(a?.order_index) || 0) - (Number(b?.order_index) || 0));
+      for (const p of getAnnotationPages(ann)) touchedPageSet.add(p);
+      affectedSelAnnIds.add(String(ann.id));
+      restoredNotes++;
+    }
+
+    _finalizeTargetMutation({
+      trueId,
+      isOpen,
+      annsList: activeList,
+      touchedPageSet,
+      affectedSelAnnIds,
+    });
+    return { removedAnns, removedNotes, restoredNotes };
+  } catch (e) {
+    autosave('err');
+    throw e;
+  }
+}
+
+/**
+ * Undo a single itemResult entry returned by createAnnotationBatch().
+ */
+export async function undoSingleBatchItem(itemResult, { targetPdfId, targetAnnotations } = {}) {
+  if (!itemResult || typeof itemResult !== 'object' || !itemResult.annId) {
+    return { removedAnns: 0, removedNotes: 0, restoredNotes: 0 };
+  }
+  const touchedPages = Number.isFinite(Number(itemResult.page)) && Number(itemResult.page) > 0
+    ? [Number(itemResult.page)]
+    : [];
+  const miniBatch = {
+    targetPdfId: targetPdfId || itemResult.targetPdfId,
+    createdAnnIds: itemResult.action === 'create' ? [itemResult.annId] : [],
+    appendedNotes: itemResult.action === 'create'
+      ? []
+      : (Array.isArray(itemResult.createdNoteIds) ? itemResult.createdNoteIds : [])
+          .map(noteId => ({ annId: itemResult.annId, noteId })),
+    replacedNotes: Array.isArray(itemResult.deletedNotes) ? itemResult.deletedNotes : [],
+    touchedPages,
+  };
+  return undoAnnotationBatch(miniBatch, { targetPdfId, targetAnnotations });
+}
+
+/**
+ * Merge two duplicate highlights by copying unique notes (<80% plain-text similarity)
+ * and merging all tags onto keepAnn, then deleting removeAnn.
+ */
+export async function mergeDuplicateHighlights(keepAnn, removeAnn, { targetPdfId, targetAnnotations } = {}) {
+  const effectivePdfId = targetPdfId || keepAnn?.pdf_file_id || removeAnn?.pdf_file_id;
+  const { trueId, isOpen, annsList } = _resolveBatchTarget({
+    targetPdfId: effectivePdfId,
+    targetAnnotations,
+  });
+
+  const keepId = typeof keepAnn === 'object' ? keepAnn?.id : keepAnn;
+  const removeId = typeof removeAnn === 'object' ? removeAnn?.id : removeAnn;
+  const keepTarget = (keepId ? annsList.find(a => String(a.id) === String(keepId)) : null)
+    || (typeof keepAnn === 'object' ? keepAnn : null);
+  const removeTarget = (removeId ? annsList.find(a => String(a.id) === String(removeId)) : null)
+    || (typeof removeAnn === 'object' ? removeAnn : null);
+
+  if (!keepTarget || !removeTarget || String(keepTarget.id) === String(removeTarget.id)) {
+    return { movedNotes: 0, mergedTags: [], removedAnnId: null };
+  }
+
+  if (!Array.isArray(keepTarget.notes)) keepTarget.notes = [];
+  if (!keepTarget.pdf_file_id && trueId) keepTarget.pdf_file_id = trueId;
+
+  const touchedPageSet = new Set([
+    ...getAnnotationPages(keepTarget),
+    ...getAnnotationPages(removeTarget),
+  ]);
+  const affectedSelAnnIds = new Set([String(keepTarget.id)]);
+
+  let movedNotes = 0;
+  const mergedTags = [];
+
+  autosave('saving');
+  try {
+    const keepPlains = keepTarget.notes
+      .map(n => _htmlToNormalizedPlain(n?.note_html))
+      .filter(Boolean);
+
+    for (const cand of (Array.isArray(removeTarget.notes) ? removeTarget.notes : [])) {
+      const rawHtml = String(cand?.note_html ?? '');
+      if (!rawHtml.trim()) continue;
+      const candPlain = _htmlToNormalizedPlain(rawHtml);
+      const isDup = candPlain
+        ? keepPlains.some(kp => _textSimilarity(kp, candPlain) >= 0.8)
+        : keepTarget.notes.some(n => String(n?.note_html ?? '') === rawHtml);
+      if (isDup) continue;
+
+      const created = await dbCreateNote(keepTarget.id, rawHtml, keepTarget.notes.length, { skipBroadcast: true });
+      keepTarget.notes.push(created);
+      if (candPlain) keepPlains.push(candPlain);
+      movedNotes++;
+    }
+
+    const removeTagCandidates = _collectAnnTagsForTarget({ ann: removeTarget, trueId, isOpen });
+    const keepTagSet = _collectAnnTagsForTarget({ ann: keepTarget, trueId, isOpen });
+
+    for (const rawTag of removeTagCandidates) {
+      const tag = String(rawTag || '').trim();
+      if (!tag || keepTagSet.has(tag)) continue;
+      await addTagToAnn(keepTarget, tag, { skipSaveAnn: true, skipRedraw: !isOpen });
+      keepTagSet.add(tag);
+      mergedTags.push(tag);
+    }
+
     if (trueId) {
-      updateAnnBadge(trueId);
-      scheduleDebouncedLocalAnnsSave(trueId, () => S.annotations);
+      if (!S.annCounts || typeof S.annCounts !== 'object') S.annCounts = {};
+      S.annCounts[trueId] = Math.max(0, (S.annCounts[trueId] || 1) - 1);
     }
-    for (const p of touchedPages) {
-      drawPageAnnotations(p);
-    }
-    if (S.selAnn && document.getElementById('ann-panel')?.classList.contains('open')) {
-      if (selAnnAffected) {
-        renderNotes(S.selAnn);
+    if (isOpen) {
+      if (S.selAnn && String(S.selAnn.id) === String(removeTarget.id)) {
+        closeAnnPanel();
       }
-      updateAnnPanelNav(S.selAnn);
+      clearAnnMark(removeTarget.id);
     }
-    _notifyAnnotationsChanged();
-    broadcastAnnotationsChanged(trueId);
-    autosave('saved');
-    return { removedAnns, removedNotes };
+    if (!Array.isArray(S.annotations)) S.annotations = [];
+    await dbDelAnnotation(removeTarget.id);
+    if (!isOpen) {
+      _removeAnnFromListInPlace(annsList, removeTarget.id);
+    }
+    _cleanupDeletedAnnTags({ annId: removeTarget.id, trueId, isOpen });
+
+    _finalizeTargetMutation({
+      trueId,
+      isOpen,
+      annsList: isOpen ? S.annotations : annsList,
+      touchedPageSet,
+      affectedSelAnnIds,
+    });
+    return { movedNotes, mergedTags, removedAnnId: removeTarget.id };
+  } catch (e) {
+    autosave('err');
+    throw e;
+  }
+}
+
+/**
+ * Delete a single note from an annotation (for both open and non-open PDFs).
+ */
+export async function deleteSingleNoteFromAnn(ann, noteId, { targetPdfId, targetAnnotations } = {}) {
+  if (!ann || !noteId) return { deleted: false, annId: null, noteId: noteId || null };
+  const effectivePdfId = targetPdfId || (typeof ann === 'object' ? ann.pdf_file_id : '');
+  const { trueId, isOpen, annsList } = _resolveBatchTarget({
+    targetPdfId: effectivePdfId,
+    targetAnnotations,
+  });
+
+  const annId = typeof ann === 'object' ? ann.id : ann;
+  const targetAnn = (annId ? annsList.find(a => String(a.id) === String(annId)) : null)
+    || (typeof ann === 'object' ? ann : null);
+  if (!targetAnn || !Array.isArray(targetAnn.notes)) {
+    return { deleted: false, annId: annId || null, noteId };
+  }
+
+  const idx = targetAnn.notes.findIndex(n => String(n?.id) === String(noteId));
+  if (idx === -1) {
+    return { deleted: false, annId: targetAnn.id, noteId };
+  }
+
+  autosave('saving');
+  try {
+    targetAnn.notes.splice(idx, 1);
+    await dbDelNote(noteId);
+
+    const touchedPageSet = new Set(getAnnotationPages(targetAnn));
+    const affectedSelAnnIds = new Set([String(targetAnn.id)]);
+    _finalizeTargetMutation({
+      trueId,
+      isOpen,
+      annsList: isOpen ? S.annotations : annsList,
+      touchedPageSet,
+      affectedSelAnnIds,
+    });
+    return { deleted: true, annId: targetAnn.id, noteId };
   } catch (e) {
     autosave('err');
     throw e;

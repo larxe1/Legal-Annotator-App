@@ -467,6 +467,7 @@
               <svg class="icon" aria-hidden="true"><use href="#i-book"/></svg>
               <span class="folder-doc-ref-pill__label">Set Reference PDF</span>
             </button>
+            <button type="button" id="folder-doc-auto-annotate-btn" class="folder-doc-ref-pill" title="Auto-Annotate Folder Notes onto Reference PDF">Auto-Annotate</button>
           </div>
           <div class="folder-doc-header-right" style="display:flex; align-items:center; gap:10px; margin-left:auto">
             <div id="folder-doc-zoom-ctrl" class="folder-doc-zoom-ctrl" role="group" aria-label="Folder Notes zoom">
@@ -1456,64 +1457,90 @@
         </h3>
         <div id="ba-modal-sub" class="ba-modal-sub">No PDF loaded</div>
       </div>
+      <div class="ba-tabs" role="tablist" aria-label="Auto-Annotate Views">
+        <button type="button" id="ba-tab-annotate" class="ba-tab active" role="tab" aria-selected="true" aria-controls="ba-annotate-view">Auto-Annotate</button>
+        <button type="button" id="ba-tab-duplicates" class="ba-tab" role="tab" aria-selected="false" aria-controls="ba-duplicates-view">Find Duplicates</button>
+      </div>
       <button type="button" class="btn-sec ba-close-btn" data-close="mo-bulk-annotate" aria-label="Close">
         <svg class="icon" aria-hidden="true"><use href="#i-close"/></svg>
       </button>
     </div>
 
     <div class="ba-modal-body">
-      <div class="ba-input-panel">
-        <div class="ba-panel-head">
-          <label for="ba-input" class="ba-label">Paste Gemini / NotebookLM Output or Markdown</label>
-          <span class="ba-hint">Supports rich HTML paste, tables, quotes, &amp; section breakdowns</span>
+      <div id="ba-annotate-view" class="ba-annotate-view" role="tabpanel" aria-labelledby="ba-tab-annotate">
+        <div id="ba-target-pdf-bar" class="ba-target-pdf-bar">
+          <label for="ba-target-pdf-select" class="ba-label">Target PDF</label>
+          <select id="ba-target-pdf-select" class="ba-select" aria-label="Target Reference PDF"></select>
+          <span id="ba-source-folder-badge" class="ba-source-folder-badge" hidden></span>
         </div>
-        <textarea id="ba-input" class="ba-textarea" rows="8" spellcheck="false"
-          placeholder="Paste codal breakdown here (e.g. ### Rule 122, #### Section 8, Overview, Phrase-by-Phrase Annotations, Permutations)..."></textarea>
 
-        <div class="ba-controls-grid">
-          <div class="ba-control-group">
-            <span class="ba-label">Highlight Color</span>
-            <div id="ba-colors" class="ba-colors" role="radiogroup" aria-label="Highlight color"></div>
+        <div class="ba-input-panel">
+          <div class="ba-panel-head">
+            <label for="ba-input" class="ba-label">Paste Gemini / NotebookLM Output or Markdown</label>
+            <span class="ba-hint">Supports rich HTML paste, tables, quotes, &amp; section breakdowns</span>
           </div>
+          <textarea id="ba-input" class="ba-textarea" rows="8" spellcheck="false"
+            placeholder="Paste codal breakdown here (e.g. ### Rule 122, #### Section 8, Overview, Phrase-by-Phrase Annotations, Permutations)..."></textarea>
 
-          <div class="ba-control-group">
-            <label for="ba-scope" class="ba-label">Search Scope</label>
-            <div class="ba-scope-row">
-              <select id="ba-scope" class="ba-select">
-                <option value="smart">Smart Auto (Full PDF)</option>
-                <option value="nearby">Near Current Page (±15 pages)</option>
-                <option value="custom">Custom Page Range</option>
-              </select>
-              <div id="ba-custom-range" class="ba-custom-range ba-hidden">
-                <input type="number" id="ba-page-from" class="ba-page-inp" min="1" value="1" aria-label="From page" title="From page">
-                <span class="ba-range-sep">to</span>
-                <input type="number" id="ba-page-to" class="ba-page-inp" min="1" value="1" aria-label="To page" title="To page">
+          <div class="ba-controls-grid">
+            <div class="ba-control-group">
+              <span class="ba-label">Highlight Color</span>
+              <div id="ba-colors" class="ba-colors" role="radiogroup" aria-label="Highlight color"></div>
+            </div>
+
+            <div class="ba-control-group">
+              <label for="ba-scope" class="ba-label">Search Scope</label>
+              <div class="ba-scope-row">
+                <select id="ba-scope" class="ba-select">
+                  <option value="smart">Smart Auto (Full PDF)</option>
+                  <option value="nearby">Near Current Page (±15 pages)</option>
+                  <option value="custom">Custom Page Range</option>
+                </select>
+                <div id="ba-custom-range" class="ba-custom-range ba-hidden">
+                  <input type="number" id="ba-page-from" class="ba-page-inp" min="1" value="1" aria-label="From page" title="From page">
+                  <span class="ba-range-sep">to</span>
+                  <input type="number" id="ba-page-to" class="ba-page-inp" min="1" value="1" aria-label="To page" title="To page">
+                </div>
               </div>
             </div>
           </div>
+
+          <div class="ba-options-row">
+            <label class="ba-check-label">
+              <input type="checkbox" id="ba-combine-notes">
+              <span>Combine Overview &amp; Permutations into 1 section note</span>
+            </label>
+            <div class="ba-tag-wrap ba-hidden" id="ba-apply-tag-wrap">
+              <label class="ba-check-label">
+                <input type="checkbox" id="ba-apply-tag" checked>
+                <span>Apply topic tag:</span>
+              </label>
+              <strong id="ba-apply-tag-name" class="ba-apply-tag-name"></strong>
+              <input type="text" id="ba-tag-input" class="ba-tag-input" placeholder="Topic tag (e.g. Parent › Folder)" aria-label="Topic tag">
+            </div>
+          </div>
+
+          <div class="ba-action-bar">
+            <button type="button" class="btn-gold" id="ba-btn-analyze">Analyze &amp; Match</button>
+            <button type="button" class="btn-sec" id="ba-btn-clear">Clear</button>
+            <button type="button" class="btn-sec ba-btn-undo ba-hidden" id="ba-btn-undo">Undo Last Insert</button>
+          </div>
         </div>
 
-        <div class="ba-options-row">
-          <label class="ba-check-label">
-            <input type="checkbox" id="ba-combine-notes">
-            <span>Combine Overview &amp; Permutations into 1 section note</span>
-          </label>
-          <label class="ba-check-label ba-hidden" id="ba-apply-tag-wrap">
-            <input type="checkbox" id="ba-apply-tag" checked>
-            <span>Apply active tag: <strong id="ba-apply-tag-name"></strong></span>
-          </label>
-        </div>
-
-        <div class="ba-action-bar">
-          <button type="button" class="btn-gold" id="ba-btn-analyze">Analyze &amp; Match</button>
-          <button type="button" class="btn-sec" id="ba-btn-clear">Clear</button>
-          <button type="button" class="btn-sec ba-btn-undo ba-hidden" id="ba-btn-undo">Undo Last Insert</button>
-        </div>
+        <div id="ba-progress" class="ba-progress ba-hidden" role="status" aria-live="polite"></div>
+        <div id="ba-summary" class="ba-summary ba-hidden"></div>
+        <div id="ba-fallback-picker" class="ba-fallback-picker" hidden></div>
+        <div id="ba-preview-list" class="ba-preview-list"></div>
+        <div id="ba-run-results" class="ba-run-results" hidden></div>
       </div>
 
-      <div id="ba-progress" class="ba-progress ba-hidden" role="status" aria-live="polite"></div>
-      <div id="ba-summary" class="ba-summary ba-hidden"></div>
-      <div id="ba-preview-list" class="ba-preview-list"></div>
+      <div id="ba-duplicates-view" class="ba-duplicates-view" role="tabpanel" aria-labelledby="ba-tab-duplicates" hidden>
+        <div class="ba-dup-toolbar">
+          <button type="button" class="btn-gold" id="ba-dup-scan-btn">Scan for Duplicates</button>
+          <div id="ba-dup-summary" class="ba-dup-summary"></div>
+        </div>
+        <div id="ba-dup-list" class="ba-dup-list"></div>
+      </div>
     </div>
 
     <div class="ba-modal-ft">

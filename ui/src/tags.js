@@ -1064,8 +1064,16 @@ export function renderTagsPanel() {
         <span class="tp-icon">🏷️</span>
         <span style="font-weight:700">Topic Coverage & Tags</span>
       </div>
-      <button class="tp-close" id="tp-close-btn" title="Close Panel">✕</button>
+      <div class="tp-hd-acts">
+        <button type="button" id="tp-btn-find-dups" class="tp-find-dups-btn" title="Find and clean duplicate highlights in this PDF">Duplicates</button>
+        <button class="tp-close" id="tp-close-btn" title="Close Panel">✕</button>
+      </div>
     `;
+    hd.querySelector('#tp-btn-find-dups')?.addEventListener('click', () => {
+      import('./bulk-annotate.js')
+        .then(m => m.openDuplicateCleanerModal?.())
+        .catch(() => {});
+    });
     hd.querySelector('#tp-close-btn')?.addEventListener('click', () => panel.classList.remove('open'));
   }
 
