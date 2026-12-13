@@ -25,6 +25,29 @@ function _loadInitialGroupNotes() {
   }
 }
 
+function _loadInitialCodalDefaultPdfs() {
+  const empty = { updatedAt: 0, subjects: {}, folders: {} };
+  try {
+    if (typeof localStorage === 'undefined') return empty;
+    const raw = localStorage.getItem('local_codal_default_pdfs_v1');
+    if (!raw) return empty;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return empty;
+    const updatedAt = Number.isFinite(Number(parsed.updatedAt)) && Number(parsed.updatedAt) >= 0
+      ? Number(parsed.updatedAt)
+      : 0;
+    const subjects = (parsed.subjects && typeof parsed.subjects === 'object' && !Array.isArray(parsed.subjects))
+      ? parsed.subjects
+      : {};
+    const folders = (parsed.folders && typeof parsed.folders === 'object' && !Array.isArray(parsed.folders))
+      ? parsed.folders
+      : {};
+    return { updatedAt, subjects, folders };
+  } catch {
+    return empty;
+  }
+}
+
 export const S = {
   // Library data (from Supabase)
   subjects:    [],
@@ -39,6 +62,9 @@ export const S = {
   // Subject Group Notes (linked Google Docs per subjectId)
   groupNotesBySubject: _loadInitialGroupNotes(),
   activeGroupSubjectId: null,
+
+  // Default Reference PDFs per Subject / Folder
+  codalDefaultPdfs: _loadInitialCodalDefaultPdfs(),
 
   // Multi-selection in library
   selectedIds: new Set(),

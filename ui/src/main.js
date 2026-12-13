@@ -148,6 +148,7 @@ async function init() {
   safeInit(() => import('./smart-copy.js').then(m => m.initSmartCopy?.()).catch(e => console.warn('[Init] SmartCopy unavailable:', e)), 'SmartCopy');
   safeInit(() => import('./tags.js').then(m => m.initTagsPanel?.()).catch(e => console.warn('[Init] TagsPanel unavailable:', e)), 'TagsPanel');
   safeInit(() => import('./bulk-annotate.js').then(m => m.initBulkAnnotate?.()).catch(e => console.warn('[Init] BulkAnnotate unavailable:', e)), 'BulkAnnotate');
+  safeInit(() => import('./codal-ref-hover.js').then(m => m.initCodalRef?.()).catch(e => console.warn('[Init] CodalRef unavailable:', e)), 'CodalRef');
 
   document.getElementById('btn-ocr-pdf')?.addEventListener('click', () => {
     import('./ocr.js').then(m => m.openOcrToolModal?.()).catch(e => console.warn('[OCR] openOcrToolModal error:', e));

@@ -66,6 +66,171 @@ let _currentFolderDocId = null;
 let _folderDocDebounce = null;
 let _folderDocEditGen = 0;
 let _folderUserScrolledGen = 0;
+let _activeFolderLoadPromise = null;
+let _currentFolderZoom = 1;
+let _folderZoomControlsBound = false;
+let _folderRefFlashTimer = null;
+let _folderRefFlashCleanup = null;
+
+const FOLDER_ZOOM_MIN = 0.7;
+const FOLDER_ZOOM_MAX = 1.8;
+const FOLDER_ZOOM_KEY = 'folder_doc_zoom_v1';
+
+function _normalizeFolderZoom(zoomFactor) {
+  const n = Number(zoomFactor);
+  if (!Number.isFinite(n)) return 1;
+  const clamped = Math.min(FOLDER_ZOOM_MAX, Math.max(FOLDER_ZOOM_MIN, n));
+  return Math.round(clamped * 10) / 10;
+}
+
+function _isFolderDocModeActive() {
+  if (S.curPDF) return false;
+  const wrap = document.getElementById('viewer-wrap');
+  const fdv = document.getElementById('folder-doc-viewer');
+  return Boolean(wrap?.classList?.contains('mode-folder-doc') && fdv && fdv.style.display !== 'none');
+}
+
+export function applyFolderDocZoom(zoomFactor, { persist = true } = {}) {
+  const z = _normalizeFolderZoom(zoomFactor);
+  _currentFolderZoom = z;
+  const fdv = document.getElementById('folder-doc-viewer');
+  if (fdv?.style?.setProperty) {
+    fdv.style.setProperty('--folder-zoom', String(z));
+  }
+  const lbl = document.getElementById('folder-zoom-lbl');
+  if (lbl) lbl.textContent = Math.round(z * 100) + '%';
+  if (persist) {
+    safeStorageSet(FOLDER_ZOOM_KEY, String(z));
+  }
+  return z;
+}
+
+function _ensureFolderDocZoomControls() {
+  const zIn = document.getElementById('btn-folder-zin');
+  const zOut = document.getElementById('btn-folder-zout');
+  const zLbl = document.getElementById('folder-zoom-lbl');
+  const fdv = document.getElementById('folder-doc-viewer');
+
+  if (zIn && !zIn.dataset.zoomBound) {
+    zIn.dataset.zoomBound = 'true';
+    zIn.addEventListener('click', () => applyFolderDocZoom(_currentFolderZoom + 0.1));
+  }
+  if (zOut && !zOut.dataset.zoomBound) {
+    zOut.dataset.zoomBound = 'true';
+    zOut.addEventListener('click', () => applyFolderDocZoom(_currentFolderZoom - 0.1));
+  }
+  if (zLbl && !zLbl.dataset.zoomBound) {
+    zLbl.dataset.zoomBound = 'true';
+    zLbl.addEventListener('click', () => applyFolderDocZoom(1));
+  }
+  if (fdv && !fdv.dataset.zoomWheelBound) {
+    fdv.dataset.zoomWheelBound = 'true';
+    fdv.addEventListener('wheel', (e) => {
+      if (!(e.ctrlKey || e.metaKey) || !_isFolderDocModeActive()) return;
+      e.preventDefault();
+      const delta = e.deltaY < 0 ? 0.1 : (e.deltaY > 0 ? -0.1 : 0);
+      if (delta) applyFolderDocZoom(_currentFolderZoom + delta);
+    }, { passive: false });
+  }
+  if (!_folderZoomControlsBound) {
+    _folderZoomControlsBound = true;
+    document.addEventListener('keydown', (e) => {
+      if (!_isFolderDocModeActive()) return;
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      if (document.querySelector?.('.modal-ov.open')) return;
+
+      const key = e.key;
+      const code = e.code;
+      let nextZoom = null;
+      if (key === '+' || key === '=' || code === 'Equal' || code === 'NumpadAdd') {
+        nextZoom = _currentFolderZoom + 0.1;
+      } else if (key === '-' || key === '_' || code === 'Minus' || code === 'NumpadSubtract') {
+        nextZoom = _currentFolderZoom - 0.1;
+      } else if (key === '0' || code === 'Digit0' || code === 'Numpad0') {
+        nextZoom = 1;
+      }
+      if (nextZoom === null) return;
+      e.preventDefault();
+      e.stopPropagation();
+      applyFolderDocZoom(nextZoom);
+    }, { capture: true });
+  }
+}
+
+function _clearFolderRefFlash() {
+  if (_folderRefFlashTimer) {
+    clearTimeout(_folderRefFlashTimer);
+    _folderRefFlashTimer = null;
+  }
+  if (_folderRefFlashCleanup) {
+    try { _folderRefFlashCleanup(); } catch {}
+    _folderRefFlashCleanup = null;
+  }
+}
+
+function _normBlockText(str) {
+  return String(str || '').replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+function _findFolderBlockElement(ed, snippet = '', blockIndex = -1) {
+  if (!ed || typeof ed.querySelectorAll !== 'function') return null;
+  const blocks = Array.from(ed.querySelectorAll('li, p, div, h1, h2, h3, h4, h5, h6, td, th, blockquote') || []);
+  if (!blocks.length) return null;
+
+  const cleanSnippet = _normBlockText(snippet).replace(/^[.…]+|[.…]+$/g, '').trim();
+  if (cleanSnippet) {
+    const probe = cleanSnippet.length > 64 ? cleanSnippet.slice(0, 64).trim() : cleanSnippet;
+    const matches = blocks.filter(el => _normBlockText(el.textContent).includes(probe));
+    if (matches.length) {
+      if (blockIndex >= 0 && blockIndex < blocks.length && matches.includes(blocks[blockIndex])) {
+        return blocks[blockIndex];
+      }
+      // Prefer the deepest/most specific block when an outer container also matches
+      for (let i = matches.length - 1; i >= 0; i--) {
+        const candidate = matches[i];
+        const hasMatchingChild = matches.some(other => other !== candidate && candidate.contains?.(other));
+        if (!hasMatchingChild) return candidate;
+      }
+      return matches[0];
+    }
+  }
+  if (blockIndex >= 0 && blockIndex < blocks.length) {
+    return blocks[blockIndex];
+  }
+  return null;
+}
+
+export async function openFolderDocAtSnippet(fold, snippet = '', blockIndex = -1) {
+  if (!fold) return;
+  await openFolderDoc(fold);
+  const liveFold = S.folders.find(f => f.id === fold.id) || fold;
+  if (_activeFolderLoadPromise && _currentFolderDocId === liveFold.id) {
+    try { await _activeFolderLoadPromise; } catch {}
+  }
+  const ed = document.getElementById('folder-doc-editor');
+  if (!ed) return;
+  const targetEl = _findFolderBlockElement(ed, snippet, blockIndex);
+  if (!targetEl) return;
+
+  if (typeof targetEl.scrollIntoView === 'function') {
+    targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }
+  _clearFolderRefFlash();
+  const hadClassAttr = targetEl.hasAttribute?.('class');
+  targetEl.classList?.add('folder-ref-flash');
+  const cleanup = () => {
+    targetEl.classList?.remove('folder-ref-flash');
+    if (!hadClassAttr && targetEl.getAttribute?.('class') === '') {
+      targetEl.removeAttribute('class');
+    }
+  };
+  _folderRefFlashCleanup = cleanup;
+  _folderRefFlashTimer = setTimeout(() => {
+    _folderRefFlashTimer = null;
+    if (_folderRefFlashCleanup === cleanup) _folderRefFlashCleanup = null;
+    cleanup();
+  }, 2400);
+}
 
 export async function flushFolderDoc() {
   if (_currentFolderDocId) {
@@ -76,6 +241,7 @@ export async function flushFolderDoc() {
       _folderDocDebounce = null;
     }
     if (ed && wasDebouncing) {
+      _clearFolderRefFlash();
       const text = ed.innerHTML;
       const prevId = _currentFolderDocId;
       const f = S.folders.find(x => x.id === prevId);
@@ -129,9 +295,14 @@ export async function openFolderDoc(fold) {
   notifyTabOpened(liveFold, 'folder');
 
   // Switch to Folder Document Mode
+  _clearFolderRefFlash();
+  document.getElementById('viewer-wrap')?.classList.add('mode-folder-doc');
   document.getElementById('content-area').style.display = 'none';
   const fdv = document.getElementById('folder-doc-viewer');
   fdv.style.display = 'flex';
+  const savedFolderZoom = parseFloat(safeStorageGet(FOLDER_ZOOM_KEY, '1'));
+  applyFolderDocZoom(Number.isFinite(savedFolderZoom) ? savedFolderZoom : 1, { persist: false });
+  _ensureFolderDocZoomControls();
   if (fdv && !fdv.dataset.scrollPosListener) {
     fdv.dataset.scrollPosListener = 'true';
     fdv.addEventListener('scroll', () => {
@@ -164,6 +335,8 @@ export async function openFolderDoc(fold) {
   const openScrollGen = _folderUserScrolledGen;
   const targetFolderId = liveFold.id;
   _currentFolderDocId = targetFolderId;
+  import('./codal-ref.js').then(m => m.updateFolderDocRefPill?.(liveFold.id)).catch(() => {});
+  import('./codal-ref-hover.js').then(m => m.refreshFolderCitationHighlights?.()).catch(() => {});
 
   const hasSavedPos = (p) => !!(p && (p.updatedAt > 0 || p.scrollTop > 0 || p.ratio > 0));
   const localPos = parseFolderReadPosPayload(safeStorageGet('folder_read_pos_' + targetFolderId));
@@ -176,9 +349,10 @@ export async function openFolderDoc(fold) {
   }
 
   const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
+  _activeFolderLoadPromise = null;
   if (isOnline) {
     if (needsRemoteLoad) {
-      dbLoadFolderNotes(targetFolderId, { onlyIfUnloaded: true }).then((remoteNotes) => {
+      _activeFolderLoadPromise = dbLoadFolderNotes(targetFolderId, { onlyIfUnloaded: true }).then((remoteNotes) => {
         if (
           _currentFolderDocId === targetFolderId &&
           !_folderDocDebounce &&
@@ -189,6 +363,7 @@ export async function openFolderDoc(fold) {
           if (ed.innerHTML !== nextHtml) {
             ed.innerHTML = nextHtml;
             expectedHtml = ed.innerHTML;
+            import('./codal-ref-hover.js').then(m => m.refreshFolderCitationHighlights?.()).catch(() => {});
           }
           if (_folderUserScrolledGen === openScrollGen && hasSavedPos(activeTargetPos)) {
             restoreFolderScrollPosition(targetFolderId, activeTargetPos, false);
@@ -234,6 +409,7 @@ export async function openFolderDoc(fold) {
     });
 
     ed.addEventListener('input', async () => {
+      _clearFolderRefFlash();
       _folderDocEditGen++;
       const { autosave } = await import('./ui.js');
       autosave('saving');
@@ -244,6 +420,7 @@ export async function openFolderDoc(fold) {
       const f = S.folders.find(x => x.id === currentId);
       if (f) f.notes = currentText;
       if (currentId) safeStorageSet('local_folder_notes_' + currentId, currentText);
+      import('./codal-ref-hover.js').then(m => m.refreshFolderCitationHighlights?.()).catch(() => {});
 
       clearTimeout(_folderDocDebounce);
       _folderDocDebounce = setTimeout(async () => {
@@ -804,8 +981,11 @@ export async function closeActivePDF() {
     scroll.innerHTML = getWelcomeHTML();
   }
 
+  _clearFolderRefFlash();
+  document.getElementById('viewer-wrap')?.classList.remove('mode-folder-doc');
   document.getElementById('folder-doc-viewer').style.display = 'none';
   document.getElementById('content-area').style.display = 'flex';
+  import('./codal-ref-hover.js').then(m => m.closePinnedCodalCard?.()).catch(() => {});
   document.getElementById('pg-total').textContent = '0';
   document.getElementById('pg-input').value = '1';
   document.getElementById('zoom-lbl').textContent = '100%';
@@ -878,8 +1058,12 @@ export async function openPDFFromLibrary(pdfFile, retries = 5, opts = {}) {
   } catch {}
 
   // Switch to PDF mode
+  _clearFolderRefFlash();
+  document.getElementById('viewer-wrap')?.classList.remove('mode-folder-doc');
   document.getElementById('folder-doc-viewer').style.display = 'none';
   document.getElementById('content-area').style.display = 'flex';
+  import('./codal-ref-hover.js').then(m => m.closePinnedCodalCard?.()).catch(() => {});
+  import('./codal-ref.js').then(m => m.ensurePdfBacklinksIndex?.(trueId)).catch(() => {});
 
   const scroll = document.getElementById('canvas-scroll');
   _ensureCanvasScrollDelegation();

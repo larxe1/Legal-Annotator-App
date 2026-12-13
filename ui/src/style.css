@@ -8408,6 +8408,590 @@ body.theme-paper .ba-note-preview {
   }
 }
 
+/* ═════════════════════════════════════════════════════════════════════════════
+   RELEASE 1 — FOLDER NOTES MODE, ZOOM, CODAL AUTO-REFERENCE & BACKLINKS
+   ═════════════════════════════════════════════════════════════════════════════ */
+
+/* ── Folder Notes Mode Top-Bar Cleanup ── */
+#viewer-wrap.mode-folder-doc #btn-notepad,
+#viewer-wrap.mode-folder-doc #btn-theme-toggle,
+#viewer-wrap.mode-folder-doc #pg-info,
+#viewer-wrap.mode-folder-doc #btn-swap-panes,
+#viewer-wrap.mode-folder-doc #btn-toc,
+#viewer-wrap.mode-folder-doc #btn-tags,
+#viewer-wrap.mode-folder-doc #btn-ocr-pdf,
+#viewer-wrap.mode-folder-doc #btn-copy-pdf-text,
+#viewer-wrap.mode-folder-doc #btn-copy-pdf-instr,
+#viewer-wrap.mode-folder-doc #btn-copy-pages,
+#viewer-wrap.mode-folder-doc #btn-perplexity-digest,
+#viewer-wrap.mode-folder-doc #btn-gemini-digest,
+#viewer-wrap.mode-folder-doc #btn-bulk-annotate,
+#viewer-wrap.mode-folder-doc .casebar__actions .tb-sep {
+  display: none !important;
+}
+#viewer-wrap.mode-folder-doc #toolbar.casebar .casebar__tail {
+  display: none;
+}
+
+/* ── Folder Notes Sheet & Fluid Zoom Scaling (--folder-zoom) ── */
+.folder-doc-sheet {
+  width: 100%;
+  max-width: calc(800px * clamp(0.85, var(--folder-zoom, 1), 1.35));
+  transition: max-width var(--dur-fast) var(--ease-out);
+}
+#folder-doc-editor {
+  max-width: calc(800px * clamp(0.85, var(--folder-zoom, 1), 1.35));
+  font-size: calc(16px * var(--folder-zoom, 1));
+  padding: calc(40px * clamp(0.75, var(--folder-zoom, 1), 1.25));
+}
+
+/* ── Folder Notes Zoom Control & Default Reference PDF Pill ── */
+#folder-doc-zoom-ctrl {
+  display: inline-flex;
+  align-items: center;
+  background: var(--surface-paper);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-s);
+  padding: 2px;
+  gap: 2px;
+  flex-shrink: 0;
+}
+[data-skin="casebook"] #folder-doc-zoom-ctrl {
+  background: var(--surface-2);
+  border-color: var(--border);
+}
+.folder-zoom-btn,
+.folder-zoom-lbl {
+  border: none;
+  background: transparent;
+  color: var(--ink-muted);
+  font-family: var(--font-num);
+  font-variant-numeric: tabular-nums;
+  font-size: 11.5px;
+  font-weight: 600;
+  height: 24px;
+  border-radius: 3px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+}
+.folder-zoom-btn {
+  width: 24px;
+  font-size: 14px;
+  line-height: 1;
+}
+.folder-zoom-lbl {
+  min-width: 44px;
+  padding: 0 6px;
+}
+.folder-zoom-btn:hover,
+.folder-zoom-lbl:hover {
+  background: var(--surface-2);
+  color: var(--ink);
+}
+[data-skin="casebook"] .folder-zoom-btn:hover,
+[data-skin="casebook"] .folder-zoom-lbl:hover {
+  background: var(--cb-hover);
+  color: var(--ink);
+}
+
+#folder-doc-ref-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 320px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-paper);
+  color: var(--ink-muted);
+  font-family: var(--font-ui);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+}
+#folder-doc-ref-pill[hidden] {
+  display: none;
+}
+#folder-doc-ref-pill:hover {
+  border-color: var(--accent);
+  color: var(--ink);
+  background: var(--accent-soft);
+}
+#folder-doc-ref-pill.has-ref {
+  border-color: var(--border-strong);
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+[data-skin="casebook"] #folder-doc-ref-pill {
+  background: var(--surface-2);
+  border-color: var(--border);
+  color: var(--ink-muted);
+}
+[data-skin="casebook"] #folder-doc-ref-pill.has-ref {
+  background: var(--cb-accent-tint);
+  border-color: var(--cb-accent-rule);
+  color: var(--accent);
+}
+#folder-doc-ref-pill .icon {
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+}
+.folder-doc-ref-pill__label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ── Non-Destructive Codal Citation Highlighting (CSS Custom Highlight API) ── */
+::highlight(codal-ref) {
+  text-decoration: underline dotted var(--accent);
+  text-underline-offset: 3px;
+  background-color: var(--accent-soft);
+  color: inherit;
+}
+[data-skin="casebook"] ::highlight(codal-ref) {
+  text-decoration-color: var(--accent);
+  background-color: rgba(221, 108, 69, 0.16);
+}
+
+/* ── Codal Reference Hover / Locked Popover Card ── */
+.codal-ref-card {
+  position: fixed;
+  z-index: 1650;
+  width: min(460px, calc(100vw - 24px));
+  max-height: min(72vh, 580px);
+  display: flex;
+  flex-direction: column;
+  background: var(--surface-paper);
+  color: var(--ink);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-m);
+  box-shadow: 0 12px 32px rgba(17, 24, 34, 0.22);
+  overflow: hidden;
+  font-family: var(--font-ui);
+}
+[data-skin="casebook"] .codal-ref-card {
+  background: var(--surface);
+  border-color: var(--cb-rule-strong);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.52);
+}
+.codal-ref-card.is-pinned,
+.codal-ref-card.is-locked {
+  border-color: var(--accent);
+  box-shadow: 0 16px 40px rgba(17, 24, 34, 0.28), 0 0 0 1px var(--accent);
+}
+.codal-ref-card__hd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 12px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  cursor: move;
+  user-select: none;
+  flex-shrink: 0;
+}
+[data-skin="casebook"] .codal-ref-card__hd {
+  background: var(--surface-2);
+}
+.codal-ref-card__title-wrap {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 2px;
+}
+.codal-ref-card__title {
+  font-family: var(--font-display);
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.codal-ref-card__meta {
+  font-size: 11px;
+  color: var(--ink-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.codal-ref-card__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.codal-ref-card__btn {
+  border: 1px solid var(--border);
+  background: var(--surface-paper);
+  color: var(--ink-muted);
+  border-radius: var(--radius-s);
+  padding: 3px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  font-family: var(--font-ui);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+[data-skin="casebook"] .codal-ref-card__btn {
+  background: var(--surface);
+}
+.codal-ref-card__btn:hover {
+  border-color: var(--accent);
+  color: var(--ink);
+}
+.codal-ref-card__btn.is-active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+}
+
+.codal-ref-card__body {
+  padding: 10px 12px;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--ink);
+  overflow-y: auto;
+  max-height: 220px;
+  border-bottom: 1px solid var(--border);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.codal-par-hit {
+  display: block;
+  background: rgba(242, 223, 141, 0.38);
+  border-left: 3px solid var(--accent);
+  padding: 4px 8px;
+  margin: 4px -4px;
+  border-radius: 3px;
+}
+[data-skin="casebook"] .codal-par-hit {
+  background: rgba(221, 108, 69, 0.18);
+  border-left-color: var(--accent);
+}
+
+.codal-ref-card__anns {
+  padding: 8px 12px;
+  overflow-y: auto;
+  max-height: 170px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+}
+[data-skin="casebook"] .codal-ref-card__anns {
+  background: var(--cb-active, var(--surface));
+}
+.codal-ref-card__ann-item {
+  padding: 6px 8px;
+  border-radius: var(--radius-s);
+  border: 1px solid var(--border);
+  background: var(--surface-paper);
+  font-size: 12px;
+  line-height: 1.45;
+}
+[data-skin="casebook"] .codal-ref-card__ann-item {
+  background: var(--surface-2);
+}
+.codal-ref-card__ann-quote {
+  font-style: italic;
+  color: var(--ink-muted);
+  border-left: 2px solid var(--accent);
+  padding-left: 6px;
+  margin-bottom: 4px;
+}
+.codal-ref-card__ann-note {
+  color: var(--ink);
+}
+
+.codal-ref-card__add {
+  padding: 9px 12px;
+  background: var(--surface-paper);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  flex-shrink: 0;
+}
+[data-skin="casebook"] .codal-ref-card__add {
+  background: var(--surface-2);
+}
+.codal-ref-card__bullet-preview {
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-s);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 12px;
+  line-height: 1.45;
+  max-height: 90px;
+  overflow-y: auto;
+  outline: none;
+}
+.codal-ref-card__bullet-preview:focus {
+  border-color: var(--accent);
+}
+.codal-ref-card__add-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.codal-ref-card__tag-input {
+  flex: 1;
+  min-width: 120px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-s);
+  color: var(--ink);
+  font-family: var(--font-ui);
+  font-size: 11.5px;
+  padding: 4px 8px;
+  outline: none;
+}
+.codal-ref-card__tag-input:focus {
+  border-color: var(--accent);
+}
+
+/* ── PDF Highlight Backlinks Section (#ann-backlinks-section) & Topic Chip ── */
+.ann-backlinks {
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-2);
+  padding: 8px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.ann-backlinks[hidden] {
+  display: none !important;
+}
+[data-skin="casebook"] .ann-backlinks {
+  background: var(--cb-active, var(--surface-2));
+}
+.ann-backlinks__hd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--ink-muted);
+}
+.ann-backlinks__controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  font-weight: 500;
+  text-transform: none;
+  letter-spacing: normal;
+}
+.ann-backlinks__list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 170px;
+  overflow-y: auto;
+}
+.ann-backlink-item {
+  text-align: left;
+  width: 100%;
+  border: 1px solid var(--border);
+  background: var(--surface-paper);
+  color: var(--ink);
+  border-radius: var(--radius-s);
+  padding: 6px 8px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  transition: border-color var(--dur-fast) var(--ease-out), background var(--dur-fast) var(--ease-out);
+}
+[data-skin="casebook"] .ann-backlink-item {
+  background: var(--surface);
+}
+.ann-backlink-item:hover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.ann-backlink-folder {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--accent);
+}
+.ann-backlink-snippet {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--ink-muted);
+}
+
+.note-topic-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--accent-soft);
+  color: var(--accent);
+  cursor: pointer;
+  font-family: var(--font-ui);
+  max-width: 210px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.note-topic-chip:hover {
+  border-color: var(--accent);
+  filter: brightness(1.06);
+}
+[data-skin="casebook"] .note-topic-chip {
+  background: var(--cb-accent-tint);
+  border-color: var(--cb-accent-rule);
+}
+
+/* ── Transient Folder Jump Highlight Pulse ── */
+@keyframes folderRefFlash {
+  0% {
+    outline: 2px solid var(--accent);
+    box-shadow: 0 0 0 4px var(--accent-soft);
+    background-color: var(--accent-soft);
+  }
+  70% {
+    outline: 2px solid var(--accent);
+    box-shadow: 0 0 0 2px var(--accent-soft);
+    background-color: var(--accent-soft);
+  }
+  100% {
+    outline: 2px solid transparent;
+    box-shadow: 0 0 0 0 transparent;
+    background-color: transparent;
+  }
+}
+.folder-ref-flash {
+  border-radius: 4px;
+  animation: folderRefFlash 2.4s ease-out forwards;
+}
+
+/* ── Reference PDF Picker Modal (#mo-ref-pdf) ── */
+.ref-pdf-modal-box {
+  width: min(520px, 94vw);
+  max-height: 82vh;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.ref-pdf-modal-hd {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+.ref-pdf-modal-hd h3 {
+  margin: 0;
+}
+.ref-pdf-modal-subtitle {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  margin-top: 3px;
+}
+.ref-pdf-controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+#ref-pdf-search {
+  flex: 1;
+  min-width: 0;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-s);
+  color: var(--ink);
+  font-family: var(--font-ui);
+  font-size: 13px;
+  padding: 7px 10px;
+  outline: none;
+}
+[data-skin="casebook"] #ref-pdf-search {
+  background: var(--surface-2);
+}
+#ref-pdf-search:focus {
+  border-color: var(--accent);
+}
+.ref-pdf-scope-toggle-lbl {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.ref-pdf-list {
+  flex: 1;
+  min-height: 160px;
+  max-height: 44vh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-s);
+  background: var(--surface);
+}
+[data-skin="casebook"] .ref-pdf-list {
+  background: var(--surface-2);
+}
+.ref-pdf-item {
+  text-align: left;
+  width: 100%;
+  border: 1px solid transparent;
+  background: var(--surface-paper);
+  color: var(--ink);
+  border-radius: var(--radius-s);
+  padding: 8px 10px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-family: var(--font-ui);
+  font-size: 12.5px;
+}
+[data-skin="casebook"] .ref-pdf-item {
+  background: var(--surface);
+}
+.ref-pdf-item:hover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.ref-pdf-item.is-selected {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  font-weight: 600;
+}
+.ref-pdf-modal-acts {
+  margin-top: 2px;
+  justify-content: space-between;
+}
+
+
 
 
 

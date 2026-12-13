@@ -27,6 +27,8 @@ export const db = supabase.createClient(SURL, SKEY);
 
 const ARCHIVED_SUBJECTS_SETTING_KEY = 'archived_subjects_v1';
 const GROUP_NOTES_SETTING_KEY = 'subject_group_notes_v1';
+const CODAL_DEFAULT_PDFS_SETTING_KEY = 'codal_default_pdfs_v1';
+const LOCAL_CODAL_DEFAULT_PDFS_KEY = 'local_codal_default_pdfs_v1';
 const DEFAULT_PAGE_SYNC_COOLDOWN_MS = 10 * 60 * 1000;
 const FOLDER_META_COLS = 'id, subject_id, name, folder_type, sort_order, created_at, parent_folder_id';
 let _lastDefaultPageSyncAt = 0;
@@ -137,6 +139,83 @@ export async function dbSaveSubjectGroupNotes(map, { source = 'local' } = {}) {
   return cleanMap;
 }
 
+function _normalizeCodalDefaultPdfsIdMap(rawObj) {
+  if (!rawObj || typeof rawObj !== 'object' || Array.isArray(rawObj)) return {};
+  const out = {};
+  for (const [k, v] of Object.entries(rawObj)) {
+    if (typeof k !== 'string' || typeof v !== 'string') continue;
+    const cleanKey = k.trim();
+    const cleanVal = v.trim();
+    if (cleanKey && cleanVal) out[cleanKey] = cleanVal;
+  }
+  return out;
+}
+
+function _normalizeCodalDefaultPdfsMap(raw) {
+  let obj = raw;
+  if (typeof raw === 'string') {
+    try { obj = JSON.parse(raw); } catch { return null; }
+  }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+  const rawTs = Number(obj.updatedAt);
+  const updatedAt = Number.isFinite(rawTs) && rawTs >= 0 ? rawTs : 0;
+  return {
+    updatedAt,
+    subjects: _normalizeCodalDefaultPdfsIdMap(obj.subjects),
+    folders: _normalizeCodalDefaultPdfsIdMap(obj.folders),
+  };
+}
+
+/** Normalize { updatedAt, subjects, folders }, apply timestamp-wins merge against S.codalDefaultPdfs, and cache locally. */
+export function applyCodalDefaultPdfsMap(raw) {
+  const cur = _normalizeCodalDefaultPdfsMap(S.codalDefaultPdfs) || { updatedAt: 0, subjects: {}, folders: {} };
+  const incoming = _normalizeCodalDefaultPdfsMap(raw);
+  if (!incoming) {
+    S.codalDefaultPdfs = cur;
+    return cur;
+  }
+  if (incoming.updatedAt < cur.updatedAt) {
+    S.codalDefaultPdfs = cur;
+    return cur;
+  }
+  if (
+    incoming.updatedAt === 0 &&
+    cur.updatedAt === 0 &&
+    Object.keys(incoming.subjects).length === 0 &&
+    Object.keys(incoming.folders).length === 0 &&
+    (Object.keys(cur.subjects).length > 0 || Object.keys(cur.folders).length > 0)
+  ) {
+    S.codalDefaultPdfs = cur;
+    return cur;
+  }
+  S.codalDefaultPdfs = incoming;
+  safeStorageSet(LOCAL_CODAL_DEFAULT_PDFS_KEY, JSON.stringify(incoming));
+  return incoming;
+}
+
+/** Normalize & apply codal default PDFs map, persist to localStorage + app_settings, and notify listeners. */
+export async function dbSaveCodalDefaultPdfs(map, { source = 'local' } = {}) {
+  const prevTs = Number(S.codalDefaultPdfs?.updatedAt) || 0;
+  let parsed = map;
+  if (typeof map === 'string') {
+    try { parsed = JSON.parse(map); } catch { parsed = null; }
+  }
+  const candidate = (parsed && typeof parsed === 'object' && !Array.isArray(parsed))
+    ? { ...parsed }
+    : { subjects: {}, folders: {} };
+  const rawTs = Number(candidate.updatedAt);
+  if (!Number.isFinite(rawTs) || rawTs <= prevTs) {
+    candidate.updatedAt = Math.max(Date.now(), prevTs + 1);
+  }
+  const cleanMap = applyCodalDefaultPdfsMap(candidate);
+  await dbSetSetting(CODAL_DEFAULT_PDFS_SETTING_KEY, JSON.stringify(cleanMap));
+  broadcastSync({ type: 'CODAL_DEFAULT_PDFS_CHANGED', map: cleanMap });
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+    window.dispatchEvent(new CustomEvent('la:codal-default-pdfs-changed', { detail: { source } }));
+  }
+  return cleanMap;
+}
+
 // ── Load all library data (with offline local snapshot restore) ──
 export async function dbLoad(retries = 3, opts = {}) {
   const includeFolderNotes = !!opts?.includeFolderNotes;
@@ -144,13 +223,14 @@ export async function dbLoad(retries = 3, opts = {}) {
   try {
     if (typeof navigator !== 'undefined' && navigator.onLine === false) throw new Error('OFFLINE');
     const folderCols = includeFolderNotes ? '*' : FOLDER_META_COLS;
-    const [s, f, p, c, arch, gnotes] = await Promise.all([
+    const [s, f, p, c, arch, gnotes, codalDefs] = await Promise.all([
       dbFetchAll(() => db.from('subjects').select('*').order('created_at').order('id')),
       dbFetchAll(() => db.from('folders').select(folderCols).order('sort_order').order('created_at').order('id')),
       dbFetchAll(() => db.from('pdf_files').select('*').order('created_at').order('id')),
       dbFetchAll(() => db.from('color_categories').select('*').order('created_at').order('id')),
       db.from('app_settings').select('value').eq('key', ARCHIVED_SUBJECTS_SETTING_KEY).maybeSingle().then(r => r, err => ({ error: err })),
       db.from('app_settings').select('value').eq('key', GROUP_NOTES_SETTING_KEY).maybeSingle().then(r => r, err => ({ error: err })),
+      db.from('app_settings').select('value').eq('key', CODAL_DEFAULT_PDFS_SETTING_KEY).maybeSingle().then(r => r, err => ({ error: err })),
     ]);
     const firstErr = s.error || f.error || p.error || c.error;
     if (firstErr) {
@@ -199,6 +279,20 @@ export async function dbLoad(retries = 3, opts = {}) {
         applySubjectGroupNotesMap(gnotes.data.value);
         if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
           window.dispatchEvent(new CustomEvent('la:group-notes-changed', { detail: { source: 'sync' } }));
+        }
+      } catch {}
+    }
+    if (codalDefs && !codalDefs.error && codalDefs.data && typeof codalDefs.data.value === 'string') {
+      try {
+        const prevUpdatedAt = Number(S.codalDefaultPdfs?.updatedAt) || 0;
+        const merged = applyCodalDefaultPdfsMap(codalDefs.data.value);
+        if (
+          merged.updatedAt > prevUpdatedAt &&
+          typeof window !== 'undefined' &&
+          typeof window.dispatchEvent === 'function' &&
+          typeof CustomEvent === 'function'
+        ) {
+          window.dispatchEvent(new CustomEvent('la:codal-default-pdfs-changed', { detail: { source: 'sync' } }));
         }
       } catch {}
     }
@@ -283,6 +377,8 @@ export async function dbLoad(retries = 3, opts = {}) {
           }
           const rawGn = safeStorageGet(GROUP_NOTES_SETTING_KEY);
           if (rawGn) applySubjectGroupNotesMap(rawGn);
+          const rawCodalDefs = safeStorageGet(LOCAL_CODAL_DEFAULT_PDFS_KEY);
+          if (rawCodalDefs) applyCodalDefaultPdfsMap(rawCodalDefs);
         } catch {}
         syncOK(navigator.onLine ? 'Local Cache (DB Sync Error)' : 'Offline Mode (Local Cache)');
         console.log('[DB] Restored library from local offline snapshot');
@@ -584,6 +680,9 @@ export async function dbUpdateFolderNotes(id, notes) {
   }
   safeStorageSet('local_folder_notes_map', JSON.stringify(S.folderNotesMap));
   broadcastSync({ type: 'FOLDER_NOTES_CHANGED', folderId: id });
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+    window.dispatchEvent(new CustomEvent('la:folder-notes-updated', { detail: { folderId: id, notes } }));
+  }
 }
 
 export async function dbDelFolder(id) {

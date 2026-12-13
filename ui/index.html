@@ -423,10 +423,6 @@
           <svg class="icon" aria-hidden="true"><use href="#i-note"/></svg>
           <span>Notepad</span>
         </button>
-        <button class="tb-btn casebar__btn" id="btn-group-notes" title="Subject Group Notes (Google Docs)">
-          <svg class="icon" aria-hidden="true"><use href="#i-book"/></svg>
-          <span>Group Notes</span>
-        </button>
 
         <!-- Skin Toggle (Chancery & Folio Day / Darkroom Casebook Night) -->
         <button class="tb-btn casebar__btn" id="btn-theme-toggle" title="Switch Theme (Chancery &amp; Folio / Darkroom Casebook)">
@@ -463,10 +459,23 @@
          FOLDER DOCUMENT VIEWER
     ══════════════════════════════ -->
     <div id="folder-doc-viewer" class="folder-doc-viewer" style="display:none; flex:1; background:var(--surface); flex-direction:column; overflow-y:auto; padding:40px; align-items:center">
-      <div style="width:100%; max-width:800px; display:flex; flex-direction:column; flex:1">
-        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:20px">
-          <h2 id="folder-doc-title" class="folder-doc-title" style="margin:0; font-weight:600; color:var(--ink)">Folder Notes</h2>
-          <span id="folder-doc-save-lbl" style="font-size:12px; color:var(--ink-muted, var(--muted))"></span>
+      <div class="folder-doc-sheet" style="width:100%; display:flex; flex-direction:column; flex:1">
+        <div class="folder-doc-header" style="display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; margin-bottom:20px">
+          <div class="folder-doc-title-wrap" style="display:flex; align-items:center; gap:10px; min-width:0; flex-wrap:wrap">
+            <h2 id="folder-doc-title" class="folder-doc-title" style="margin:0; font-weight:600; color:var(--ink)">Folder Notes</h2>
+            <button type="button" id="folder-doc-ref-pill" class="folder-doc-ref-pill" title="View or change Default Reference PDF for this folder">
+              <svg class="icon" aria-hidden="true"><use href="#i-book"/></svg>
+              <span class="folder-doc-ref-pill__label">Set Reference PDF</span>
+            </button>
+          </div>
+          <div class="folder-doc-header-right" style="display:flex; align-items:center; gap:10px; margin-left:auto">
+            <div id="folder-doc-zoom-ctrl" class="folder-doc-zoom-ctrl" role="group" aria-label="Folder Notes zoom">
+              <button type="button" id="btn-folder-zout" class="folder-zoom-btn" title="Zoom out (Ctrl+-)" aria-label="Zoom out Folder Notes">−</button>
+              <button type="button" id="folder-zoom-lbl" class="folder-zoom-lbl" title="Reset Folder Notes zoom to 100% (Ctrl+0)">100%</button>
+              <button type="button" id="btn-folder-zin" class="folder-zoom-btn" title="Zoom in (Ctrl+=)" aria-label="Zoom in Folder Notes">+</button>
+            </div>
+            <span id="folder-doc-save-lbl" style="font-size:12px; color:var(--ink-muted, var(--muted))"></span>
+          </div>
         </div>
         <div class="fmt-bar folder-doc-toolbar" id="folder-doc-toolbar" style="position: sticky; top: -40px; z-index: 100; background: var(--surface); padding: 40px 0 12px 0; margin-top: -20px; margin-bottom:12px; display:flex; flex-wrap:wrap; gap:4px">
           <button class="folder-fmt-btn" data-cmd="bold" title="Bold"><b>B</b></button>
@@ -496,7 +505,7 @@
           <button class="folder-fmt-btn" id="folder-doc-link-pdf" title="Link a PDF from your library"><svg class="icon" aria-hidden="true"><use href="#i-book"/></svg><span>Link PDF</span></button>
           <button class="folder-fmt-btn" id="folder-doc-link-url" title="Insert Web Link"><svg class="icon" aria-hidden="true"><use href="#i-external"/></svg><span>Web Link</span></button>
         </div>
-        <div id="folder-doc-editor" class="folder-doc-editor" contenteditable="true" data-ph="Write general notes, provisions, or syllabus info for this folder..." spellcheck="true" style="flex:1; width:100%; min-height:800px; background:var(--surface-paper); color:var(--ink); border:1px solid var(--border, var(--rule)); padding:40px; font-size:16px; font-family:var(--font-ui); line-height:1.6; outline:none; border-radius:8px; box-shadow:var(--shadow-lift)"></div>
+        <div id="folder-doc-editor" class="folder-doc-editor" contenteditable="true" data-ph="Write general notes, provisions, or syllabus info for this folder..." spellcheck="true" style="flex:1; width:100%; min-height:800px; background:var(--surface-paper); color:var(--ink); border:1px solid var(--border, var(--rule)); font-family:var(--font-ui); line-height:1.6; outline:none; border-radius:8px; box-shadow:var(--shadow-lift)"></div>
       </div>
     </div>
 
@@ -851,6 +860,7 @@
         <svg class="icon" aria-hidden="true"><use href="#i-scale"/></svg><span>Case Summaries</span> <span class="aptab-badge" id="badge-case">0</span>
       </button>
     </div>
+    <div id="ann-backlinks-section" class="ann-backlinks" hidden></div>
     <div id="ann-notes"></div>
     <div id="add-note-area">
       <div id="note-editor" contenteditable="true" data-ph="Add a note, doctrine, citation…"></div>
@@ -1920,6 +1930,31 @@
   </div>
 </div>
 
+<!-- Default Reference PDF Picker Modal -->
+<div class="modal-ov" id="mo-ref-pdf" role="dialog" aria-modal="true" aria-labelledby="ref-pdf-modal-title">
+  <div class="modal-box ref-pdf-modal-box">
+    <div class="ref-pdf-modal-hd">
+      <div>
+        <h3 id="ref-pdf-modal-title">Set Default Reference PDF</h3>
+        <div id="ref-pdf-modal-subtitle" class="ref-pdf-modal-subtitle"></div>
+      </div>
+      <button type="button" class="btn-sec" id="ref-pdf-close-btn" data-close="mo-ref-pdf" aria-label="Close"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+    </div>
+    <div class="ref-pdf-controls">
+      <input type="search" id="ref-pdf-search" autocomplete="off" placeholder="Search PDFs in library…">
+      <label class="ref-pdf-scope-toggle-lbl">
+        <input type="checkbox" id="ref-pdf-scope-toggle">
+        <span>All subjects</span>
+      </label>
+    </div>
+    <div id="ref-pdf-list" class="ref-pdf-list"></div>
+    <div class="modal-acts ref-pdf-modal-acts">
+      <button type="button" class="btn-sec" id="ref-pdf-clear-btn">Clear Override</button>
+      <button type="button" class="btn-sec" data-close="mo-ref-pdf">Close</button>
+    </div>
+  </div>
+</div>
+
 <!-- Hidden file input -->
 <input type="file" id="pdf-file-in" accept="application/pdf" multiple>
 
@@ -2032,6 +2067,7 @@
   <div class="ctx-item" id="subj-ctx-archive"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="20" height="5" rx="1"/><path d="M4 9v9a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9"/><path d="M10 13h4"/></svg><span>Archive Subject</span></div>
   <div class="ctx-sep"></div>
   <div class="ctx-item" id="subj-ctx-group-notes"><svg class="icon" aria-hidden="true"><use href="#i-book"/></svg><span>Group Notes (Google Docs)</span></div>
+  <div class="ctx-item" id="subj-ctx-ref-pdf"><svg class="icon" aria-hidden="true"><use href="#i-book"/></svg><span>Set Default Reference PDF…</span></div>
   <div class="ctx-item" id="subj-ctx-add-fold"><svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg><span>New Folder</span></div>
   <div class="ctx-item" id="subj-ctx-rename"><svg class="icon" aria-hidden="true"><use href="#i-pen"/></svg><span>Rename Subject</span></div>
   <div class="ctx-sep"></div>

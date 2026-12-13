@@ -221,6 +221,30 @@ function ensureLibCtxMenuItems() {
       await makeFolderAvailableOffline(folderTarget);
     });
   }
+  if (!document.getElementById('lib-ctx-ref-pdf')) {
+    const refPdfItem = document.createElement('div');
+    refPdfItem.className = 'ctx-item';
+    refPdfItem.id = 'lib-ctx-ref-pdf';
+    setCtxItemLabel(refPdfItem, 'i-book', 'Set Reference PDF (Override)…');
+    const sylBtn = document.getElementById('lib-ctx-syllabus');
+    if (sylBtn && sylBtn.nextSibling) {
+      menu.insertBefore(refPdfItem, sylBtn.nextSibling);
+    } else if (sylBtn) {
+      menu.appendChild(refPdfItem);
+    } else {
+      const exportBtn = document.getElementById('lib-ctx-export-pdf');
+      if (exportBtn) menu.insertBefore(refPdfItem, exportBtn);
+      else menu.appendChild(refPdfItem);
+    }
+    refPdfItem.addEventListener('click', () => {
+      if (!_ctxTarget || !_ctxIsFolder || Array.isArray(_ctxTarget)) return;
+      const fold = _ctxTarget;
+      hideLibCtxMenu();
+      import('./codal-ref.js')
+        .then(m => m.openRefPdfPickerModal?.({ mode: 'folder', folderId: fold.id, subjectId: fold.subject_id }))
+        .catch(() => {});
+    });
+  }
   if (!document.getElementById('ctx-folder-offline-remove')) {
     const remFoldItem = document.createElement('div');
     remFoldItem.className = 'ctx-item';
@@ -383,6 +407,8 @@ function showLibCtxMenu(item, x, y, isFolder = false) {
   document.getElementById('lib-ctx-gdrive').style.display = hideSinglePdfItems ? 'none' : 'flex';
   const sylBtn = document.getElementById('lib-ctx-syllabus');
   if (sylBtn) sylBtn.style.display = (isFolder && !isMultiFolder) ? 'flex' : 'none';
+  const refPdfBtn = document.getElementById('lib-ctx-ref-pdf');
+  if (refPdfBtn) refPdfBtn.style.display = (isFolder && !isMultiFolder) ? 'flex' : 'none';
   if (exportBtn) exportBtn.style.display = 'flex';
   if (exportTablesBtn) exportTablesBtn.style.display = 'flex';
   if (printStudioBtn) printStudioBtn.style.display = 'flex';
@@ -896,6 +922,13 @@ export function initContextMenu() {
     hideLibCtxMenu();
     if (!subj) return;
     import('./group-notes.js').then(m => m.openGroupNotesForSubject?.(subj.id)).catch(() => {});
+  });
+
+  document.getElementById('subj-ctx-ref-pdf')?.addEventListener('click', () => {
+    const subj = _ctxSubj;
+    hideLibCtxMenu();
+    if (!subj) return;
+    import('./codal-ref.js').then(m => m.openRefPdfPickerModal?.({ mode: 'subject', subjectId: subj.id })).catch(() => {});
   });
 
   document.getElementById('subj-ctx-add-fold')?.addEventListener('click', () => {

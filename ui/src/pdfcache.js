@@ -6,21 +6,22 @@
 import { safeStorageSet, safeStorageGet, safeStorageRemove } from './storage.js';
 
 const DB_NAME = 'LegalAnnotatorCache';
-const DB_VERSION = 4;
+const DB_VERSION = 5;
 const STORE_NAME = 'pdf_blobs';
 const CONFIG_STORE = 'fs_config';
 const HISTORY_STORE = 'notepad_history';
 const GROUP_NOTES_STORE = 'group_notes_cache';
 const PDF_TEXT_INDEX_STORE = 'pdf_text_index';
+const CODAL_REF_STORE = 'codal_ref_cache';
 
 let _dbPromise = null;
 
 function getDB() {
   if (_dbPromise) return _dbPromise;
+  if (typeof indexedDB === 'undefined') {
+    return Promise.resolve(null);
+  }
   _dbPromise = new Promise((resolve) => {
-    if (typeof indexedDB === 'undefined') {
-      return resolve(null);
-    }
     let settled = false;
     const done = (val) => {
       if (settled) return;
@@ -50,6 +51,9 @@ function getDB() {
         }
         if (!db.objectStoreNames.contains(PDF_TEXT_INDEX_STORE)) {
           db.createObjectStore(PDF_TEXT_INDEX_STORE, { keyPath: 'pdf_id' });
+        }
+        if (!db.objectStoreNames.contains(CODAL_REF_STORE)) {
+          db.createObjectStore(CODAL_REF_STORE, { keyPath: 'key' });
         }
       };
       request.onsuccess = (e) => {
@@ -675,5 +679,48 @@ export async function listIndexedPdfIds() {
   } catch (err) {
     console.warn('[PDFCache] listIndexedPdfIds failed', err);
     return [];
+  }
+}
+
+// ── Codal Auto-Reference Cache (IDB v5: 'codal_ref_cache') ──
+export async function getCodalRefCache(key) {
+  if (!key) return null;
+  try {
+    const db = await getDB();
+    if (!db || !db.objectStoreNames.contains(CODAL_REF_STORE)) return null;
+    const res = await _idbGetWithTimeout(db, CODAL_REF_STORE, String(key), 2500);
+    return res || null;
+  } catch (err) {
+    console.warn('[PDFCache] getCodalRefCache failed', err);
+    return null;
+  }
+}
+
+export async function setCodalRefCache(record) {
+  if (!record || !record.key) return false;
+  try {
+    const db = await getDB();
+    if (!db || !db.objectStoreNames.contains(CODAL_REF_STORE)) return false;
+    const payload = {
+      ...record,
+      key: String(record.key),
+      updated_at: Number.isFinite(Number(record.updated_at)) ? Number(record.updated_at) : Date.now(),
+    };
+    return await _runIdbWrite(db, CODAL_REF_STORE, (store) => store.put(payload), 4000);
+  } catch (err) {
+    console.warn('[PDFCache] setCodalRefCache failed', err);
+    return false;
+  }
+}
+
+export async function deleteCodalRefCache(key) {
+  if (!key) return false;
+  try {
+    const db = await getDB();
+    if (!db || !db.objectStoreNames.contains(CODAL_REF_STORE)) return false;
+    return await _runIdbWrite(db, CODAL_REF_STORE, (store) => store.delete(String(key)), 3000);
+  } catch (err) {
+    console.warn('[PDFCache] deleteCodalRefCache failed', err);
+    return false;
   }
 }

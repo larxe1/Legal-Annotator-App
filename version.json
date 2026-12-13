@@ -1,7 +1,7 @@
 {
-    "version":  "1.33.0",
-    "build":  109,
-    "updatedAt":  "2026-12-07T08:35:47Z",
+    "version":  "1.34.0",
+    "build":  110,
+    "updatedAt":  "2026-12-13T12:38:29Z",
     "downloadUrl":  "https://github.com/larxe1/Legal-Annotator-App/releases/latest/download/Legal-Annotator.exe",
-    "notes":  "Add Subject Group Notes (read-only multi-Google-Doc reader with Drive picker, outline, and offline cache) and upgrade Ctrl+F into a unified focus-aware find bar with expandable multi-scope search across PDFs, Folder Notes, Notepads, Digests, Highlights, and Group Docs."
+    "notes":  "Clean up Folder Notes toolbar (remove top-bar Group Notes, hide PDF-only controls, guard Notepad), add Folder Notes zoom, add Subject/Folder Default Reference PDF inheritance, and add two-way Codal Auto-Reference hover cards with lock, bullet saving, and PDF highlight backlinks."
 }

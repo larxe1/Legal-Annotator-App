@@ -718,6 +718,12 @@ export async function openNotepad(pdfId, opts = {}) {
     renderNotepadHighlights();
     return;
   }
+  if (!S.curPDF) {
+    $panel()?.classList.remove('open');
+    closeNotepad();
+    toast('Open a PDF to use the PDF Notepad.');
+    return;
+  }
 
   const panel = $panel();
   const tabSeqAtStart = _tabSwitchSeq;
@@ -3553,20 +3559,18 @@ async function _manualSave() {
 
 export function initNotepad() {
   document.getElementById('btn-notepad')?.addEventListener('click', () => {
+    if (!S.curPDF) {
+      $panel()?.classList.remove('open');
+      closeNotepad();
+      toast('Open a PDF to use the PDF Notepad.');
+      return;
+    }
     const panel = $panel();
-    if (panel.classList.contains('open')) {
+    if (panel?.classList.contains('open')) {
       closeNotepad();
     } else {
-      if (S.curPDF) {
-        const trueId = S.curPDF.linked_pdf_id || S.curPDF.id;
-        openNotepad(trueId);
-      } else {
-        if ($notesEditor()) $notesEditor().innerHTML = '';
-        if ($digestEditor()) $digestEditor().innerHTML = '';
-        _applyNotepadTabLayout(_activeTab);
-        panel.classList.add('open');
-        renderNotepadHighlights(_activeTab === 'highlights');
-      }
+      const trueId = S.curPDF.linked_pdf_id || S.curPDF.id;
+      openNotepad(trueId);
     }
   });
 
