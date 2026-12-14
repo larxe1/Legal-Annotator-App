@@ -651,8 +651,11 @@ const CONST_HEADER_START_RE = new RegExp(
 
 const PROVISION_START_RE = /^(?:(Sections?|Secs?\.?|Articles?|Arts?\.?|Paragraphs?|Pars?\.?)\s+|(§§?)\s*)(\d+(?:-[A-Za-z0-9]+|[A-Za-z]+)?)(.*)$/i;
 
+const FORMERLY_ALT_RE =
+  /^\s*(\.?)\s*(?:\[\s*(?:formerly|old|prev\.?|previously)\s+(?:(Art\.?|Article|Sec\.?|Section)\s+)?(\d{1,4}(?:-[A-Za-z]{1,3}|[A-Za-z])?)(?:\s*\.)?(?:\s*[,;][^\]\n]{1,60})?\s*\]|\(\s*(?:formerly|old|prev\.?|previously)\s+(?:(Art\.?|Article|Sec\.?|Section)\s+)?(\d{1,4}(?:-[A-Za-z]{1,3}|[A-Za-z])?)(?:\s*\.)?(?:\s*[,;][^)\n]{1,60})?\s*\))(.*)$/i;
+
 const RENUMBERED_ALT_RE =
-  /^\s*(\.?)\s*(?:\[\s*((?:formerly|old|prev\.?|previously)\s+)?(?:(?:Art\.?|Article|Sec\.?|Section)\s+)?(\d{1,4}(?:-[A-Za-z]{1,3}|[A-Za-z])?)\s*\]|\(\s*((?:formerly|old|prev\.?|previously)\s+)?(?:(?:Art\.?|Article|Sec\.?|Section)\s+)?(\d{1,4}(?:-[A-Za-z]{1,3}|[A-Za-z])?)\s*\))(.*)$/i;
+  /^\s*(\.?)\s*(?:\[\s*((?:formerly|old|prev\.?|previously)\s+)?(?:(Art\.?|Article|Sec\.?|Section)\s+)?(\d{1,4}(?:-[A-Za-z]{1,3}|[A-Za-z])?)\s*\]|\(\s*((?:formerly|old|prev\.?|previously)\s+)?(?:(Art\.?|Article|Sec\.?|Section)\s+)?(\d{1,4}(?:-[A-Za-z]{1,3}|[A-Za-z])?)\s*\))(.*)$/i;
 
 function _expandBoundedNumericRange(startStr, endStr) {
   if (!/^\d{1,4}$/.test(startStr) || !/^\d{1,4}$/.test(endStr)) return null;
@@ -666,35 +669,53 @@ function _expandBoundedNumericRange(startStr, endStr) {
   return out;
 }
 
-function _extractRenumberedAltNums(primaryNum, rest) {
-  if (!rest) return { altNums: null, rest };
+function _extractRenumberedAltNums(primaryNum, rest, primaryKind = 'section') {
+  if (!rest) return { altNums: null, formerlyLabel: null, rest };
+
+  // 1. Explicit `(formerly Section 7)` / `(old Sec. 4)` / `[previously Art. 217]`
+  const fm = rest.match(FORMERLY_ALT_RE);
+  if (fm) {
+    const innerKindTok = fm[2] || fm[4] || '';
+    const altRaw = fm[3] || fm[5];
+    const remainder = (fm[6] || '').trim();
+    const altInt = parseInt(String(altRaw || ''), 10);
+    if (Number.isFinite(altInt)) {
+      let altKind = primaryKind || 'section';
+      if (/^art/i.test(innerKindTok)) altKind = 'article';
+      else if (/^sec/i.test(innerKindTok)) altKind = 'section';
+      const formerlyLabel = `formerly ${_formatProvisionShortLabel(altKind, altRaw)}`;
+      return { altNums: [altRaw], formerlyLabel, rest: remainder };
+    }
+  }
+
+  // 2. Bracketed / parenthetical numeric renumbering (`ART. 224. [217]`, `Art. 219 (212)`)
   const m = rest.match(RENUMBERED_ALT_RE);
-  if (!m) return { altNums: null, rest };
+  if (!m) return { altNums: null, formerlyLabel: null, rest };
 
   const hadPeriod = Boolean(m[1]);
-  const hasExplicitKw = Boolean(m[2] || m[4]) || /\b(?:Art\.?|Article|Sec\.?|Section)\b/i.test(m[0]);
-  const altRaw = m[3] || m[5];
-  const remainder = (m[6] || '').trim();
+  const hasExplicitKw = Boolean(m[2] || m[3] || m[5] || m[6]);
+  const altRaw = m[4] || m[7];
+  const remainder = (m[8] || '').trim();
   const primaryInt = parseInt(String(primaryNum || ''), 10);
   const altInt = parseInt(String(altRaw || ''), 10);
 
-  if (!Number.isFinite(altInt)) return { altNums: null, rest };
+  if (!Number.isFinite(altInt)) return { altNums: null, formerlyLabel: null, rest };
 
   if (!hasExplicitKw) {
     // Reject single-digit paragraph markers like (1) or [1]
-    if (altInt < 10) return { altNums: null, rest };
+    if (altInt < 10) return { altNums: null, formerlyLabel: null, rest };
     // Reject 4-digit years like Article 2205 (2007)
     if (altInt >= 1900 && altInt <= 2100 && (!Number.isFinite(primaryInt) || Math.abs(primaryInt - altInt) > 50)) {
-      return { altNums: null, rest };
+      return { altNums: null, formerlyLabel: null, rest };
     }
     const isArticleScale =
       altInt >= 100 ||
       (Number.isFinite(primaryInt) && primaryInt >= 20 && Math.abs(primaryInt - altInt) <= 30) ||
       (hadPeriod && altInt >= 10);
-    if (!isArticleScale) return { altNums: null, rest };
+    if (!isArticleScale) return { altNums: null, formerlyLabel: null, rest };
   }
 
-  return { altNums: [altRaw], rest: remainder };
+  return { altNums: [altRaw], formerlyLabel: null, rest: remainder };
 }
 
 function _parseTrailingNumberListOrRange(firstNumToken, rest, allowList) {
@@ -909,6 +930,14 @@ function _detectProvisionHeader(line, prevLineWasBreak, currentSec = null) {
     if (parsedNums.rejectedLargeRange) return null;
 
     let rest = parsedNums.rest;
+    let constAltNums = null;
+    let constFormerlyLabel = null;
+    if (!parsedNums.expandedNums) {
+      const altRes = _extractRenumberedAltNums(parsedNums.num, rest, 'section');
+      constAltNums = altRes.altNums;
+      constFormerlyLabel = altRes.formerlyLabel;
+      rest = altRes.rest;
+    }
     let declaredPars = null;
     if (!parsedNums.expandedNums) {
       const parParsed = _parseConstitutionalDeclaredPars(rest);
@@ -937,6 +966,12 @@ function _detectProvisionHeader(line, prevLineWasBreak, currentSec = null) {
       rawLabel,
       parentArticleRoman: roman,
     };
+    if (constAltNums && constAltNums.length) {
+      sectionNumber.altNums = constAltNums;
+    }
+    if (constFormerlyLabel) {
+      sectionNumber.formerlyLabel = constFormerlyLabel;
+    }
 
     return {
       sectionHeading,
@@ -966,12 +1001,15 @@ function _detectProvisionHeader(line, prevLineWasBreak, currentSec = null) {
   const expandedNums = parsedNums.expandedNums;
   rest = parsedNums.rest;
 
-  // Check renumbered altNums (e.g. `ART. 224. [217]`, `Art. 297 [282]`, `Art. 219 (212)`)
-  // BEFORE PROVISION_PAR_SUFFIX_RE so `[217]` / `[92]` is never confused with a paragraph marker.
+  // Check renumbered altNums (e.g. `ART. 224. [217]`, `Section 6 (formerly Section 7).`, `Art. 219 (212)`)
+  // BEFORE PROVISION_PAR_SUFFIX_RE so `[217]` / `(formerly Section 7)` is never confused with a paragraph marker.
+  const preliminaryKind = /^art/i.test(rawPrefix) ? 'article' : /^par/i.test(rawPrefix) ? 'paragraph' : 'section';
   let altNums = null;
-  if (!expandedNums && !/^par/i.test(rawPrefix)) {
-    const altRes = _extractRenumberedAltNums(num, rest);
+  let formerlyLabel = null;
+  if (!expandedNums && preliminaryKind !== 'paragraph') {
+    const altRes = _extractRenumberedAltNums(num, rest, preliminaryKind);
     altNums = altRes.altNums;
+    formerlyLabel = altRes.formerlyLabel;
     rest = altRes.rest;
   }
 
@@ -1015,6 +1053,9 @@ function _detectProvisionHeader(line, prevLineWasBreak, currentSec = null) {
   const sectionNumber = { kind, num, rawLabel };
   if (altNums && altNums.length) {
     sectionNumber.altNums = altNums;
+  }
+  if (formerlyLabel) {
+    sectionNumber.formerlyLabel = formerlyLabel;
   }
 
   return {
@@ -1507,6 +1548,14 @@ function _buildHeaderAnchorCandidates(section, rawCodalQuote) {
   const titleVariants = [title, strippedStatuteTitle].filter((t, idx, arr) => t && arr.indexOf(t) === idx);
   if (sn && sn.num) {
     if (sn.kind === 'section') {
+      if (Array.isArray(sn.altNums) && sn.altNums.length > 0) {
+        for (const alt of sn.altNums) {
+          for (const tv of titleVariants) {
+            addCand(`Sec. ${sn.num} [${alt}]. ${tv}`);
+            addCand(`Section ${sn.num} [${alt}]. ${tv}`);
+          }
+        }
+      }
       for (const tv of titleVariants) {
         addCand(`Sec. ${sn.num}. ${tv}`);
         addCand(`Section ${sn.num}. ${tv}`);
@@ -1742,6 +1791,7 @@ export function parseCodalAnnotations(rawText) {
     let currentParagraph = null;
     let mode = 'preamble'; // 'preamble' | 'overview' | 'phrases' | 'permutations' | 'paragraph'
     let quotePhaseOpen = true;
+    let italicQuoteOpen = false;
     let activeContainerPhrase = false;
     let phrasesBlockHasQuoted = false;
 
@@ -1782,10 +1832,26 @@ export function parseCodalAnnotations(rawText) {
       const line = raw.bodyLines[i];
       const trimmed = line.trim();
 
-      // Leading `>` blockquote capture as codalQuote
+      // Leading `>` blockquote or standalone italicized codal quote (`*"When a person..."*`) capture as codalQuote
       if (quotePhaseOpen && mode === 'preamble') {
         if (!trimmed) {
-          if (quoteLines.length > 0) {
+          if (italicQuoteOpen) {
+            let j = i + 1;
+            while (j < raw.bodyLines.length && !raw.bodyLines[j].trim()) j++;
+            const nextT = j < raw.bodyLines.length ? raw.bodyLines[j].trim() : '';
+            if (
+              nextT &&
+              !/^#{1,6}\s+/.test(nextT) &&
+              !/^[•\-\*]\s+/.test(nextT) &&
+              !/^\|/.test(nextT) &&
+              !(_detectSubheadingCandidate(nextT) && _classifySubheading(_detectSubheadingCandidate(nextT).text))
+            ) {
+              quoteLines.push('');
+              continue;
+            }
+            italicQuoteOpen = false;
+            quotePhaseOpen = false;
+          } else if (quoteLines.length > 0) {
             // Look ahead: if next non-empty line is still `>`, keep quote open
             let j = i + 1;
             while (j < raw.bodyLines.length && !raw.bodyLines[j].trim()) j++;
@@ -1799,6 +1865,34 @@ export function parseCodalAnnotations(rawText) {
         }
         if (/^>/.test(trimmed)) {
           quoteLines.push(trimmed.replace(/^>\s?/, ''));
+          continue;
+        }
+        if (italicQuoteOpen) {
+          const isBreakLine =
+            /^#{1,6}\s+/.test(trimmed) ||
+            /^[•\-\*]\s+/.test(trimmed) ||
+            /^\|/.test(trimmed) ||
+            Boolean(_detectSubheadingCandidate(trimmed) && _classifySubheading(_detectSubheadingCandidate(trimmed).text));
+          if (!isBreakLine) {
+            quoteLines.push(trimmed);
+            if (/(?:["”]\*{1,2}|\*{1,2}["”]|["”]_{1,2}|_{1,2}["”])$/.test(trimmed)) {
+              italicQuoteOpen = false;
+              quotePhaseOpen = false;
+            }
+            continue;
+          }
+          italicQuoteOpen = false;
+          quotePhaseOpen = false;
+        } else if (
+          quoteLines.length === 0 &&
+          /^(?:\*(?=["“])|\*\*["“]|_(?=["“])|__["“]|["“]\*{1,2}(?!\s)|["“]_{1,2}(?!\s))/.test(trimmed)
+        ) {
+          quoteLines.push(trimmed);
+          if (/(?:["”]\*{1,2}|\*{1,2}["”]|["”]_{1,2}|_{1,2}["”])$/.test(trimmed)) {
+            quotePhaseOpen = false;
+          } else {
+            italicQuoteOpen = true;
+          }
           continue;
         }
         quotePhaseOpen = false;
@@ -1995,11 +2089,32 @@ export function parseCodalAnnotations(rawText) {
     flushParagraph();
 
     const rawCodalQuote = quoteLines.join('\n').trim();
-    sec.codalQuote = rawCodalQuote
+    let cleanedQuote = rawCodalQuote;
+    // Strip outer multi-line italic/bold wrapper if the entire quote block is wrapped (e.g. `*"...\n\n..."*`)
+    if (/^(\*{1,2}|_{1,2})(?=["“\w])/.test(cleanedQuote)) {
+      const openWrap = cleanedQuote.match(/^(\*{1,2}|_{1,2})/)[1];
+      if (cleanedQuote.endsWith(openWrap) && cleanedQuote.length > openWrap.length * 2) {
+        cleanedQuote = cleanedQuote.slice(openWrap.length, cleanedQuote.length - openWrap.length).trim();
+      }
+    }
+    sec.codalQuote = cleanedQuote
       .split('\n')
       .map(l => _stripInlineMd(l))
       .join('\n')
       .trim();
+    if (
+      (sec.codalQuote.startsWith('"') && sec.codalQuote.endsWith('"') && sec.codalQuote.length >= 2) ||
+      (sec.codalQuote.startsWith('“') && sec.codalQuote.endsWith('”') && sec.codalQuote.length >= 2)
+    ) {
+      const openCh = sec.codalQuote[0];
+      const closeCh = openCh === '“' ? '”' : '"';
+      const innerQ = sec.codalQuote.slice(1, -1).trim();
+      const firstClose = innerQ.indexOf(closeCh);
+      const firstOpen = innerQ.indexOf(openCh);
+      if (firstClose === -1 || (firstOpen >= 0 && firstOpen < firstClose)) {
+        sec.codalQuote = innerQ;
+      }
+    }
 
     sec.overviewMarkdown = _cleanSectionMarkdown(overviewLines);
     sec.permutationsMarkdown = _cleanSectionMarkdown(permutationsLines);
@@ -3476,7 +3591,101 @@ const MATCH_STOP_WORDS = new Set([
   'at', 'it', 'its', 'from', 'has', 'have', 'had', 'if', 'all', 'such', 'which', 'who',
 ]);
 
-const TRAILING_HISTORICAL_TAG_RE = /\s*\((?:\d+[a-z]?|n|cir\.[^)]+|as\s+amended[^)]+)\)\.?\s*$/i;
+const TRAILING_HISTORICAL_TAG_RE =
+  /\s*\((?:\d+[a-z]?(?:\s*[;,]\s*[^)]{1,140})?|n(?:\s*[;,]\s*[^)]{1,140})?|cir\.?[^)]{0,140}|(?:as\s+)?(?:amended|revised|modified|inserted|renumbered|repealed)[^)]{0,140}|(?:sec\.?|section|art\.?|article|rule|r\.?\s*a\.?|p\.?\s*d\.?|b\.?\s*p\.?|a\.?\s*m\.?|e\.?\s*o\.?|c\.?\s*a\.?)\s*[^)]{1,140})\)\.?\s*$/i;
+
+function _countExactMultisetOverlap(qWordFreq, winWords, sIdx, eIdx) {
+  const seen = new Map();
+  let matched = 0;
+  for (let k = sIdx; k < eIdx; k++) {
+    const w = winWords[k].word;
+    const target = qWordFreq.get(w);
+    if (!target) continue;
+    const prev = seen.get(w) || 0;
+    if (prev < target) {
+      seen.set(w, prev + 1);
+      matched++;
+    }
+  }
+  return matched;
+}
+
+function _selectTopSlidingCandidateStarts(winWords, qWordFreq, contentFreq, windowLen, maxStarts, minExactRatio = 0) {
+  const W = winWords.length;
+  if (!W) return [];
+  const winSize = Math.max(1, Math.min(W, windowLen));
+  const qCounts = new Map();
+  const cCounts = new Map();
+  let qMatched = 0;
+  let cMatched = 0;
+
+  for (let i = 0; i < winSize; i++) {
+    const w = winWords[i].word;
+    const qt = qWordFreq.get(w);
+    if (qt) {
+      const nc = (qCounts.get(w) || 0) + 1;
+      qCounts.set(w, nc);
+      if (nc <= qt) qMatched++;
+    }
+    const ct = contentFreq.get(w);
+    if (ct) {
+      const ncc = (cCounts.get(w) || 0) + 1;
+      cCounts.set(w, ncc);
+      if (ncc <= ct) cMatched++;
+    }
+  }
+
+  const totalQ = Array.from(qWordFreq.values()).reduce((a, b) => a + b, 0);
+  const minQ = minExactRatio > 0 ? Math.floor(totalQ * minExactRatio) : 1;
+  const scored = [];
+
+  for (let s = 0; s < W; s++) {
+    if (qMatched >= minQ && (cMatched > 0 || contentFreq.size === 0 || minExactRatio === 0)) {
+      const startW = winWords[s].word;
+      const startBonus = (contentFreq.has(startW) ? 2 : 0) + (qWordFreq.has(startW) ? 1 : 0);
+      scored.push({ s, score: cMatched * 3 + qMatched + startBonus, qMatched });
+    }
+    // Slide left edge off
+    const outW = winWords[s].word;
+    const outQt = qWordFreq.get(outW);
+    if (outQt) {
+      const prev = qCounts.get(outW) || 0;
+      if (prev <= outQt) qMatched--;
+      if (prev <= 1) qCounts.delete(outW);
+      else qCounts.set(outW, prev - 1);
+    }
+    const outCt = contentFreq.get(outW);
+    if (outCt) {
+      const prevC = cCounts.get(outW) || 0;
+      if (prevC <= outCt) cMatched--;
+      if (prevC <= 1) cCounts.delete(outW);
+      else cCounts.set(outW, prevC - 1);
+    }
+    // Slide right edge in
+    const inIdx = s + winSize;
+    if (inIdx < W) {
+      const inW = winWords[inIdx].word;
+      const inQt = qWordFreq.get(inW);
+      if (inQt) {
+        const nc = (qCounts.get(inW) || 0) + 1;
+        qCounts.set(inW, nc);
+        if (nc <= inQt) qMatched++;
+      }
+      const inCt = contentFreq.get(inW);
+      if (inCt) {
+        const ncc = (cCounts.get(inW) || 0) + 1;
+        cCounts.set(inW, ncc);
+        if (ncc <= inCt) cMatched++;
+      }
+    }
+  }
+
+  if (scored.length <= maxStarts) {
+    return scored.map(x => x.s);
+  }
+  scored.sort((a, b) => b.score - a.score || a.s - b.s);
+  return scored.slice(0, maxStarts).map(x => x.s);
+}
 
 function _fuzzyMatchInRange(stream, queryText, rawMin, rawMax) {
   const qAlnum = _normalizeStringForAlnum(queryText);
@@ -3501,69 +3710,172 @@ function _fuzzyMatchInRange(stream, queryText, rawMin, rawMax) {
   }
   if (!winWords.length) return null;
 
-  // Build candidate start indices using meaningful content words (exact, prefix-3, or edit dist <= 1)
-  const contentWords = qWords.filter(w => w.length >= 3 && !MATCH_STOP_WORDS.has(w));
-  const anchorWords = contentWords.length ? contentWords : qWords;
-  const qSet = new Set(anchorWords);
-  const qPrefixes = new Set(anchorWords.filter(w => w.length >= 3).map(w => w.slice(0, 3)));
-  const candidateStarts = new Set();
-
-  for (let wi = 0; wi < winWords.length; wi++) {
-    const w = winWords[wi].word;
-    let isAnchor = qSet.has(w) || (w.length >= 3 && qPrefixes.has(w.slice(0, 3)));
-    if (!isAnchor && w.length >= 4) {
-      for (let ai = 0; ai < anchorWords.length; ai++) {
-        if (Math.abs(anchorWords[ai].length - w.length) <= 1 && _levenshtein(anchorWords[ai], w) <= 1) {
-          isAnchor = true;
-          break;
-        }
-      }
-    }
-    if (isAnchor) {
-      for (let offset = 0; offset <= Math.min(M, 3); offset++) {
-        const s = wi - offset;
-        if (s >= 0) candidateStarts.add(s);
-      }
-    }
-  }
-
-  if (candidateStarts.size === 0) return null;
-
-  let best = null;
+  const MAX_CANDIDATE_STARTS = 600;
   const minL = Math.max(1, M - 2);
   const maxL = M + 2;
 
-  for (const sIdx of candidateStarts) {
+  const contentWords = qWords.filter(w => w.length >= 3 && !MATCH_STOP_WORDS.has(w));
+  const anchorWords = contentWords.length ? contentWords : qWords;
+  const qWordFreq = new Map();
+  for (const w of qWords) qWordFreq.set(w, (qWordFreq.get(w) || 0) + 1);
+  const contentFreq = new Map();
+  for (const w of contentWords) contentFreq.set(w, (contentFreq.get(w) || 0) + 1);
+
+  let candidateStarts = [];
+
+  if (M >= 6) {
+    // O(W) sliding-window multiset overlap ranks candidate starts cleanly across long sections
+    // without missing matches near the end of 24,000-char windows or running O(W * M) Levenshtein.
+    candidateStarts = _selectTopSlidingCandidateStarts(
+      winWords,
+      qWordFreq,
+      contentFreq,
+      maxL,
+      MAX_CANDIDATE_STARTS,
+      0.40
+    );
+  } else {
+    // Short queries (1-5 words): keep exact, prefix-3, and edit-distance <= 1 anchor discovery
+    const qSet = new Set(anchorWords);
+    const qPrefixes = new Set(anchorWords.filter(w => w.length >= 3).map(w => w.slice(0, 3)));
+    const startSet = new Set();
+    const allowEditDistAnchor = winWords.length <= 1500 && anchorWords.length <= 6;
+
+    for (let wi = 0; wi < winWords.length; wi++) {
+      const w = winWords[wi].word;
+      let isAnchor = qSet.has(w) || (w.length >= 3 && qPrefixes.has(w.slice(0, 3)));
+      if (!isAnchor && allowEditDistAnchor && w.length >= 4) {
+        for (let ai = 0; ai < anchorWords.length; ai++) {
+          if (Math.abs(anchorWords[ai].length - w.length) <= 1 && _levenshtein(anchorWords[ai], w) <= 1) {
+            isAnchor = true;
+            break;
+          }
+        }
+      }
+      if (isAnchor) {
+        for (let offset = 0; offset <= Math.min(M, 3); offset++) {
+          const s = wi - offset;
+          if (s >= 0) startSet.add(s);
+        }
+      }
+    }
+
+    if (startSet.size <= MAX_CANDIDATE_STARTS) {
+      candidateStarts = Array.from(startSet);
+    } else {
+      const ranked = Array.from(startSet).map(s => ({
+        s,
+        hits: _countExactMultisetOverlap(qWordFreq, winWords, s, Math.min(winWords.length, s + maxL)),
+      }));
+      ranked.sort((a, b) => b.hits - a.hits || a.s - b.s);
+      candidateStarts = ranked.slice(0, MAX_CANDIDATE_STARTS).map(x => x.s);
+    }
+  }
+
+  if (candidateStarts.length === 0) return null;
+
+  let best = null;
+  const qPrefixSet = M >= 4 && M < 8
+    ? new Set(qWords.filter(w => w.length >= 3).map(w => w.slice(0, 3)))
+    : null;
+
+  for (let si = 0; si < candidateStarts.length; si++) {
+    const sIdx = candidateStarts[si];
+    const maxEnd = Math.min(winWords.length, sIdx + maxL);
+    if (sIdx + minL > winWords.length) continue;
+
+    // Upper-bound O(M) bag-of-words pre-filter across [sIdx, maxEnd) BEFORE string building / similarity
+    if (M >= 4) {
+      const upperExact = _countExactMultisetOverlap(qWordFreq, winWords, sIdx, maxEnd);
+      if (M >= 8) {
+        if (upperExact / M < 0.45) continue;
+        if (contentWords.length >= 3) {
+          const upperContent = _countExactMultisetOverlap(contentFreq, winWords, sIdx, maxEnd);
+          if (upperContent / contentWords.length < 0.30) continue;
+        }
+      } else if (upperExact / M < 0.45 && qPrefixSet) {
+        let pHits = 0;
+        for (let k = sIdx; k < maxEnd; k++) {
+          const w = winWords[k].word;
+          if (w.length >= 3 && qPrefixSet.has(w.slice(0, 3))) pHits++;
+        }
+        if (Math.min(M, Math.max(upperExact, pHits)) / M < 0.45) continue;
+      }
+    }
+
     for (let L = minL; L <= maxL; L++) {
       const eIdx = sIdx + L;
       if (eIdx > winWords.length) continue;
+
+      // O(M) exact multiset overlap check BEFORE _stringSimilarity / _levenshtein
+      const exactMatched = _countExactMultisetOverlap(qWordFreq, winWords, sIdx, eIdx);
+      if (M >= 8 && exactMatched / M < 0.45) continue;
 
       const candWords = [];
       for (let k = sIdx; k < eIdx; k++) candWords.push(winWords[k].word);
       const candStr = candWords.join(' ');
 
       // Fast length ratio filter
-      const lenRatio = Math.min(qAlnum.length, candStr.length) / Math.max(qAlnum.length, candStr.length);
+      const maxStrLen = Math.max(qAlnum.length, candStr.length);
+      const lenRatio = Math.min(qAlnum.length, candStr.length) / maxStrLen;
       if (lenRatio < 0.6) continue;
 
-      const charSim = _stringSimilarity(qAlnum, candStr);
+      // For long strings (> 200 chars), use O(N) _textSimilarityFast instead of O(N*M) Levenshtein
+      const charSim = maxStrLen > 200
+        ? _textSimilarityFast(qAlnum, candStr)
+        : _stringSimilarity(qAlnum, candStr);
       if (charSim < 0.65) continue;
 
-      // Token overlap (counting exact or fuzzy word match >= 0.75)
-      let matchedTokens = 0;
-      for (let qi = 0; qi < M; qi++) {
-        const qw = qWords[qi];
-        let hit = false;
-        for (let ci = 0; ci < candWords.length; ci++) {
-          const cw = candWords[ci];
-          if (qw === cw) { hit = true; break; }
-          if (Math.abs(qw.length - cw.length) <= 2 && _stringSimilarity(qw, cw) >= 0.75) {
-            hit = true;
-            break;
+      // Token overlap: reuse exact multiset count and only fuzzy-compare remaining unmatched words
+      let matchedTokens = exactMatched;
+      if (matchedTokens < M) {
+        if (M <= 24) {
+          const candRem = new Map();
+          for (const cw of candWords) candRem.set(cw, (candRem.get(cw) || 0) + 1);
+          const unmatchedQ = [];
+          for (let qi = 0; qi < M; qi++) {
+            const qw = qWords[qi];
+            const rem = candRem.get(qw) || 0;
+            if (rem > 0) {
+              candRem.set(qw, rem - 1);
+            } else {
+              unmatchedQ.push(qw);
+            }
+          }
+          const unmatchedC = [];
+          for (const [cw, cnt] of candRem.entries()) {
+            for (let c = 0; c < cnt; c++) unmatchedC.push(cw);
+          }
+          for (let ui = 0; ui < unmatchedQ.length; ui++) {
+            const qw = unmatchedQ[ui];
+            for (let ci = 0; ci < unmatchedC.length; ci++) {
+              const cw = unmatchedC[ci];
+              if (Math.abs(qw.length - cw.length) <= 2 && _stringSimilarity(qw, cw) >= 0.75) {
+                matchedTokens++;
+                break;
+              }
+            }
+          }
+        } else {
+          // For long phrases (M > 24), check fast 4-char prefix match on unmatched words (O(M))
+          const candPrefix4 = new Set();
+          for (let ci = 0; ci < candWords.length; ci++) {
+            if (candWords[ci].length >= 4) candPrefix4.add(candWords[ci].slice(0, 4));
+          }
+          const candRem = new Map();
+          for (const cw of candWords) candRem.set(cw, (candRem.get(cw) || 0) + 1);
+          for (let qi = 0; qi < M; qi++) {
+            const qw = qWords[qi];
+            const rem = candRem.get(qw) || 0;
+            if (rem > 0) {
+              candRem.set(qw, rem - 1);
+            } else if (qw.length >= 4 && candPrefix4.has(qw.slice(0, 4))) {
+              matchedTokens++;
+            }
           }
         }
-        if (hit) matchedTokens++;
       }
+
       const tokOverlap = matchedTokens / M;
       const confidence = Math.min(0.95, 0.65 * charSim + 0.35 * tokOverlap);
 
@@ -3889,6 +4201,27 @@ function _htmlToPlainForSimilarity(html) {
   return _normalizeStringForAlnum(stripped);
 }
 
+function _charTrigramDice(a, b) {
+  if (a.length < 3 || b.length < 3) return _stringSimilarity(a, b);
+  const mapA = new Map();
+  const lenA = a.length - 2;
+  for (let i = 0; i < lenA; i++) {
+    const key = a.charCodeAt(i) * 65536 + a.charCodeAt(i + 1) * 256 + a.charCodeAt(i + 2);
+    mapA.set(key, (mapA.get(key) || 0) + 1);
+  }
+  let common = 0;
+  const lenB = b.length - 2;
+  for (let i = 0; i < lenB; i++) {
+    const key = b.charCodeAt(i) * 65536 + b.charCodeAt(i + 1) * 256 + b.charCodeAt(i + 2);
+    const cnt = mapA.get(key) || 0;
+    if (cnt > 0) {
+      common++;
+      mapA.set(key, cnt - 1);
+    }
+  }
+  return (2 * common) / (lenA + lenB);
+}
+
 function _textSimilarityFast(a, b) {
   if (!a && !b) return 1;
   if (!a || !b) return 0;
@@ -3896,10 +4229,12 @@ function _textSimilarityFast(a, b) {
   const maxLen = Math.max(a.length, b.length);
   const minLen = Math.min(a.length, b.length);
   if (minLen / maxLen < 0.65) return minLen / maxLen;
-  if (maxLen <= 1500) {
+  if (maxLen <= 200) {
     return _stringSimilarity(a, b);
   }
-  // For very long notes, combine word-set overlap with prefix similarity
+  // For medium/long texts (> 200 chars), O(N) character-trigram Dice + word-bag similarity
+  // preserves OCR-typo accuracy while eliminating O(N*M) Levenshtein stalls.
+  const triSim = _charTrigramDice(a, b);
   const aWords = a.split(' ').filter(Boolean);
   const bWords = b.split(' ').filter(Boolean);
   const aFreq = new Map();
@@ -3913,8 +4248,7 @@ function _textSimilarityFast(a, b) {
     }
   }
   const bagSim = (2 * common) / Math.max(1, aWords.length + bWords.length);
-  const prefixSim = _stringSimilarity(a.slice(0, 600), b.slice(0, 600));
-  return 0.6 * bagSim + 0.4 * prefixSim;
+  return 0.65 * triSim + 0.35 * bagSim;
 }
 
 function _normalizeAnnRects(ann) {
@@ -4446,22 +4780,41 @@ function _findClosestPartialMatchInRange(stream, queryText, rawMin, rawMax) {
   }
   if (!winWords.length) return null;
 
+  const MAX_STARTS = M >= 15 ? 160 : 599;
+  const minL = Math.max(1, M - 2);
+  const maxL = Math.min(winWords.length, M + 2);
+
   const contentWords = qWords.filter(w => w.length >= 3 && !MATCH_STOP_WORDS.has(w));
   const anchorWords = contentWords.length ? contentWords : qWords;
-  const qSet = new Set(anchorWords);
-  const qPrefixes = new Set(anchorWords.filter(w => w.length >= 3).map(w => w.slice(0, 3)));
-  const candidateStarts = [];
-  const seenStarts = new Set();
+  const qWordFreq = new Map();
+  for (const w of qWords) qWordFreq.set(w, (qWordFreq.get(w) || 0) + 1);
+  const contentFreq = new Map();
+  for (const w of contentWords) contentFreq.set(w, (contentFreq.get(w) || 0) + 1);
 
-  for (let wi = 0; wi < winWords.length && candidateStarts.length < 600; wi++) {
-    const w = winWords[wi].word;
-    if (qSet.has(w) || (w.length >= 3 && qPrefixes.has(w.slice(0, 3)))) {
-      for (let off = 0; off <= Math.min(M, 2); off++) {
-        const s = wi - off;
-        if (s >= 0 && !seenStarts.has(s)) {
-          seenStarts.add(s);
-          candidateStarts.push(s);
-          if (candidateStarts.length >= 600) break;
+  // Rank candidate starts across the entire window using O(W) sliding-window overlap (capped < 600)
+  let candidateStarts = _selectTopSlidingCandidateStarts(
+    winWords,
+    qWordFreq,
+    contentFreq,
+    Math.max(1, maxL),
+    MAX_STARTS,
+    0
+  );
+
+  // Fallback to prefix-3 anchors when zero exact word hits exist
+  if (!candidateStarts.length) {
+    const qPrefixes = new Set(anchorWords.filter(w => w.length >= 3).map(w => w.slice(0, 3)));
+    const seenStarts = new Set();
+    for (let wi = 0; wi < winWords.length && candidateStarts.length < MAX_STARTS; wi++) {
+      const w = winWords[wi].word;
+      if (w.length >= 3 && qPrefixes.has(w.slice(0, 3))) {
+        for (let off = 0; off <= Math.min(M, 2); off++) {
+          const s = wi - off;
+          if (s >= 0 && !seenStarts.has(s)) {
+            seenStarts.add(s);
+            candidateStarts.push(s);
+            if (candidateStarts.length >= MAX_STARTS) break;
+          }
         }
       }
     }
@@ -4470,40 +4823,86 @@ function _findClosestPartialMatchInRange(stream, queryText, rawMin, rawMax) {
   if (!candidateStarts.length) return null;
 
   let best = null;
-  const minL = Math.max(1, M - 2);
-  const maxL = Math.min(winWords.length, M + 2);
+  let bestStartIdx = -1;
 
-  for (const sIdx of candidateStarts) {
-    for (let L = minL; L <= maxL; L++) {
-      const eIdx = sIdx + L;
-      if (eIdx > winWords.length) continue;
+  const evalCandidate = (sIdx, L) => {
+    const eIdx = sIdx + L;
+    if (eIdx > winWords.length) return;
 
-      const candWords = [];
-      for (let k = sIdx; k < eIdx; k++) candWords.push(winWords[k].word);
-      const candStr = candWords.join(' ');
+    const exactMatched = _countExactMultisetOverlap(qWordFreq, winWords, sIdx, eIdx);
+    const exactOverlap = exactMatched / M;
+    if (exactOverlap < 0.20 && best !== null) return;
 
-      const charSim = _textSimilarityFast(qAlnum, candStr);
-      let matchedTokens = 0;
+    const candWords = [];
+    for (let k = sIdx; k < eIdx; k++) candWords.push(winWords[k].word);
+    const candStr = candWords.join(' ');
+
+    const charSim = _textSimilarityFast(qAlnum, candStr);
+    let matchedTokens = exactMatched;
+    if (matchedTokens < M && M <= 20) {
+      const candRem = new Map();
+      for (const cw of candWords) candRem.set(cw, (candRem.get(cw) || 0) + 1);
+      const unmatchedQ = [];
       for (let qi = 0; qi < M; qi++) {
         const qw = qWords[qi];
-        for (let ci = 0; ci < candWords.length; ci++) {
-          if (qw === candWords[ci] || (Math.abs(qw.length - candWords[ci].length) <= 2 && _stringSimilarity(qw, candWords[ci]) >= 0.75)) {
+        const rem = candRem.get(qw) || 0;
+        if (rem > 0) candRem.set(qw, rem - 1);
+        else unmatchedQ.push(qw);
+      }
+      const unmatchedC = [];
+      for (const [cw, cnt] of candRem.entries()) {
+        for (let c = 0; c < cnt; c++) unmatchedC.push(cw);
+      }
+      for (let ui = 0; ui < unmatchedQ.length; ui++) {
+        const qw = unmatchedQ[ui];
+        for (let ci = 0; ci < unmatchedC.length; ci++) {
+          const cw = unmatchedC[ci];
+          if (Math.abs(qw.length - cw.length) <= 2 && _stringSimilarity(qw, cw) >= 0.75) {
             matchedTokens++;
             break;
           }
         }
       }
-      const score = Math.round((0.6 * charSim + 0.4 * (matchedTokens / M)) * 1000) / 1000;
-      if (!best || score > best.score) {
-        const rawStart = winWords[sIdx].rawStart;
-        const rawEnd = winWords[eIdx - 1].rawEnd;
-        best = {
-          rawStart,
-          rawEnd,
-          score,
-          page: _getPageAtRawPos(stream, rawStart),
-          snippet: _truncateDiagSnippet(stream.rawText.slice(rawStart, rawEnd), 120),
-        };
+    }
+
+    const score = Math.round((0.6 * charSim + 0.4 * (matchedTokens / M)) * 1000) / 1000;
+    const isStartAligned = qWordFreq.has(winWords[sIdx].word);
+    const bestStartAligned = bestStartIdx >= 0 && qWordFreq.has(winWords[bestStartIdx].word);
+    if (!best || score > best.score || (score === best.score && isStartAligned && !bestStartAligned)) {
+      const rawStart = winWords[sIdx].rawStart;
+      const rawEnd = winWords[eIdx - 1].rawEnd;
+      bestStartIdx = sIdx;
+      best = {
+        rawStart,
+        rawEnd,
+        score,
+        page: _getPageAtRawPos(stream, rawStart),
+        snippet: _truncateDiagSnippet(stream.rawText.slice(rawStart, rawEnd), 120),
+      };
+    }
+  };
+
+  for (let si = 0; si < candidateStarts.length; si++) {
+    const sIdx = candidateStarts[si];
+    const maxEnd = Math.min(winWords.length, sIdx + maxL);
+    if (sIdx + minL > winWords.length) continue;
+
+    // Fast O(M) bag-of-words overlap pre-filter FIRST: if < 0.20 and we already have a best, skip!
+    const upperExact = _countExactMultisetOverlap(qWordFreq, winWords, sIdx, maxEnd);
+    if (upperExact / M < 0.20 && best !== null) continue;
+
+    if (M >= 20) {
+      evalCandidate(sIdx, Math.min(maxL, Math.max(minL, M)));
+    } else {
+      for (let L = minL; L <= maxL; L++) evalCandidate(sIdx, L);
+    }
+  }
+
+  // Refine length & leading boundary alignment on the winning neighborhood for long queries
+  if (M >= 20 && bestStartIdx >= 0) {
+    for (let s = bestStartIdx; s <= Math.min(winWords.length - minL, bestStartIdx + 2); s++) {
+      for (let L = minL; L <= maxL; L++) {
+        evalCandidate(s, L);
       }
     }
   }
@@ -5381,15 +5780,16 @@ export function matchCodalSectionsToPdf(parsed, stream, opts = {}) {
       } else if (bCand && bEval && bCand.isInlineProseRef && bEval.bodyScore < 25) {
         bCand = null;
       }
-      return { bestCand: bCand, rejectedToc: rejToc };
+      return { bestCand: bCand, bestEval: bEval, rejectedToc: rejToc };
     };
 
-    let { bestCand, rejectedToc } = matchSectionHeaderInScope(sec);
+    let { bestCand, bestEval, rejectedToc } = matchSectionHeaderInScope(sec);
 
-    // Fallback to renumbered `altNums` if primary header misses or only fuzzy-matched
-    // (e.g. `ART. 224. [217] Jurisdiction...` matching an old-numbering PDF with `Art. 217. Jurisdiction...`)
+    // Fallback to renumbered `altNums` if primary header misses, only fuzzy-matched, only matched bare number,
+    // or had weak body overlap (e.g. `Section 6 (formerly Section 7). When Accused...` matching an older PDF
+    // where Section 6 is a different topic and Section 7 holds the matching title + body).
     if (
-      (!bestCand || bestCand.status !== 'exact') &&
+      (!bestCand || bestCand.status !== 'exact' || bestCand.isNumberOnly || (bestEval && bestEval.bodyScore < 15)) &&
       Array.isArray(sec.sectionNumber?.altNums) &&
       sec.sectionNumber.altNums.length > 0
     ) {
@@ -5408,10 +5808,20 @@ export function matchCodalSectionsToPdf(parsed, stream, opts = {}) {
         };
         altSec.headerAnchorCandidates = _buildHeaderAnchorCandidates(altSec, '');
         const altRes = matchSectionHeaderInScope(altSec);
-        if (altRes.bestCand && (!bestCand || altRes.bestCand.status === 'exact')) {
-          bestCand = { ...altRes.bestCand, matchedAltNum: altNum };
-          rejectedToc = null;
-          break;
+        if (altRes.bestCand) {
+          const curScore = bestEval?.totalScore ?? -Infinity;
+          const altScore = altRes.bestEval?.totalScore ?? -Infinity;
+          const shouldSwitch =
+            !bestCand ||
+            (bestCand.status !== 'exact' && altRes.bestCand.status === 'exact') ||
+            (bestCand.isNumberOnly && !altRes.bestCand.isNumberOnly && altScore >= curScore - 5) ||
+            (altScore > curScore + 12);
+          if (shouldSwitch) {
+            bestCand = { ...altRes.bestCand, matchedAltNum: altNum };
+            bestEval = altRes.bestEval;
+            rejectedToc = null;
+            break;
+          }
         }
       }
     }
@@ -6124,8 +6534,8 @@ export function rematchSingleTarget(queryText, stream, opts = {}) {
     hit = _matchFourStages(stream, cleanQuery, wStart, wEnd, { preferCurPage: opts.curPage });
   }
 
-  // Fallback to full scoped stream if not found in section window
-  if (!hit && scopeRawEnd > scopeRawStart) {
+  // Fallback to full scoped stream if not found in section window (skip redundant scan if window === full scope)
+  if (!hit && scopeRawEnd > scopeRawStart && (!hasWindow || wStart > scopeRawStart || wEnd < scopeRawEnd)) {
     hit = _matchFourStages(stream, cleanQuery, scopeRawStart, scopeRawEnd, { preferCurPage: opts.curPage });
   }
 
@@ -6198,4 +6608,547 @@ export function rematchSingleTarget(queryText, stream, opts = {}) {
     mostSimilarNoteId: dup.mostSimilarNoteId,
     diagnostic: _buildMatchedDiagnostic(stream, hit, geo, cleanQuery, diagCtx),
   };
+}
+
+// ───────────────────────────────────────────────────────────────────────────
+// 10. AMENDED CODAL OVERLAY PURE HELPERS
+// ───────────────────────────────────────────────────────────────────────────
+
+const AMEND_RULE_CTX_RE = new RegExp(
+  `\\bRule\\s+(\\d+(?:[\\.\\-][A-Za-z0-9]+)?|${ROMAN_ARTICLE_SRC})(?![A-Za-z0-9])`,
+  'i'
+);
+
+const AMEND_GROUP_CTX_RE = new RegExp(
+  `\\b(Title|Chapter|Book|Part)\\s+(\\d+(?:[\\.\\-][A-Za-z0-9]+)?|${ROMAN_ARTICLE_SRC})(?![A-Za-z0-9])`,
+  'i'
+);
+
+const AMEND_ART_CTX_RE = new RegExp(
+  `\\b(?:Article|Art\\.?)\\s+(${ROMAN_ARTICLE_SRC})(?![A-Za-z0-9])`,
+  'i'
+);
+
+function _extractAmendmentRuleContext(ruleHeading) {
+  const s = String(ruleHeading || '').trim();
+  if (!s) return null;
+
+  const rm = s.match(AMEND_RULE_CTX_RE);
+  if (rm && rm[1]) {
+    const rawNum = rm[1];
+    const displayNum = /^\d/.test(rawNum) ? rawNum : rawNum.toUpperCase();
+    return {
+      prefix: `rule:${rawNum.toLowerCase()}`,
+      label: `Rule ${displayNum}`,
+    };
+  }
+
+  const gm = s.match(AMEND_GROUP_CTX_RE);
+  if (gm && gm[1] && gm[2]) {
+    const kindLower = gm[1].toLowerCase();
+    const kindTitle = kindLower[0].toUpperCase() + kindLower.slice(1);
+    const rawNum = gm[2];
+    const displayNum = /^\d/.test(rawNum) ? rawNum : rawNum.toUpperCase();
+    return {
+      prefix: `${kindLower}:${rawNum.toLowerCase()}`,
+      label: `${kindTitle} ${displayNum}`,
+    };
+  }
+
+  return null;
+}
+
+function _normalizeAmendmentContextPrefix(value) {
+  const s = String(value || '').trim();
+  if (!s) return '';
+  if (s.includes('|')) {
+    return s.split('|')[0].trim().toLowerCase();
+  }
+  const direct = s.match(/^(rule|title|chapter|book|part|art|article):([a-z0-9.\-]+)$/i);
+  if (direct) {
+    const k = direct[1].toLowerCase() === 'article' ? 'art' : direct[1].toLowerCase();
+    return `${k}:${direct[2].toLowerCase()}`;
+  }
+  const parsed = _extractAmendmentRuleContext(s);
+  if (parsed) return parsed.prefix;
+  const am = s.match(AMEND_ART_CTX_RE);
+  if (am && am[1]) return `art:${am[1].toLowerCase()}`;
+  return '';
+}
+
+function _normalizeAmendmentKind(rawKind) {
+  const k = String(rawKind || 'section').trim().toLowerCase();
+  if (k === 'art' || k === 'article') return 'article';
+  if (k === 'sec' || k === 'section') return 'section';
+  if (k === 'par' || k === 'para' || k === 'paragraph') return 'paragraph';
+  if (k === 'rule') return 'rule';
+  return k || 'section';
+}
+
+export function buildAmendmentProvisionKey(sectionNumber, ruleHeading = '') {
+  if (!sectionNumber || typeof sectionNumber !== 'object') {
+    return { provisionKey: '', altKeys: [], ruleContext: '', provisionLabel: '' };
+  }
+
+  let kind = _normalizeAmendmentKind(sectionNumber.kind);
+  let num = sectionNumber.num != null ? String(sectionNumber.num).trim() : '';
+  if (!num && typeof sectionNumber.key === 'string' && sectionNumber.key.includes(':')) {
+    const [kPart, nPart] = sectionNumber.key.split(':');
+    kind = _normalizeAmendmentKind(kPart);
+    num = String(nPart || '').trim();
+  }
+  if (!num) {
+    return { provisionKey: '', altKeys: [], ruleContext: '', provisionLabel: '' };
+  }
+
+  const numLower = num.toLowerCase();
+  const baseKey = `${kind}:${numLower}`;
+  const ctx = _extractAmendmentRuleContext(ruleHeading);
+  const roman = sectionNumber.parentArticleRoman
+    ? String(sectionNumber.parentArticleRoman).trim().toUpperCase()
+    : '';
+
+  let ctxPrefix = '';
+  let ruleContext = '';
+  let provisionKey = baseKey;
+
+  if (ctx && kind !== 'rule') {
+    ctxPrefix = ctx.prefix;
+    ruleContext = ctx.label;
+    provisionKey = `${ctxPrefix}|${baseKey}`;
+  } else if (roman) {
+    ctxPrefix = `art:${roman.toLowerCase()}`;
+    ruleContext = `Art. ${roman}`;
+    provisionKey = `${ctxPrefix}|${baseKey}`;
+  }
+
+  const altSet = new Set();
+  if (provisionKey !== baseKey) {
+    altSet.add(baseKey);
+  }
+
+  const rawAlts = Array.isArray(sectionNumber.altNums) ? sectionNumber.altNums : [];
+  for (const alt of rawAlts) {
+    const altStr = String(alt ?? '').trim().toLowerCase();
+    if (!altStr) continue;
+    const altBase = `${kind}:${altStr}`;
+    if (ctxPrefix && kind !== 'rule') {
+      altSet.add(`${ctxPrefix}|${altBase}`);
+    }
+    altSet.add(altBase);
+  }
+  altSet.delete(provisionKey);
+
+  const shortLabel = _formatProvisionShortLabel(kind, num);
+  let provisionLabel = shortLabel;
+  if (roman) {
+    provisionLabel = `Art. ${roman}, ${shortLabel}`;
+  } else if (ruleContext && kind !== 'rule') {
+    provisionLabel = `${ruleContext}, ${shortLabel}`;
+  }
+
+  return {
+    provisionKey,
+    altKeys: Array.from(altSet),
+    ruleContext,
+    provisionLabel,
+  };
+}
+
+export function findMatchingAmendment(amendments, sectionNumber, ruleHeading = '') {
+  if (!Array.isArray(amendments) || !amendments.length || !sectionNumber) return null;
+
+  let provisionKey = '';
+  let altKeys = [];
+  let queryCtx = '';
+
+  if (typeof sectionNumber === 'string') {
+    const clean = sectionNumber.trim().toLowerCase();
+    if (!clean) return null;
+    provisionKey = clean;
+    queryCtx = _normalizeAmendmentContextPrefix(clean) || _normalizeAmendmentContextPrefix(ruleHeading);
+    if (clean.includes('|')) {
+      const bare = clean.split('|')[1]?.trim();
+      if (bare) altKeys.push(bare);
+    } else if (queryCtx) {
+      provisionKey = `${queryCtx}|${clean}`;
+      altKeys.push(clean);
+    }
+  } else {
+    const built = buildAmendmentProvisionKey(sectionNumber, ruleHeading);
+    provisionKey = built.provisionKey;
+    altKeys = built.altKeys;
+    queryCtx = _normalizeAmendmentContextPrefix(built.provisionKey) || _normalizeAmendmentContextPrefix(built.ruleContext);
+  }
+
+  if (!provisionKey) return null;
+
+  const altKeySet = new Set(altKeys.map(k => String(k || '').trim().toLowerCase()).filter(Boolean));
+  let bestP2 = null;
+  let bestP3Ctx = null;
+  let bestP3Bare = null;
+  let bestP4Ctx = null;
+  let bestP4Bare = null;
+
+  for (let i = 0; i < amendments.length; i++) {
+    const cand = amendments[i];
+    if (!cand || typeof cand !== 'object') continue;
+
+    const cKey = String(cand.provision_key ?? cand.provisionKey ?? '').trim().toLowerCase();
+    const rawCAlts = Array.isArray(cand.alt_keys)
+      ? cand.alt_keys
+      : (Array.isArray(cand.altKeys) ? cand.altKeys : []);
+    const cAlts = rawCAlts.map(k => String(k || '').trim().toLowerCase()).filter(Boolean);
+    const cAltSet = new Set(cAlts);
+
+    const candCtx =
+      _normalizeAmendmentContextPrefix(cKey) ||
+      _normalizeAmendmentContextPrefix(cand.rule_context ?? cand.ruleContext ?? '');
+
+    // Strictly enforce context isolation when BOTH sides specify a Rule/Roman/Title context
+    if (queryCtx && candCtx && queryCtx !== candCtx) {
+      continue;
+    }
+
+    // Priority 1: Exact canonical provisionKey match
+    if (cKey && cKey === provisionKey) {
+      return cand;
+    }
+
+    // Priority 2: Candidate's altKeys contain query's canonical provisionKey
+    if (!bestP2 && cAltSet.has(provisionKey)) {
+      bestP2 = cand;
+    }
+
+    // Priority 3: Query's altKeys contain candidate's canonical provisionKey
+    if (cKey && altKeySet.has(cKey)) {
+      if (cKey.includes('|')) {
+        if (!bestP3Ctx) bestP3Ctx = cand;
+      } else if (!bestP3Bare) {
+        bestP3Bare = cand;
+      }
+    }
+
+    // Priority 4: Overlap between query altKeys and candidate altKeys
+    for (const ak of altKeySet) {
+      if (cAltSet.has(ak)) {
+        if (ak.includes('|')) {
+          if (!bestP4Ctx) bestP4Ctx = cand;
+        } else if (!bestP4Bare) {
+          bestP4Bare = cand;
+        }
+      }
+    }
+  }
+
+  return bestP2 || bestP3Ctx || bestP3Bare || bestP4Ctx || bestP4Bare || null;
+}
+
+function _buildPlainTextStream(text) {
+  const rawText = String(text || '');
+  const norm = _buildNormIndex(rawText);
+  const alnum = _buildAlnumIndex(rawText);
+  const pages = new Map();
+  pages.set(1, {
+    pageNum: 1,
+    width: 612,
+    height: 792,
+    tokens: [],
+    rawStart: 0,
+    rawEnd: rawText.length,
+  });
+  return {
+    rawText,
+    charMap: [],
+    normText: norm.text,
+    normOrigIndex: norm.origIndex,
+    normOrigEndIndex: norm.origEndIndex,
+    alnumText: alnum.text,
+    alnumOrigIndex: alnum.origIndex,
+    alnumOrigEndIndex: alnum.origEndIndex,
+    alnumWords: alnum.words,
+    pages,
+    pageOrder: [1],
+  };
+}
+
+function _cleanAmendedQueryVariant(raw) {
+  let s = _stripInlineMd(String(raw || '')).trim();
+  if (
+    (s.startsWith('"') && s.endsWith('"') && s.length >= 2) ||
+    (s.startsWith('“') && s.endsWith('”') && s.length >= 2)
+  ) {
+    s = s.slice(1, -1).trim();
+  }
+  return s;
+}
+
+export function matchPhrasesAgainstAmendedText(amendedText, phrases = [], paragraphs = []) {
+  const rawText = typeof amendedText === 'string' ? amendedText : '';
+  const phraseList = Array.isArray(phrases) ? phrases : [];
+  const paragraphList = Array.isArray(paragraphs) ? paragraphs : [];
+
+  if (!rawText.trim()) {
+    return {
+      phraseHits: phraseList.map((ph, idx) => ({
+        index: ph && typeof ph === 'object' && ph.index != null ? ph.index : idx + 1,
+        targetText: typeof ph === 'string' ? ph : String(ph?.targetText ?? ph?.quote ?? ''),
+        matchedText: '',
+        status: 'unmatched',
+        confidence: 0,
+        startOffset: -1,
+        endOffset: -1,
+      })),
+      paragraphHits: paragraphList.map((par, idx) => ({
+        paragraphKey: String(par?.paragraphKey ?? idx + 1),
+        label: String(par?.label ?? `Par. (${par?.paragraphKey ?? idx + 1})`),
+        targetText: String(par?.targetText ?? ''),
+        matchedText: '',
+        status: 'unmatched',
+        confidence: 0,
+        startOffset: -1,
+        endOffset: -1,
+      })),
+    };
+  }
+
+  const stream = _buildPlainTextStream(rawText);
+  const rawEndAll = rawText.length;
+
+  const phraseHits = phraseList.map((ph, idx) => {
+    const index = ph && typeof ph === 'object' && ph.index != null ? ph.index : idx + 1;
+    const targetText = typeof ph === 'string' ? ph : String(ph?.targetText ?? ph?.quote ?? '');
+    const cleaned = _cleanAmendedQueryVariant(targetText);
+
+    let hit = null;
+    if (targetText.trim()) {
+      hit = _matchFourStages(stream, targetText, 0, rawEndAll);
+    }
+    if (!hit && cleaned && cleaned !== targetText.trim()) {
+      hit = _matchFourStages(stream, cleaned, 0, rawEndAll);
+    }
+
+    if (!hit || hit.rawEnd <= hit.rawStart) {
+      return {
+        index,
+        targetText,
+        matchedText: '',
+        status: 'unmatched',
+        confidence: 0,
+        startOffset: -1,
+        endOffset: -1,
+      };
+    }
+
+    const startOffset = Math.max(0, Math.min(rawEndAll, hit.rawStart));
+    const endOffset = Math.max(startOffset, Math.min(rawEndAll, hit.rawEnd));
+    return {
+      index,
+      targetText,
+      matchedText: rawText.slice(startOffset, endOffset),
+      status: hit.status === 'exact' ? 'exact' : 'fuzzy',
+      confidence: hit.confidence,
+      startOffset,
+      endOffset,
+    };
+  });
+
+  const paragraphHits = paragraphList.map((par, idx) => {
+    const paragraphKey = String(par?.paragraphKey ?? idx + 1);
+    const label = String(par?.label ?? `Par. (${paragraphKey})`);
+    const targetText = String(par?.targetText ?? '');
+    const cleanedTarget = _cleanAmendedQueryVariant(targetText);
+    const hasSubstantialTarget =
+      cleanedTarget.length > 6 && !/^\(\s*[A-Za-z0-9]{1,3}\s*\)$/.test(cleanedTarget);
+
+    let hit = null;
+    if (hasSubstantialTarget) {
+      hit = _matchFourStages(stream, cleanedTarget, 0, rawEndAll);
+    }
+    if (!hit && paragraphKey) {
+      hit = _findParagraphSpanInWindow(stream, 0, rawEndAll, paragraphKey, {
+        allowProseParagraphIndex: true,
+      });
+    }
+
+    if (!hit || hit.rawEnd <= hit.rawStart) {
+      return {
+        paragraphKey,
+        label,
+        targetText,
+        matchedText: '',
+        status: 'unmatched',
+        confidence: 0,
+        startOffset: -1,
+        endOffset: -1,
+      };
+    }
+
+    const startOffset = Math.max(0, Math.min(rawEndAll, hit.rawStart));
+    const endOffset = Math.max(startOffset, Math.min(rawEndAll, hit.rawEnd));
+    return {
+      paragraphKey,
+      label,
+      targetText,
+      matchedText: rawText.slice(startOffset, endOffset),
+      status: hit.status === 'exact' ? 'exact' : 'fuzzy',
+      confidence: hit.confidence,
+      startOffset,
+      endOffset,
+    };
+  });
+
+  return { phraseHits, paragraphHits };
+}
+
+function _sanitizeHighlightColor(color) {
+  const c = String(color || '').trim();
+  if (/^#(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(c)) return c;
+  if (/^(?:rgb|rgba|hsl|hsla)\(\s*[\d.,%\s\/]+\)$/i.test(c)) return c;
+  return '#c9a84c';
+}
+
+function _escapeHtmlAttr(str) {
+  return _escapeHtml(str).replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+function _escapeHtmlWithBr(str) {
+  return _escapeHtml(str).replace(/\r\n|\r|\n/g, '<br>');
+}
+
+export function buildAmendedTextHtmlWithHighlights(amendedText, phrases = []) {
+  if (!amendedText || typeof amendedText !== 'string') return '';
+  const text = amendedText;
+  const textLen = text.length;
+  if (!text.trim()) return '';
+
+  const phraseList = Array.isArray(phrases) ? phrases : [];
+  let lazyStream = null;
+  const textLower = phraseList.length ? text.toLowerCase() : '';
+
+  const resolvedSpans = [];
+  for (let i = 0; i < phraseList.length; i++) {
+    const ph = phraseList[i];
+    if (!ph || typeof ph !== 'object') continue;
+    const id = String(ph.id ?? `phrase-${i + 1}`);
+    const quote = String(ph.quote ?? ph.matchedText ?? ph.targetText ?? '');
+    const color = _sanitizeHighlightColor(ph.hex_color || ph.color);
+
+    let start = -1;
+    let end = -1;
+
+    if (Number.isInteger(ph.startOffset) && Number.isInteger(ph.endOffset)) {
+      const clampedS = Math.max(0, Math.min(textLen, ph.startOffset));
+      const clampedE = Math.max(0, Math.min(textLen, ph.endOffset));
+      if (clampedE > clampedS) {
+        const slice = text.slice(clampedS, clampedE);
+        const quoteClean = _cleanAmendedQueryVariant(quote);
+        const offsetStillMatches =
+          !quoteClean ||
+          slice === quote ||
+          slice === quoteClean ||
+          _normalizeStringForAlnum(slice) === _normalizeStringForAlnum(quoteClean) ||
+          /(?:\.{3,}|…|\/)/.test(quoteClean);
+        if (offsetStillMatches) {
+          start = clampedS;
+          end = clampedE;
+        }
+      }
+    }
+
+    // Fallback: re-locate quote if offsets were omitted, invalid, or drifted
+    if (end <= start && quote.trim()) {
+      const qExactIdx = text.indexOf(quote);
+      if (qExactIdx >= 0) {
+        start = qExactIdx;
+        end = qExactIdx + quote.length;
+      } else {
+        const qClean = _cleanAmendedQueryVariant(quote);
+        const qCleanIdx = qClean ? text.indexOf(qClean) : -1;
+        if (qCleanIdx >= 0) {
+          start = qCleanIdx;
+          end = qCleanIdx + qClean.length;
+        } else {
+          const qLowerIdx = qClean ? textLower.indexOf(qClean.toLowerCase()) : -1;
+          if (qLowerIdx >= 0) {
+            start = qLowerIdx;
+            end = qLowerIdx + qClean.length;
+          } else if (qClean) {
+            if (!lazyStream) lazyStream = _buildPlainTextStream(text);
+            const hit = _matchFourStages(lazyStream, qClean, 0, textLen);
+            if (hit && hit.rawEnd > hit.rawStart) {
+              start = Math.max(0, Math.min(textLen, hit.rawStart));
+              end = Math.max(start, Math.min(textLen, hit.rawEnd));
+            }
+          }
+        }
+      }
+    }
+
+    if (end > start) {
+      resolvedSpans.push({ id, color, start, end, order: i });
+    }
+  }
+
+  // Sort by earliest start ascending, then longest span descending (non-overlapping priority)
+  resolvedSpans.sort((a, b) => a.start - b.start || (b.end - b.start) - (a.end - a.start) || a.order - b.order);
+
+  const activeSpans = [];
+  let lastEnd = -1;
+  for (let i = 0; i < resolvedSpans.length; i++) {
+    const sp = resolvedSpans[i];
+    if (sp.start >= lastEnd) {
+      activeSpans.push(sp);
+      lastEnd = sp.end;
+    }
+  }
+
+  // Split text into paragraph ranges separated by blank lines while preserving exact offsets
+  const paragraphs = [];
+  const blankLineRe = /\r?\n[ \t]*\r?\n+/g;
+  let segStart = 0;
+  let bm;
+  const pushParaRange = (rawStart, rawEnd) => {
+    let s = rawStart;
+    let e = rawEnd;
+    while (s < e && (text[s] === '\r' || text[s] === '\n')) s++;
+    while (e > s && (text[e - 1] === '\r' || text[e - 1] === '\n')) e--;
+    if (e > s && text.slice(s, e).trim().length > 0) {
+      paragraphs.push({ start: s, end: e });
+    }
+  };
+  while ((bm = blankLineRe.exec(text)) !== null) {
+    pushParaRange(segStart, bm.index);
+    segStart = bm.index + bm[0].length;
+  }
+  pushParaRange(segStart, textLen);
+
+  const htmlParts = [];
+  for (let pi = 0; pi < paragraphs.length; pi++) {
+    const { start: pStart, end: pEnd } = paragraphs[pi];
+    let cursor = pStart;
+    let inner = '';
+
+    for (let si = 0; si < activeSpans.length; si++) {
+      const sp = activeSpans[si];
+      if (sp.end <= pStart) continue;
+      if (sp.start >= pEnd) break;
+      const hStart = Math.max(sp.start, pStart);
+      const hEnd = Math.min(sp.end, pEnd);
+      if (hStart > cursor) {
+        inner += _escapeHtmlWithBr(text.slice(cursor, hStart));
+      }
+      if (hEnd > hStart) {
+        inner += `<mark class="amend-hl" data-phrase-id="${_escapeHtmlAttr(sp.id)}" style="--amend-hl-color:${sp.color}">${_escapeHtmlWithBr(text.slice(hStart, hEnd))}</mark>`;
+        cursor = hEnd;
+      }
+    }
+
+    if (cursor < pEnd) {
+      inner += _escapeHtmlWithBr(text.slice(cursor, pEnd));
+    }
+    htmlParts.push(`<p>${inner}</p>`);
+  }
+
+  return htmlParts.join('');
 }

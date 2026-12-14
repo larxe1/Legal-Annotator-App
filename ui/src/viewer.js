@@ -18,6 +18,68 @@ import { notifyTabOpened, notifyTabClosedToHome, renderStudyDesk, getRecentPdfsF
 import { setupDrawListeners, renderCanvas } from './draw.js';
 import { hasOcrData, applyOcrToRenderedPage } from './ocr.js';
 import { getFolderSyncStatus } from './bulk-annotate-store.js';
+import {
+  loadAmendmentsForPdf,
+  initCodalAmendments,
+  openAmendmentEditorModal,
+  drawPageAmendments,
+} from './codal-amendments.js';
+
+let _amendListenerBound = false;
+function _ensureAmendmentsChangedListener() {
+  if (_amendListenerBound || typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
+  _amendListenerBound = true;
+  window.addEventListener('la:amendments-changed', (ev) => {
+    const activeId = S.curPDF ? (S.curPDF.linked_pdf_id || S.curPDF.id) : null;
+    if (!activeId) return;
+    const evPdfId = ev?.detail?.pdfId;
+    if (evPdfId && String(evPdfId) !== String(activeId)) return;
+    for (const [pKey, pg] of Object.entries(S.pages || {})) {
+      if (pg?.rendered && pg?.annOv) {
+        drawPageAmendments(Number(pKey));
+      }
+    }
+  });
+}
+
+function _ensureSelAmendBtn() {
+  if (typeof document === 'undefined') return null;
+  let btn = document.getElementById('sel-amend');
+  if (!btn) {
+    const selMenu = document.getElementById('sel-menu');
+    if (!selMenu) return null;
+    btn = document.createElement('button');
+    btn.id = 'sel-amend';
+    btn.className = 'sel-btn sel-amend';
+    btn.title = 'Create or update Amended Codal Overlay at this selection';
+    btn.textContent = 'Amend Provision';
+    const cancelBtn = document.getElementById('sel-cancel');
+    if (cancelBtn) selMenu.insertBefore(btn, cancelBtn);
+    else selMenu.appendChild(btn);
+  }
+  if (!btn.dataset.amendBound) {
+    btn.dataset.amendBound = '1';
+    btn.addEventListener('mousedown', e => e.preventDefault());
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const sel = S.pendingSel;
+      document.getElementById('sel-menu')?.classList?.remove('open');
+      try { window.getSelection()?.removeAllRanges?.(); } catch {}
+      S.pendingSel = null;
+      import('./tags.js').then(tm => tm.updateSelMenuMassTagButton?.([])).catch(() => {});
+      if (!sel || !S.curPDF) return;
+      const trueId = S.curPDF.linked_pdf_id || S.curPDF.id;
+      const rects = (Array.isArray(sel.rects) ? sel.rects : []).map(r => ({ ...r, n: 1 }));
+      openAmendmentEditorModal({
+        pdfId: trueId,
+        page: sel.pageNum || S.curPage || 1,
+        anchorRects: rects,
+        amendedText: sel.text || '',
+      });
+    });
+  }
+  return btn;
+}
 
 // Guard set to prevent double listener registration (fixes bug #3)
 const _boxDone  = new Set();
@@ -589,6 +651,8 @@ export async function openFolderDoc(fold) {
 
       const confirmBtn = document.getElementById('sel-confirm');
       if (confirmBtn) confirmBtn.style.display = '';
+      const amendBtn = document.getElementById('sel-amend');
+      if (amendBtn) amendBtn.style.display = 'none';
       import('./tags.js').then(m => m.updateSelMenuMassTagButton?.([])).catch(() => {});
 
       const m = document.getElementById('sel-menu');
@@ -1239,12 +1303,16 @@ export async function openPDFFromLibrary(pdfFile, retries = 5, opts = {}) {
       }
     }
   }, pdfFile.name);
+  try { initCodalAmendments(); } catch {}
+  _ensureAmendmentsChangedListener();
+  _ensureSelAmendBtn();
   const dbDataPromise = Promise.all([
     dbLoadBookmarks(trueId),
     dbLoadAnnotations(trueId),
     dbLoadDrawings(trueId),
     dbGetSetting('default_page_' + pdfFile.id).catch(() => null),
     dbGetSetting('read_pos_' + trueId).catch(() => null),
+    loadAmendmentsForPdf(trueId).catch(() => []),
   ]);
 
   try {
@@ -2013,6 +2081,8 @@ export function setMode(m) {
     document.getElementById('sel-menu')?.classList.remove('open');
     const confirmBtn = document.getElementById('sel-confirm');
     if (confirmBtn) confirmBtn.style.display = '';
+    const amendBtn = document.getElementById('sel-amend');
+    if (amendBtn) amendBtn.style.display = '';
     S.pendingSel = null;
     import('./tags.js').then(tm => tm.updateSelMenuMassTagButton?.([])).catch(() => {});
   }
@@ -2475,6 +2545,8 @@ export async function onTextUp(pageNum, evt = null) {
 
     const confirmBtn = document.getElementById('sel-confirm');
     if (confirmBtn) confirmBtn.style.display = '';
+    const amendBtn = _ensureSelAmendBtn();
+    if (amendBtn) amendBtn.style.display = S.curPDF ? '' : 'none';
 
     S.pendingEditorSel = null;
     S.pendingSel = {
@@ -2504,6 +2576,8 @@ export async function onTextUp(pageNum, evt = null) {
 
     const confirmBtn = document.getElementById('sel-confirm');
     if (confirmBtn) confirmBtn.style.display = 'none';
+    const amendBtn = document.getElementById('sel-amend');
+    if (amendBtn) amendBtn.style.display = 'none';
 
     const startPage = startNodePage ?? intersectingPages[0] ?? pageNum ?? null;
     S.pendingEditorSel = null;

@@ -15,6 +15,7 @@ import {
   canonicalPdfId,
   computeFolderTopicTag,
   parseNoteSourceMeta,
+  wrapNoteWithSourceMeta,
 } from './codal-ref-engine.js';
 import {
   convertPastedHtmlToMarkdown,
@@ -31,14 +32,22 @@ import {
   formatDiagnosticDebugText,
   _detectDuplicate,
   findDuplicateGroupsInAnnotations,
+  buildAmendmentProvisionKey,
+  findMatchingAmendment,
+  matchPhrasesAgainstAmendedText,
 } from './bulk-annotate-engine.js';
+import {
+  loadAmendmentsForPdf,
+  getCachedAmendmentsForPdfSync,
+  upsertCodalAmendment,
+  deleteCodalAmendment,
+} from './codal-amendments.js';
 import {
   getFolderSyncStatus,
   markFolderSynced,
   getUndoHistory,
   pushUndoHistoryEntry,
   removeUndoHistoryEntry,
-  pruneItemFromUndoHistory,
   computeOcrSignature,
   getCachedBulkPageTokens,
   setCachedBulkPageTokens,
@@ -78,6 +87,7 @@ let _targetPdf = null;
 let _targetTruePdfId = '';
 let _targetPdfDoc = null;
 let _targetAnnotations = [];
+let _targetAmendments = [];
 
 let _sourceFolder = null;
 let _sourceFolderHtml = '';
@@ -412,6 +422,323 @@ async function _ensureTargetAnnotations(truePdfId = _targetTruePdfId, { override
   return _targetAnnotations;
 }
 
+async function _ensureTargetAmendments(truePdfId = _targetTruePdfId, { overrideAmendments = null, forceRefresh = false } = {}) {
+  if (Array.isArray(overrideAmendments)) {
+    _targetAmendments = overrideAmendments;
+    return _targetAmendments;
+  }
+  if (!truePdfId) {
+    _targetAmendments = [];
+    return _targetAmendments;
+  }
+  const localCached = getCachedAmendmentsForPdfSync(truePdfId);
+  const isMockOffline = typeof window !== 'undefined' && window.APP_CONFIG?.SUPABASE_URL === 'https://mock.supabase.co';
+  if (!forceRefresh && localCached.length > 0 && isMockOffline) {
+    _targetAmendments = localCached;
+    return _targetAmendments;
+  }
+  const loaded = await loadAmendmentsForPdf(truePdfId, { forceRefresh }).catch(() => localCached);
+  _targetAmendments = Array.isArray(loaded) ? loaded : [];
+  return _targetAmendments;
+}
+
+function _stripQuoteMd(raw) {
+  let s = String(raw ?? '').replace(/\r\n?/g, '\n').trim();
+  if (!s) return '';
+  s = s.replace(/^[ \t]*>[ \t]?/gm, '').trim();
+  if (/^(\*{1,2}|_{1,2})/.test(s)) {
+    const m = s.match(/^(\*{1,2}|_{1,2})/);
+    if (m && s.endsWith(m[1]) && s.length > m[1].length * 2) {
+      s = s.slice(m[1].length, s.length - m[1].length).trim();
+    }
+  }
+  if (
+    (s.startsWith('"') && s.endsWith('"') && s.length >= 2) ||
+    (s.startsWith('“') && s.endsWith('”') && s.length >= 2)
+  ) {
+    s = s.slice(1, -1).trim();
+  }
+  return s;
+}
+
+function _wrapOverlayNoteHtml(rawHtml, folderId = '', topicTag = '') {
+  const raw = String(rawHtml ?? '').trim();
+  if (!raw) return '';
+  if (/^\s*<div\b[^>]*\bdata-note-type\s*=\s*["'](?:case|general)["']/i.test(raw)) {
+    return raw;
+  }
+  if (folderId || topicTag) {
+    return wrapNoteWithSourceMeta(raw, {
+      folderId: folderId || '',
+      topic: topicTag || '',
+      type: 'general',
+    });
+  }
+  return raw;
+}
+
+function _captureRawPdfSnapshot(item) {
+  if (!item || item._rawPdfSnapshot) return;
+  item._rawPdfSnapshot = {
+    status: item.status,
+    confidence: item.confidence,
+    page: item.page,
+    pages: Array.isArray(item.pages) ? [...item.pages] : [],
+    rects: Array.isArray(item.rects) ? [...item.rects] : [],
+    matchedText: item.matchedText,
+    isDuplicate: item.isDuplicate,
+    existingAnnId: item.existingAnnId,
+    duplicateReason: item.duplicateReason,
+    duplicateAction: item.duplicateAction,
+    sameFolderNoteCount: item.sameFolderNoteCount,
+    similarityScore: item.similarityScore,
+    similarityLabel: item.similarityLabel,
+    mostSimilarNoteId: item.mostSimilarNoteId,
+    diagnostic: item.diagnostic,
+    _checked: item._checked,
+  };
+}
+
+function _restoreRawPdfSnapshot(item) {
+  if (!item) return;
+  const snap = item._rawPdfSnapshot;
+  if (snap) {
+    item.status = snap.status;
+    item.confidence = snap.confidence;
+    item.page = snap.page;
+    item.pages = [...snap.pages];
+    item.rects = [...snap.rects];
+    item.matchedText = snap.matchedText;
+    item.isDuplicate = snap.isDuplicate;
+    item.existingAnnId = snap.existingAnnId;
+    item.duplicateReason = snap.duplicateReason;
+    item.duplicateAction = snap.duplicateAction;
+    item.sameFolderNoteCount = snap.sameFolderNoteCount;
+    item.similarityScore = snap.similarityScore;
+    item.similarityLabel = snap.similarityLabel;
+    item.mostSimilarNoteId = snap.mostSimilarNoteId;
+    item.diagnostic = snap.diagnostic;
+    item._checked = snap._checked;
+  }
+  item.onAmendedOverlay = false;
+  delete item.amendStartOffset;
+  delete item.amendEndOffset;
+}
+
+function _applyOverlayToSection(secEntry, {
+  enabled = false,
+  text = '',
+  source = '',
+  existingAmendment = undefined,
+  autoFromSaved = false,
+} = {}) {
+  if (!secEntry) return;
+  const sec = secEntry.section || {};
+  const nextExisting = existingAmendment !== undefined
+    ? existingAmendment
+    : (secEntry._amendOverlay?.existingAmendment || null);
+
+  if (secEntry.headerMatch) _captureRawPdfSnapshot(secEntry.headerMatch);
+  for (const par of secEntry.paragraphMatches || []) _captureRawPdfSnapshot(par);
+  for (const pm of secEntry.phraseMatches || []) _captureRawPdfSnapshot(pm);
+
+  if (!enabled) {
+    const state = {
+      enabled: false,
+      text: String(text ?? secEntry._amendOverlay?.text ?? ''),
+      source: String(source ?? secEntry._amendOverlay?.source ?? ''),
+      existingAmendment: nextExisting,
+      autoFromSaved: false,
+    };
+    secEntry._amendOverlay = state;
+    sec._amendOverlay = state;
+
+    if (secEntry.headerMatch) _restoreRawPdfSnapshot(secEntry.headerMatch);
+    for (const par of secEntry.paragraphMatches || []) _restoreRawPdfSnapshot(par);
+    for (const pm of secEntry.phraseMatches || []) _restoreRawPdfSnapshot(pm);
+    return;
+  }
+
+  const overlayText = String(text ?? '');
+  const state = {
+    enabled: true,
+    text: overlayText,
+    source: String(source ?? ''),
+    existingAmendment: nextExisting,
+    autoFromSaved: Boolean(autoFromSaved),
+  };
+  secEntry._amendOverlay = state;
+  sec._amendOverlay = state;
+
+  const { phraseHits, paragraphHits } = matchPhrasesAgainstAmendedText(
+    overlayText,
+    sec.phrases || [],
+    sec.paragraphs || []
+  );
+
+  const phraseList = secEntry.phraseMatches || [];
+  for (let i = 0; i < phraseList.length; i++) {
+    const pm = phraseList[i];
+    const hit = phraseHits[i] || phraseHits.find(h => h.targetText === pm.targetText);
+    pm.onAmendedOverlay = true;
+    pm.isDuplicate = false;
+    pm.existingAnnId = null;
+    pm.duplicateReason = null;
+    pm.duplicateAction = 'create';
+    if (hit) {
+      pm.status = hit.status;
+      pm.confidence = hit.confidence || 0;
+      pm.matchedText = hit.matchedText || '';
+      pm.amendStartOffset = hit.startOffset;
+      pm.amendEndOffset = hit.endOffset;
+      pm.diagnostic = hit.status === 'unmatched'
+        ? { code: 'AMEND_OVERLAY_UNMATCHED', reason: 'Not found in the amended codal text. Edit the overlay text or phrase and click Re-Match Overlay.' }
+        : null;
+      pm._checked = hit.status !== 'unmatched';
+    } else {
+      pm.status = 'unmatched';
+      pm.confidence = 0;
+      pm.matchedText = '';
+      pm.amendStartOffset = -1;
+      pm.amendEndOffset = -1;
+      pm._checked = false;
+    }
+  }
+
+  const parList = secEntry.paragraphMatches || [];
+  for (let i = 0; i < parList.length; i++) {
+    const par = parList[i];
+    const hit = paragraphHits[i] || paragraphHits.find(h => h.paragraphKey === par.paragraphKey);
+    par.onAmendedOverlay = true;
+    par.isDuplicate = false;
+    par.existingAnnId = null;
+    par.duplicateReason = null;
+    par.duplicateAction = 'create';
+    if (hit) {
+      par.status = hit.status;
+      par.confidence = hit.confidence || 0;
+      par.matchedText = hit.matchedText || '';
+      par.amendStartOffset = hit.startOffset;
+      par.amendEndOffset = hit.endOffset;
+      par.diagnostic = hit.status === 'unmatched'
+        ? { code: 'AMEND_OVERLAY_UNMATCHED', reason: 'Paragraph not found in the amended codal text.' }
+        : null;
+      par._checked = hit.status !== 'unmatched';
+    } else {
+      par.status = 'unmatched';
+      par.confidence = 0;
+      par.matchedText = '';
+      par.amendStartOffset = -1;
+      par.amendEndOffset = -1;
+      par._checked = false;
+    }
+  }
+
+  if (secEntry.headerMatch) {
+    const hm = secEntry.headerMatch;
+    const rawSnap = hm._rawPdfSnapshot || {};
+    hm.onAmendedOverlay = true;
+    hm.isDuplicate = false;
+    hm.existingAnnId = null;
+    hm.duplicateReason = null;
+    hm.duplicateAction = 'create';
+    hm.diagnostic = null;
+    if (!overlayText.trim()) {
+      hm.status = 'unmatched';
+      hm.page = rawSnap.page || nextExisting?.page || 1;
+      hm.rects = Array.isArray(rawSnap.rects) ? [...rawSnap.rects] : [];
+      hm.diagnostic = {
+        code: 'AMEND_OVERLAY_EMPTY',
+        reason: 'Amended codal text is empty. Paste the updated text or hide the Amended Overlay.',
+      };
+    } else if (rawSnap.status === 'unmatched' || !rawSnap.rects?.length) {
+      hm.status = 'exact';
+      hm.page = rawSnap.page || nextExisting?.page || 1;
+    } else {
+      hm.status = rawSnap.status;
+      hm.page = rawSnap.page;
+      hm.rects = [...(rawSnap.rects || [])];
+    }
+    hm._checked = hm.status !== 'unmatched';
+  }
+}
+
+function _applySavedAmendmentsToMatchResult(matchResult, amendments = [], ruleHeading = '', secKeyPrefix = '') {
+  if (!matchResult?.sections) return;
+  const amendList = Array.isArray(amendments) ? amendments : [];
+  for (let idx = 0; idx < matchResult.sections.length; idx++) {
+    const secEntry = matchResult.sections[idx];
+    const sec = secEntry.section || {};
+    const baseKey = sec.id || `sec-${idx}`;
+    secEntry._secKey = secKeyPrefix ? `${secKeyPrefix}::${baseKey}` : baseKey;
+
+    const items = [
+      ...(_hasRenderableHeader(secEntry) ? [secEntry.headerMatch] : []),
+      ...(secEntry.paragraphMatches || []),
+      ...(secEntry.phraseMatches || []),
+    ].filter(Boolean);
+    const isOtherLaw = items.length > 0 && items.every(it => it.status === 'other_statute');
+    if (isOtherLaw) {
+      secEntry._amendOverlay = null;
+      sec._amendOverlay = null;
+      continue;
+    }
+
+    const savedAmend = amendList.length
+      ? findMatchingAmendment(amendList, sec.sectionNumber, sec.ruleHeading || ruleHeading || '')
+      : null;
+
+    if (savedAmend && savedAmend.amended_text) {
+      _applyOverlayToSection(secEntry, {
+        enabled: true,
+        text: savedAmend.amended_text,
+        source: savedAmend.amendment_source || '',
+        existingAmendment: savedAmend,
+        autoFromSaved: true,
+      });
+    } else {
+      secEntry._amendOverlay = null;
+      sec._amendOverlay = null;
+    }
+  }
+}
+
+function _findSectionEntryByKey(secKey) {
+  if (!secKey) return null;
+  if (Array.isArray(_treeGroups) && _treeGroups.length > 0) {
+    for (const group of _treeGroups) {
+      for (const secEntry of group.matchResult?.sections || []) {
+        if (String(secEntry._secKey) === String(secKey)) {
+          return { secEntry, group };
+        }
+      }
+    }
+  }
+  for (const secEntry of _currentMatchResult?.sections || []) {
+    if (String(secEntry._secKey) === String(secKey)) {
+      return { secEntry, group: null };
+    }
+  }
+  return null;
+}
+
+async function _undoAmendmentChanges(amendmentChanges = [], fallbackPdfId = '') {
+  if (!Array.isArray(amendmentChanges) || !amendmentChanges.length) return 0;
+  let reverted = 0;
+  for (const chg of amendmentChanges) {
+    if (!chg || !chg.amendmentId) continue;
+    const pdfId = chg.pdfId || fallbackPdfId;
+    if (!pdfId) continue;
+    if (!chg.hadPrevious || !chg.previousRecord) {
+      await deleteCodalAmendment(pdfId, chg.amendmentId);
+    } else {
+      await upsertCodalAmendment(chg.previousRecord, { mergePhrases: false });
+    }
+    reverted++;
+  }
+  return reverted;
+}
+
 function _getActiveTagToApply() {
   const cb = document.getElementById('ba-apply-tag');
   if (cb && !cb.checked) return null;
@@ -428,6 +755,9 @@ function _isCombineNotesEnabled() {
 
 function _isItemEligibleForInsert(item) {
   if (!item || !item._checked) return false;
+  if (item.onAmendedOverlay) {
+    return item.status !== 'unmatched';
+  }
   if (item.status === 'other_statute') {
     return Boolean(item._routeToSuggested && item.otherStatute?.suggestedPdfId);
   }
@@ -443,6 +773,7 @@ function _isItemEligibleForInsert(item) {
 
 function _computeDefaultChecked(item) {
   if (!item || item.status === 'unmatched') return false;
+  if (item.onAmendedOverlay) return true;
   if (item.status === 'other_statute') {
     return Boolean(item._routeToSuggested && item.otherStatute?.suggestedPdfId);
   }
@@ -863,6 +1194,17 @@ function _getStatusBadgeInfo(item) {
     const lawLabel = item.otherStatute?.label || 'Other Statute';
     return { text: `Other Law · ${lawLabel}`, cls: 'ba-pill--law' };
   }
+  if (item.onAmendedOverlay) {
+    if (item.status === 'unmatched') {
+      return { text: 'Not Found in Overlay', cls: 'ba-pill--miss' };
+    }
+    if (item.status === 'fuzzy') {
+      const pct = Math.round((item.confidence || 0) * 100);
+      return { text: `${pct}% Fuzzy • On Amended Overlay`, cls: 'ba-pill--amend' };
+    }
+    const prefix = item.page ? `Page ${item.page} • ` : 'Exact • ';
+    return { text: `${prefix}On Amended Overlay`, cls: 'ba-pill--amend' };
+  }
   if (item.status === 'unmatched') {
     return { text: 'Not Found', cls: 'ba-pill--miss' };
   }
@@ -1029,7 +1371,9 @@ function _renderItemRowHtml(item) {
   const isRoutedReady = isOtherLaw && Boolean(item.otherStatute?.suggestedPdfId && item._routeToSuggested);
   const disabledCheck = isOtherLaw
     ? (isRoutedReady ? '' : 'disabled')
-    : ((item.status === 'unmatched' || (!item.rects?.length && !canUseExisting)) ? 'disabled' : '');
+    : item.onAmendedOverlay
+      ? (item.status === 'unmatched' ? 'disabled' : '')
+      : ((item.status === 'unmatched' || (!item.rects?.length && !canUseExisting)) ? 'disabled' : '');
   const snippet = _truncateText(item.targetText || '', 170);
   const matchedSnippet = item.matchedText && item.matchedText !== item.targetText
     ? _truncateText(item.matchedText, 160)
@@ -1061,7 +1405,7 @@ function _renderItemRowHtml(item) {
     <button type="button" class="ba-mini-btn" data-ba-act="jump-page" data-page="${_escHtml(item.page)}">Page ${_escHtml(item.page)}</button>
   ` : '';
 
-  const showPickBtn = item.status === 'unmatched' || item.status === 'fuzzy';
+  const showPickBtn = !item.onAmendedOverlay && (item.status === 'unmatched' || item.status === 'fuzzy');
   const pickBtnHtml = showPickBtn ? `
     <button type="button" class="ba-mini-btn ba-btn-pick" data-ba-act="pick-on-pdf" data-ba-key="${keyEsc}">Pick on PDF</button>
   ` : '';
@@ -1131,15 +1475,68 @@ function _renderSectionsCardsHtml(sections = []) {
     ].filter(Boolean);
     if (!items.length) return '';
 
+    const secKey = secEntry._secKey || sec.id || `sec-${idx}`;
+    secEntry._secKey = secKey;
+    const secKeyEsc = _escHtml(secKey);
+
     const title = sec.sectionHeading || sec.sectionTitle || (sections.length === 1 ? 'Matched Targets' : `Section ${idx + 1}`);
     const matchedCount = items.filter(it => it.status !== 'unmatched' && it.status !== 'other_statute').length;
 
+    const isOtherLawSection = items.every(it => it.status === 'other_statute');
+    const overlayState = secEntry._amendOverlay;
+    const overlayEnabled = Boolean(overlayState?.enabled);
+    const hasPhraseOrParIssue = [
+      ...(secEntry.paragraphMatches || []),
+      ...(secEntry.phraseMatches || []),
+    ].some(it => it.status === 'unmatched' || it.status === 'fuzzy');
+    const strippedQuote = _stripQuoteMd(sec.codalQuote);
+    const hasQuoteOrCommentary = Boolean(
+      strippedQuote ||
+      sec.overviewMarkdown ||
+      sec.permutationsMarkdown ||
+      (sec.phrases || []).some(p => p.commentaryMarkdown) ||
+      (sec.paragraphs || []).some(p => p.commentaryMarkdown)
+    );
+
+    let amendToggleBtnHtml = '';
+    if (!isOtherLawSection) {
+      if (overlayEnabled) {
+        amendToggleBtnHtml = `<button type="button" class="ba-mini-btn ba-mini-btn--accent" data-ba-act="toggle-amend-overlay" data-ba-sec-key="${secKeyEsc}">Hide Amended Overlay</button>`;
+      } else if (hasPhraseOrParIssue && hasQuoteOrCommentary) {
+        const ctaLabel = strippedQuote
+          ? "Use Updated Codal Overlay (uses Gemini's quote)"
+          : 'Use Updated Codal Overlay';
+        amendToggleBtnHtml = `<button type="button" class="ba-amend-cta" data-ba-act="toggle-amend-overlay" data-ba-sec-key="${secKeyEsc}">${_escHtml(ctaLabel)}</button>`;
+      } else {
+        amendToggleBtnHtml = `<button type="button" class="ba-mini-btn" data-ba-act="toggle-amend-overlay" data-ba-sec-key="${secKeyEsc}">Amended Overlay</button>`;
+      }
+    }
+
+    const savedOverlayPill = (overlayEnabled && overlayState?.autoFromSaved)
+      ? '<span class="ba-pill ba-pill--amend">Matched on Saved Amended Overlay</span>'
+      : '';
+
+    const overlayBoxHtml = overlayEnabled ? `
+      <div class="ba-amend-box" data-ba-sec-key="${secKeyEsc}">
+        <textarea id="ba-amend-textarea-${secKeyEsc}" class="ba-amend-textarea" data-ba-sec-key="${secKeyEsc}" placeholder="Paste updated/amended codal text here..." aria-label="Amended codal text">${_escHtml(overlayState.text || '')}</textarea>
+        <div class="ba-amend-actions">
+          <input type="text" id="ba-amend-source-${secKeyEsc}" class="ba-amend-source-inp" data-ba-sec-key="${secKeyEsc}" placeholder="Amendment source (e.g. A.M. No. 24-02-09-SC)" value="${_escHtml(overlayState.source || '')}" aria-label="Amendment source">
+          <button type="button" class="ba-mini-btn" data-ba-act="rematch-amend-overlay" data-ba-sec-key="${secKeyEsc}">Re-Match Overlay</button>
+        </div>
+      </div>
+    ` : '';
+
     return `
-      <div class="ba-sec-card">
+      <div class="ba-sec-card" data-ba-sec-key="${secKeyEsc}">
         <div class="ba-sec-hd">
-          <div class="ba-sec-title">${_escHtml(title)}</div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;">
+            <div class="ba-sec-title">${_escHtml(title)}</div>
+            ${savedOverlayPill}
+            ${amendToggleBtnHtml}
+          </div>
           <div class="ba-sec-meta">${_escHtml(matchedCount)}/${_escHtml(items.length)} matched</div>
         </div>
+        ${overlayBoxHtml}
         <div class="ba-items-wrap">
           ${items.map(_renderItemRowHtml).join('')}
         </div>
@@ -1219,7 +1616,7 @@ function _renderTreeGroupsPreview() {
     const eligibleItems = items.filter(it =>
       it.status !== 'unmatched' &&
       it.status !== 'other_statute' &&
-      (it.rects?.length > 0 || (it.isDuplicate && it.existingAnnId))
+      (it.onAmendedOverlay || it.rects?.length > 0 || (it.isDuplicate && it.existingAnnId))
     );
     const selectableItems = eligibleItems.filter(it => !it.isDuplicate || it.duplicateAction !== 'skip');
     const allChecked = selectableItems.length > 0 && selectableItems.every(it => it._checked);
@@ -1426,21 +1823,28 @@ function _renderRunResults() {
   const { batchResult, targetPdf, undoneIndices } = _lastRunResult;
   const items = Array.isArray(batchResult.itemResults) ? batchResult.itemResults : [];
   const createdCount = batchResult.createdAnnIds?.length || 0;
+  const amendCount = batchResult.amendmentChanges?.length || 0;
   const noteCount = batchResult.totalNotesCreated || 0;
   const pdfName = targetPdf?.name || 'Target PDF';
 
   const rowsHtml = items.map((itemRes, idx) => {
     const isUndone = undoneIndices.has(idx);
-    const actBadge = itemRes.action === 'replace'
-      ? 'Replaced'
-      : itemRes.action === 'append'
-        ? 'Appended'
-        : 'Created';
-    const actCls = itemRes.action === 'replace'
-      ? 'ba-pill--fuzzy'
-      : itemRes.action === 'append'
-        ? 'ba-pill--dup'
-        : 'ba-pill--exact';
+    const actBadge = itemRes.action === 'amend_create'
+      ? 'Amended Overlay'
+      : itemRes.action === 'amend_update'
+        ? 'Updated Overlay'
+        : itemRes.action === 'replace'
+          ? 'Replaced'
+          : itemRes.action === 'append'
+            ? 'Appended'
+            : 'Created';
+    const actCls = (itemRes.action === 'amend_create' || itemRes.action === 'amend_update')
+      ? 'ba-pill--amend'
+      : itemRes.action === 'replace'
+        ? 'ba-pill--fuzzy'
+        : itemRes.action === 'append'
+          ? 'ba-pill--dup'
+          : 'ba-pill--exact';
     const pageNum = itemRes.page || 1;
     const tagStr = itemRes.tagApplied ? ` · Tag: ${itemRes.tagApplied}` : '';
     return `
@@ -1458,9 +1862,12 @@ function _renderRunResults() {
     `;
   }).join('');
 
+  const amendSummaryPart = amendCount > 0
+    ? `, ${amendCount} amended overlay${amendCount === 1 ? '' : 's'}`
+    : '';
   el.innerHTML = `
     <div class="ba-run-results-hd">
-      <span>Run Results — ${createdCount} highlight${createdCount === 1 ? '' : 's'}, ${noteCount} note${noteCount === 1 ? '' : 's'} saved to ${_escHtml(pdfName)}</span>
+      <span>Run Results — ${createdCount} highlight${createdCount === 1 ? '' : 's'}, ${noteCount} note${noteCount === 1 ? '' : 's'}${amendSummaryPart} saved to ${_escHtml(pdfName)}</span>
       <div class="ba-run-result-acts">
         <button type="button" class="btn-sec" data-ba-run="open-pdf">Open PDF</button>
         <button type="button" class="btn-gold" data-ba-run="done">Done</button>
@@ -1692,6 +2099,7 @@ function _resetAnalysisState() {
   _currentStream = null;
   _currentMatchResult = null;
   _currentPdfId = null;
+  _targetAmendments = [];
   _treeRootFolder = null;
   _treeGroups = null;
   _routedStreamCacheByPdfId.clear();
@@ -1709,7 +2117,7 @@ function _countParsedMatchableItems(parsed) {
   }, 0);
 }
 
-async function _runMatchAgainstStream(parsed, stream, { pageFrom, pageTo }) {
+async function _runMatchAgainstStream(parsed, stream, { pageFrom, pageTo, amendments = _targetAmendments } = {}) {
   const curPage = _isTargetPdfCurrentlyOpen(_targetTruePdfId) ? (S.curPage || 1) : 1;
   const libraryPdfs = _getCanonicalLibraryPdfs().map(c => c.pdf);
   const matchResult = matchCodalSectionsToPdf(parsed, stream, {
@@ -1737,6 +2145,8 @@ async function _runMatchAgainstStream(parsed, stream, { pageFrom, pageTo }) {
     item._previewOpen = false;
     item._compareOpen = false;
   }
+
+  _applySavedAmendmentsToMatchResult(matchResult, amendments, parsed?.ruleHeading || '');
 
   _renderPreviewList();
   return matchResult;
@@ -1804,6 +2214,7 @@ async function _applyFallbackTargets() {
       return;
     }
     await _ensureTargetAnnotations(_targetTruePdfId);
+    const amendments = await _ensureTargetAmendments(_targetTruePdfId);
     const { pageFrom, pageTo } = _resolveSearchPageRange(pdfDoc);
     _currentRange = { pageFrom, pageTo };
 
@@ -1814,7 +2225,7 @@ async function _applyFallbackTargets() {
       stream = buildDocumentTextStream(pagesData);
     }
 
-    const matchResult = await _runMatchAgainstStream(builtParsed, stream, { pageFrom, pageTo });
+    const matchResult = await _runMatchAgainstStream(builtParsed, stream, { pageFrom, pageTo, amendments });
     const s = matchResult.stats || {};
     _setProgress(`Matched ${s.matched || 0} exact, ${s.fuzzy || 0} fuzzy, ${s.duplicate || 0} already highlighted, ${s.unmatched || 0} not found.`);
   } catch (err) {
@@ -1826,7 +2237,7 @@ async function _applyFallbackTargets() {
   }
 }
 
-async function runAnalyzeAndMatch({ overridePdfDoc = null, overrideAnnotations = null } = {}) {
+async function runAnalyzeAndMatch({ overridePdfDoc = null, overrideAnnotations = null, overrideAmendments = null } = {}) {
   if (_isBusy) return;
   _hideRunResults();
 
@@ -1868,6 +2279,7 @@ async function runAnalyzeAndMatch({ overridePdfDoc = null, overrideAnnotations =
     _syncScopeUi();
     _updateModalSubtitle();
     await _ensureTargetAnnotations(_targetTruePdfId, { overrideAnnotations });
+    const amendments = await _ensureTargetAmendments(_targetTruePdfId, { overrideAmendments });
 
     const { pageFrom, pageTo } = _resolveSearchPageRange(pdfDoc);
     _currentRange = { pageFrom, pageTo };
@@ -1878,7 +2290,7 @@ async function runAnalyzeAndMatch({ overridePdfDoc = null, overrideAnnotations =
 
     _setProgress('Matching codal sections, paragraphs, and phrases against PDF text…');
     const stream = buildDocumentTextStream(pagesData);
-    const matchResult = await _runMatchAgainstStream(parsed, stream, { pageFrom, pageTo });
+    const matchResult = await _runMatchAgainstStream(parsed, stream, { pageFrom, pageTo, amendments });
     if (runId !== _analyzeRunId) return;
 
     const s = matchResult.stats || {};
@@ -1899,8 +2311,6 @@ async function runAnalyzeAndMatch({ overridePdfDoc = null, overrideAnnotations =
 function _handleRematchItem(key) {
   const pair = _findItemEntryByKey(key);
   if (!pair) return;
-  const stream = pair.group?.stream || _currentStream;
-  if (!stream) return;
 
   const inputEl = document.querySelector(`.ba-edit-input[data-ba-key="${_cssEscape(key)}"]`);
   const nextQuery = (inputEl?.value || '').trim();
@@ -1909,7 +2319,41 @@ function _handleRematchItem(key) {
     return;
   }
 
-  const { item, group } = pair;
+  const { secEntry, item, group } = pair;
+  if (secEntry?._amendOverlay?.enabled && item.kind !== 'header') {
+    const overlayText = String(secEntry._amendOverlay.text || '');
+    const res = item.kind === 'paragraph'
+      ? matchPhrasesAgainstAmendedText(overlayText, [], [{
+          paragraphKey: item.paragraphKey,
+          label: item.label,
+          targetText: nextQuery,
+        }])
+      : matchPhrasesAgainstAmendedText(overlayText, [{ targetText: nextQuery }], []);
+    const hit = item.kind === 'paragraph' ? res.paragraphHits[0] : res.phraseHits[0];
+    item.targetText = nextQuery;
+    item.onAmendedOverlay = true;
+    if (hit) {
+      item.status = hit.status;
+      item.confidence = hit.confidence || 0;
+      item.matchedText = hit.matchedText || '';
+      item.amendStartOffset = hit.startOffset;
+      item.amendEndOffset = hit.endOffset;
+      item.diagnostic = hit.status === 'unmatched'
+        ? { code: 'AMEND_OVERLAY_UNMATCHED', reason: 'Not found in the amended codal text.' }
+        : null;
+    } else {
+      item.status = 'unmatched';
+      item.confidence = 0;
+      item.matchedText = '';
+    }
+    item._checked = item.status !== 'unmatched';
+    item._editOpen = item.status === 'unmatched';
+    _rerenderSingleRow(key);
+    return;
+  }
+
+  const stream = group?.stream || _currentStream;
+  if (!stream) return;
   const pdfId = item._targetPdfId || group?.targetPdfId || _targetTruePdfId;
   const range = group?.range || _currentRange;
   const existingAnns = _getAnnotationsListForItem(item);
@@ -2098,6 +2542,7 @@ function _mergeBatchResult(target, next) {
     createdAnnIds: [...(target.createdAnnIds || []), ...(next.createdAnnIds || [])],
     appendedNotes: [...(target.appendedNotes || []), ...(next.appendedNotes || [])],
     replacedNotes: [...(target.replacedNotes || []), ...(next.replacedNotes || [])],
+    amendmentChanges: [...(target.amendmentChanges || []), ...(next.amendmentChanges || [])],
     itemResults: [...(target.itemResults || []), ...(next.itemResults || [])],
     touchedPages: Array.from(new Set([...(target.touchedPages || []), ...(next.touchedPages || [])])),
     totalNotesCreated: (target.totalNotesCreated || 0) + (next.totalNotesCreated || 0),
@@ -2126,8 +2571,47 @@ async function runInsertSelected() {
   const applyTagAllowed = !applyTagEl || applyTagEl.checked;
   const fallbackTag = _getActiveTagToApply() || '';
 
+  const activeSectionPairs = [];
+  if (hasTree) {
+    for (const group of _treeGroups) {
+      for (const secEntry of group.matchResult?.sections || []) {
+        activeSectionPairs.push({ secEntry, group });
+      }
+    }
+  } else if (_currentMatchResult?.sections) {
+    for (const secEntry of _currentMatchResult.sections) {
+      activeSectionPairs.push({ secEntry, group: null });
+    }
+  }
+
+  const overlayTasks = [];
+  for (const { secEntry, group } of activeSectionPairs) {
+    if (!secEntry?._amendOverlay?.enabled) continue;
+    if (!String(secEntry._amendOverlay.text || '').trim()) continue;
+    const sec = secEntry.section || {};
+    const headerSelected = Boolean(_hasRenderableHeader(secEntry) && secEntry.headerMatch?._checked);
+    const selectedParagraphs = (secEntry.paragraphMatches || []).filter(it => it._checked && it.status !== 'unmatched');
+    const selectedPhrases = (secEntry.phraseMatches || []).filter(it => it._checked && it.status !== 'unmatched');
+    if (!headerSelected && !selectedParagraphs.length && !selectedPhrases.length) continue;
+
+    const effPdfId = secEntry.headerMatch?._targetPdfId || group?.targetPdfId || _targetTruePdfId;
+    const effPdf = secEntry.headerMatch?._targetPdf || group?.targetPdf || _targetPdf;
+    if (!effPdfId) continue;
+
+    overlayTasks.push({
+      secEntry,
+      sec,
+      group,
+      effPdfId,
+      effPdf,
+      headerSelected,
+      selectedParagraphs,
+      selectedPhrases,
+    });
+  }
+
   const allSelected = _allMatchItems().filter(({ item }) => _isItemEligibleForInsert(item));
-  if (!allSelected.length) {
+  if (!allSelected.length && !overlayTasks.length) {
     toast('Select at least one matched item to insert.');
     return;
   }
@@ -2139,6 +2623,10 @@ async function runInsertSelected() {
 
     for (const pair of allSelected) {
       const { secEntry, item, group } = pair;
+      if (secEntry?._amendOverlay?.enabled) {
+        // Overlay-mode sections persist via upsertCodalAmendment, never as raw PDF highlights
+        continue;
+      }
       let effPdfId = item._targetPdfId || group?.targetPdfId || _targetTruePdfId;
       let effPdf = item._targetPdf || group?.targetPdf || _targetPdf;
 
@@ -2218,20 +2706,21 @@ async function runInsertSelected() {
     }
 
     const buckets = Array.from(bucketsMap.values()).filter(b => b.entries.length > 0);
-    if (!buckets.length) {
+    if (!buckets.length && !overlayTasks.length) {
       toast(routedSkipped.length
         ? `Could not match routed item(s) in secondary PDF (${routedSkipped[0]}).`
         : 'Select at least one matched item to insert.');
       return;
     }
 
-    const totalEntries = buckets.reduce((sum, b) => sum + b.entries.length, 0);
+    const totalEntries = buckets.reduce((sum, b) => sum + b.entries.length, 0) + overlayTasks.length;
     let completedEntries = 0;
     const savedBatches = [];
     const runBatchesByPdfId = new Map();
     const mergedItemResults = [];
     const mergedTouchedPages = new Set();
     let totalCreated = 0;
+    let totalAmended = 0;
     let totalNotesCreated = 0;
     const syncedFolders = new Map();
 
@@ -2325,6 +2814,183 @@ async function runInsertSelected() {
       }
     }
 
+    for (const task of overlayTasks) {
+      const {
+        secEntry,
+        sec,
+        group,
+        effPdfId,
+        effPdf,
+        headerSelected,
+        selectedParagraphs,
+        selectedPhrases,
+      } = task;
+
+      _setProgress(`Saving amended overlay ${completedEntries + 1}/${totalEntries}…`);
+
+      const effSourceFolderId = secEntry.headerMatch?._sourceFolderId || group?.folder?.id || _sourceFolder?.id || '';
+      const effTopicTag = applyTagAllowed
+        ? (group ? (group.topicTag || fallbackTag) : fallbackTag)
+        : '';
+      const effSourceFolderHtml = group
+        ? (group.html || group.folder?.notes || '')
+        : (_sourceFolderHtml || _sourceFolder?.notes || '');
+
+      const ruleHeading = sec.ruleHeading || group?.parsed?.ruleHeading || _currentParsed?.ruleHeading || '';
+      const builtKey = sec.sectionNumber
+        ? buildAmendmentProvisionKey(sec.sectionNumber, ruleHeading)
+        : {
+            provisionKey: '',
+            altKeys: [],
+            ruleContext: ruleHeading || '',
+            provisionLabel: sec.sectionHeading || sec.sectionTitle || 'Amended Provision',
+          };
+
+      const currentList = getCachedAmendmentsForPdfSync(effPdfId);
+      const existingAmend = secEntry._amendOverlay.existingAmendment
+        ? (currentList.find(a => a.id === secEntry._amendOverlay.existingAmendment.id) || secEntry._amendOverlay.existingAmendment)
+        : (builtKey.provisionKey ? findMatchingAmendment(currentList, sec.sectionNumber, ruleHeading) : null);
+      const prevSnapshot = existingAmend ? structuredClone(existingAmend) : null;
+
+      const hm = secEntry.headerMatch;
+      const rawSnap = hm?._rawPdfSnapshot;
+      const rawRects = (rawSnap?.rects?.length ? rawSnap.rects : hm?.rects) || existingAmend?.anchor_rects || [];
+      const anchorRects = rawRects.map(r => ({
+        x: Number(r.x) || 0,
+        y: Number(r.y) || 0,
+        w: Number(r.w) || 0,
+        h: Number(r.h) || 0,
+        n: 1,
+        ...(Number.isFinite(Number(r.p)) && Number(r.p) > 0 ? { p: Math.floor(Number(r.p)) } : {}),
+      }));
+      const anchorPage = Math.max(1, Number(rawSnap?.page || hm?.page || existingAmend?.page || 1) || 1);
+
+      const nowIso = new Date().toISOString();
+      const rawOverviewNotes = headerSelected
+        ? buildSectionNotePayloads(sec, { combineOverviewAndPermutations })
+        : [];
+      const overviewNotes = rawOverviewNotes
+        .map((rawHtml, idx) => ({
+          note_html: _wrapOverlayNoteHtml(rawHtml, effSourceFolderId, effTopicTag),
+          order_index: idx,
+          created_at: nowIso,
+        }))
+        .filter(n => n.note_html);
+
+      const phrasePayloads = [...selectedParagraphs, ...selectedPhrases].map(item => {
+        const quote = String(item.matchedText || item.targetText || '').trim();
+        const startOffset = Number.isInteger(item.amendStartOffset) && item.amendStartOffset >= 0
+          ? item.amendStartOffset
+          : 0;
+        const endOffset = Number.isInteger(item.amendEndOffset) && item.amendEndOffset > startOffset
+          ? item.amendEndOffset
+          : startOffset;
+        const rawNotes = Array.isArray(item.notesHtml) ? item.notesHtml : [];
+        const notes = rawNotes
+          .map((rawHtml, idx) => ({
+            note_html: _wrapOverlayNoteHtml(rawHtml, effSourceFolderId, effTopicTag),
+            order_index: idx,
+            created_at: nowIso,
+          }))
+          .filter(n => n.note_html);
+        return {
+          quote,
+          startOffset,
+          endOffset,
+          hex_color: color,
+          tags: effTopicTag ? [effTopicTag] : [],
+          notes,
+        };
+      }).filter(p => p.quote);
+
+      const fallbackSlug = `custom:${String(sec.sectionHeading || sec.sectionTitle || 'amended')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-|-$/g, '') || 'amended'}`;
+
+      const savedAmend = await upsertCodalAmendment({
+        ...(existingAmend?.id ? { id: existingAmend.id } : {}),
+        pdf_file_id: effPdfId,
+        provision_key: existingAmend?.provision_key || builtKey.provisionKey || fallbackSlug,
+        alt_keys: builtKey.altKeys || [],
+        provision_label: builtKey.provisionLabel || existingAmend?.provision_label || sec.sectionHeading || 'Amended Provision',
+        rule_context: builtKey.ruleContext || existingAmend?.rule_context || null,
+        page: anchorPage,
+        anchor_rects: anchorRects,
+        amended_text: String(secEntry._amendOverlay.text || '').trim(),
+        amendment_source: String(secEntry._amendOverlay.source || '').trim() || null,
+        overview_notes: overviewNotes,
+        phrases: phrasePayloads,
+      }, { mergePhrases: true });
+
+      secEntry._amendOverlay.existingAmendment = savedAmend;
+      if (effPdfId === _targetTruePdfId) {
+        _targetAmendments = getCachedAmendmentsForPdfSync(effPdfId);
+      }
+
+      completedEntries += 1;
+      totalAmended += 1;
+      const amendNoteCount = overviewNotes.length + phrasePayloads.reduce((acc, p) => acc + p.notes.length, 0);
+      totalNotesCreated += amendNoteCount;
+
+      const amendChange = {
+        amendmentId: savedAmend.id,
+        pdfId: effPdfId,
+        page: savedAmend.page || anchorPage,
+        label: savedAmend.provision_label || builtKey.provisionLabel || 'Amended Provision',
+        hadPrevious: Boolean(prevSnapshot),
+        previousRecord: prevSnapshot,
+      };
+      const amendItemRes = {
+        key: secEntry.headerMatch?.key || `amend:${savedAmend.id}`,
+        label: `${savedAmend.provision_label || 'Provision'} (Amended Overlay)`,
+        page: savedAmend.page || anchorPage,
+        action: prevSnapshot ? 'amend_update' : 'amend_create',
+        annId: null,
+        amendmentId: savedAmend.id,
+        targetPdfId: effPdfId,
+        tagApplied: effTopicTag || null,
+      };
+      const amendBatchResult = {
+        targetPdfId: effPdfId,
+        createdAnnIds: [],
+        appendedNotes: [],
+        replacedNotes: [],
+        amendmentChanges: [amendChange],
+        itemResults: [amendItemRes],
+        touchedPages: [savedAmend.page || anchorPage],
+        totalNotesCreated: amendNoteCount,
+      };
+
+      savedBatches.push({
+        targetPdfId: effPdfId,
+        pdfName: effPdf?.name || effPdfId,
+        batchResult: amendBatchResult,
+      });
+      const prevRunBatch = runBatchesByPdfId.get(effPdfId);
+      runBatchesByPdfId.set(
+        effPdfId,
+        prevRunBatch ? _mergeBatchResult(prevRunBatch, amendBatchResult) : amendBatchResult
+      );
+
+      mergedItemResults.push(amendItemRes);
+      mergedTouchedPages.add(savedAmend.page || anchorPage);
+
+      if (effSourceFolderId) {
+        const prevSync = syncedFolders.get(effSourceFolderId);
+        const keepPrevPdf = Boolean(prevSync && prevSync.hasPrimary);
+        syncedFolders.set(effSourceFolderId, {
+          folderId: effSourceFolderId,
+          pdfId: keepPrevPdf ? prevSync.pdfId : effPdfId,
+          pdfName: keepPrevPdf ? prevSync.pdfName : (effPdf?.name || ''),
+          hasPrimary: true,
+          notesHtml: effSourceFolderHtml,
+          itemCount: (prevSync?.itemCount || 0) + (headerSelected ? 1 : 0) + phrasePayloads.length,
+          tag: effTopicTag || prevSync?.tag || '',
+        });
+      }
+    }
+
     for (const [pdfId, runBatch] of runBatchesByPdfId.entries()) {
       _lastBatchByPdfId.set(pdfId, runBatch);
     }
@@ -2365,6 +3031,7 @@ async function runInsertSelected() {
           createdAnnIds: savedBatches.flatMap(b => b.batchResult.createdAnnIds || []),
           appendedNotes: savedBatches.flatMap(b => b.batchResult.appendedNotes || []),
           replacedNotes: savedBatches.flatMap(b => b.batchResult.replacedNotes || []),
+          amendmentChanges: savedBatches.flatMap(b => b.batchResult.amendmentChanges || []),
           itemResults: mergedItemResults,
           touchedPages: Array.from(mergedTouchedPages),
           totalNotesCreated,
@@ -2373,7 +3040,7 @@ async function runInsertSelected() {
     _lastRunResult = {
       batchResult: combinedBatchResult,
       targetPdfId: savedBatches[0]?.targetPdfId || _targetTruePdfId,
-      targetPdf: _targetPdf || buckets[0]?.targetPdf || null,
+      targetPdf: _targetPdf || buckets[0]?.targetPdf || overlayTasks[0]?.effPdf || null,
       undoneIndices: new Set(),
     };
 
@@ -2381,8 +3048,9 @@ async function runInsertSelected() {
     _renderRunResults();
 
     const skippedNote = routedSkipped.length ? ` (${routedSkipped.length} routed item unmatched)` : '';
-    _setProgress(`Saved ${totalCreated} highlight${totalCreated === 1 ? '' : 's'} and ${totalNotesCreated} note${totalNotesCreated === 1 ? '' : 's'}${skippedNote}. Review Run Results below or click Done.`);
-    toast(`Saved ${totalCreated} highlight${totalCreated === 1 ? '' : 's'} and ${totalNotesCreated} note${totalNotesCreated === 1 ? '' : 's'}.`);
+    const amendPart = totalAmended > 0 ? `, ${totalAmended} amended overlay${totalAmended === 1 ? '' : 's'}` : '';
+    _setProgress(`Saved ${totalCreated} highlight${totalCreated === 1 ? '' : 's'}, ${totalNotesCreated} note${totalNotesCreated === 1 ? '' : 's'}${amendPart}${skippedNote}. Review Run Results below or click Done.`);
+    toast(`Saved ${totalCreated} highlight${totalCreated === 1 ? '' : 's'}, ${totalNotesCreated} note${totalNotesCreated === 1 ? '' : 's'}${amendPart}.`);
   } catch (err) {
     console.error('[BulkAnnotate] Insert failed:', err);
     _setProgress(`Insert failed: ${err?.message || err}`, { isError: true });
@@ -2415,10 +3083,17 @@ function _pruneUndoneItemFromLastBatch(targetPdfId, itemRes) {
     );
   }
 
+  if (itemRes.amendmentId) {
+    lastBatch.amendmentChanges = (lastBatch.amendmentChanges || []).filter(
+      chg => String(chg?.amendmentId ?? '') !== String(itemRes.amendmentId)
+    );
+  }
+
   if (
     !(lastBatch.createdAnnIds?.length) &&
     !(lastBatch.appendedNotes?.length) &&
-    !(lastBatch.replacedNotes?.length)
+    !(lastBatch.replacedNotes?.length) &&
+    !(lastBatch.amendmentChanges?.length)
   ) {
     _lastBatchByPdfId.delete(targetPdfId);
   }
@@ -2440,6 +3115,7 @@ async function runUndoLastBatch() {
         targetPdfId: trueId,
         targetAnnotations: anns,
       });
+      await _undoAmendmentChanges(inMemBatch.amendmentChanges || [], trueId);
       _lastBatchByPdfId.delete(trueId);
       if (histEntry) {
         const remaining = (histEntry.batches || []).filter(b => String(b?.targetPdfId || '') !== String(trueId));
@@ -2458,6 +3134,7 @@ async function runUndoLastBatch() {
           targetPdfId: b.targetPdfId,
           targetAnnotations: anns,
         });
+        await _undoAmendmentChanges(b.batchResult?.amendmentChanges || [], b.targetPdfId);
         _lastBatchByPdfId.delete(b.targetPdfId);
       }
       const remaining = (histEntry.batches || []).filter(b => String(b?.targetPdfId || '') !== String(trueId));
@@ -2467,11 +3144,18 @@ async function runUndoLastBatch() {
       }
     }
 
+    if (trueId) {
+      _targetAmendments = getCachedAmendmentsForPdfSync(trueId);
+    }
+
     _hideRunResults();
     _updateUndoVisibility();
 
     if (_currentParsed && _currentStream && _currentPdfId === trueId) {
-      await _runMatchAgainstStream(_currentParsed, _currentStream, _currentRange);
+      await _runMatchAgainstStream(_currentParsed, _currentStream, {
+        ..._currentRange,
+        amendments: _targetAmendments,
+      });
     }
 
     _setProgress('Undid last batch insert.');
@@ -2500,7 +3184,11 @@ async function _undoHistoryRun(runId) {
         targetPdfId: b.targetPdfId,
         targetAnnotations: anns,
       });
+      await _undoAmendmentChanges(b.batchResult?.amendmentChanges || [], b.targetPdfId);
       _lastBatchByPdfId.delete(b.targetPdfId);
+    }
+    if (_targetTruePdfId) {
+      _targetAmendments = getCachedAmendmentsForPdfSync(_targetTruePdfId);
     }
     removeUndoHistoryEntry(entry.runId);
     _hideRunResults();
@@ -2508,7 +3196,10 @@ async function _undoHistoryRun(runId) {
     _renderUndoHistoryPanel();
 
     if (_currentParsed && _currentStream && _currentPdfId) {
-      await _runMatchAgainstStream(_currentParsed, _currentStream, _currentRange);
+      await _runMatchAgainstStream(_currentParsed, _currentStream, {
+        ..._currentRange,
+        amendments: _targetAmendments,
+      });
     }
 
     _setProgress('Undid saved Auto-Annotate run.');
@@ -2547,9 +3238,134 @@ function _clearAll() {
   _resetAnalysisState();
 }
 
+function _itemResMatchesUndoCandidate(cand, itemRes, undoneNoteIds, restoredIds) {
+  if (!cand || typeof cand !== 'object') return false;
+  if (itemRes.amendmentId && cand.amendmentId) {
+    return String(cand.amendmentId) === String(itemRes.amendmentId);
+  }
+  if (itemRes.action === 'create' && itemRes.annId && cand.annId) {
+    return String(cand.annId) === String(itemRes.annId);
+  }
+  if (undoneNoteIds.size > 0 && Array.isArray(cand.createdNoteIds)) {
+    return cand.createdNoteIds.some(id => undoneNoteIds.has(String(id)));
+  }
+  if (restoredIds.size > 0 && Array.isArray(cand.deletedNotes)) {
+    return cand.deletedNotes.some(n => restoredIds.has(String(n?.id ?? '')));
+  }
+  return false;
+}
+
+function _pruneItemFromUndoHistoryLocal(targetPdfId, itemRes) {
+  const history = getUndoHistory();
+  if (!targetPdfId || !itemRes || typeof itemRes !== 'object' || !history.length) return;
+
+  const tid = String(targetPdfId);
+  const amendIdStr = itemRes.amendmentId ? String(itemRes.amendmentId) : '';
+  const undoneNoteIds = new Set(
+    Array.isArray(itemRes.createdNoteIds) ? itemRes.createdNoteIds.map(id => String(id)) : []
+  );
+  const restoredIds = new Set(
+    Array.isArray(itemRes.deletedNotes)
+      ? itemRes.deletedNotes.map(n => String(n?.id ?? '')).filter(Boolean)
+      : []
+  );
+
+  let changed = false;
+  const nextHistory = [];
+
+  for (const entry of history) {
+    const rawBatches = Array.isArray(entry.batches) ? entry.batches : [];
+    const nextBatches = [];
+
+    for (const batch of rawBatches) {
+      if (!batch || String(batch.targetPdfId) !== tid || !batch.batchResult) {
+        if (batch) nextBatches.push(batch);
+        continue;
+      }
+
+      const br = {
+        ...batch.batchResult,
+        createdAnnIds: [...(batch.batchResult.createdAnnIds || [])],
+        appendedNotes: [...(batch.batchResult.appendedNotes || [])],
+        replacedNotes: [...(batch.batchResult.replacedNotes || [])],
+        amendmentChanges: [...(batch.batchResult.amendmentChanges || [])],
+        itemResults: [...(batch.batchResult.itemResults || [])],
+        touchedPages: [...(batch.batchResult.touchedPages || [])],
+      };
+
+      let batchChanged = false;
+      if (amendIdStr) {
+        const beforeAm = br.amendmentChanges.length;
+        br.amendmentChanges = br.amendmentChanges.filter(
+          c => String(c?.amendmentId ?? '') !== amendIdStr
+        );
+        if (br.amendmentChanges.length !== beforeAm) batchChanged = true;
+      } else if (itemRes.action === 'create' && itemRes.annId) {
+        const before = br.createdAnnIds.length;
+        br.createdAnnIds = br.createdAnnIds.filter(
+          id => String(id) !== String(itemRes.annId)
+        );
+        if (br.createdAnnIds.length !== before) batchChanged = true;
+      } else if (undoneNoteIds.size > 0) {
+        const before = br.appendedNotes.length;
+        br.appendedNotes = br.appendedNotes.filter(
+          n => !undoneNoteIds.has(String(n?.noteId ?? n?.id ?? ''))
+        );
+        if (br.appendedNotes.length !== before) batchChanged = true;
+      }
+
+      if (restoredIds.size > 0) {
+        const before = br.replacedNotes.length;
+        br.replacedNotes = br.replacedNotes.filter(
+          rep => !restoredIds.has(String(rep?.id ?? ''))
+        );
+        if (br.replacedNotes.length !== before) batchChanged = true;
+      }
+
+      if (br.itemResults.length > 0) {
+        const before = br.itemResults.length;
+        br.itemResults = br.itemResults.filter(
+          cand => !_itemResMatchesUndoCandidate(cand, itemRes, undoneNoteIds, restoredIds)
+        );
+        if (br.itemResults.length !== before) batchChanged = true;
+      }
+
+      if (batchChanged) changed = true;
+
+      const hasRemaining =
+        br.createdAnnIds.length > 0 ||
+        br.appendedNotes.length > 0 ||
+        br.replacedNotes.length > 0 ||
+        br.amendmentChanges.length > 0;
+
+      if (hasRemaining) {
+        nextBatches.push({ ...batch, batchResult: br });
+      } else {
+        changed = true;
+      }
+    }
+
+    if (nextBatches.length > 0) {
+      nextHistory.push({ ...entry, batches: nextBatches });
+    } else {
+      changed = true;
+    }
+  }
+
+  if (changed) {
+    for (const e of history) {
+      removeUndoHistoryEntry(e.runId);
+    }
+    for (let i = nextHistory.length - 1; i >= 0; i--) {
+      pushUndoHistoryEntry(nextHistory[i]);
+    }
+  }
+}
+
 async function _clearAndPaste() {
   if (_isBusy) return;
   _clearAll();
+  _setProgress('Reading clipboard…');
 
   let pastedText = '';
   let permissionDenied = false;
@@ -2562,10 +3378,25 @@ async function _clearAndPaste() {
     } else {
       if (typeof clip.read === 'function') {
         try {
-          const items = await clip.read();
+          const items = await Promise.race([
+            clip.read(),
+            new Promise((_, reject) => setTimeout(() => reject(new Error('CLIPBOARD_TIMEOUT')), 1200)),
+          ]);
           if (Array.isArray(items)) {
             for (const clipItem of items) {
               const types = Array.isArray(clipItem?.types) ? clipItem.types : [];
+              let plainFallback = '';
+              if (types.includes('text/plain') && typeof clipItem.getType === 'function') {
+                const blob = await clipItem.getType('text/plain');
+                const plain = typeof blob?.text === 'function' ? await blob.text() : String(blob || '');
+                if (plain && plain.trim()) {
+                  if (/^\s*(?:#{1,6}\s+|\|.*\|)/m.test(plain)) {
+                    pastedText = plain;
+                    break;
+                  }
+                  plainFallback = plain;
+                }
+              }
               if (types.includes('text/html') && typeof clipItem.getType === 'function') {
                 const blob = await clipItem.getType('text/html');
                 const html = typeof blob?.text === 'function' ? await blob.text() : String(blob || '');
@@ -2577,12 +3408,8 @@ async function _clearAndPaste() {
                   }
                 }
               }
-              if (!pastedText && types.includes('text/plain') && typeof clipItem.getType === 'function') {
-                const blob = await clipItem.getType('text/plain');
-                const plain = typeof blob?.text === 'function' ? await blob.text() : String(blob || '');
-                if (plain && plain.trim()) {
-                  pastedText = plain;
-                }
+              if (!pastedText && plainFallback) {
+                pastedText = plainFallback;
               }
             }
           }
@@ -2595,7 +3422,10 @@ async function _clearAndPaste() {
 
       if (!pastedText && typeof clip.readText === 'function') {
         try {
-          const plain = await clip.readText();
+          const plain = await Promise.race([
+            clip.readText(),
+            new Promise((_, reject) => setTimeout(() => reject(new Error('CLIPBOARD_TIMEOUT')), 1200)),
+          ]);
           if (plain && plain.trim()) {
             pastedText = plain;
             permissionDenied = false;
@@ -2638,6 +3468,8 @@ async function _clearAndPaste() {
   _updateInsertButton();
 
   if (_targetTruePdfId) {
+    _setProgress('Analyzing pasted text…');
+    await new Promise(resolve => setTimeout(resolve, 16));
     await runAnalyzeAndMatch();
   } else {
     _setProgress('Pasted from clipboard. Select a Target PDF above and click Analyze & Match.');
@@ -2799,7 +3631,7 @@ function _bindPreviewInteractions() {
           continue;
         }
         item._checked = item.status !== 'unmatched'
-          && (item.rects?.length > 0 || (item.isDuplicate && (item.duplicateAction === 'append' || item.duplicateAction === 'replace') && item.existingAnnId))
+          && (item.onAmendedOverlay || item.rects?.length > 0 || (item.isDuplicate && (item.duplicateAction === 'append' || item.duplicateAction === 'replace') && item.existingAnnId))
           && (!item.isDuplicate || item.duplicateAction !== 'skip');
       }
       _renderPreviewList();
@@ -2823,7 +3655,42 @@ function _bindPreviewInteractions() {
   });
 
   const listEl = document.getElementById('ba-preview-list');
+  listEl?.addEventListener('input', (e) => {
+    const amendTa = e.target.closest('.ba-amend-textarea');
+    if (amendTa) {
+      const found = _findSectionEntryByKey(amendTa.dataset.baSecKey);
+      if (found?.secEntry?._amendOverlay) {
+        found.secEntry._amendOverlay.text = amendTa.value ?? '';
+      }
+      return;
+    }
+    const amendSrc = e.target.closest('.ba-amend-source-inp');
+    if (amendSrc) {
+      const found = _findSectionEntryByKey(amendSrc.dataset.baSecKey);
+      if (found?.secEntry?._amendOverlay) {
+        found.secEntry._amendOverlay.source = amendSrc.value ?? '';
+      }
+    }
+  });
+
   listEl?.addEventListener('change', async (e) => {
+    const amendTa = e.target.closest('.ba-amend-textarea');
+    if (amendTa) {
+      const found = _findSectionEntryByKey(amendTa.dataset.baSecKey);
+      if (found?.secEntry?._amendOverlay) {
+        found.secEntry._amendOverlay.text = amendTa.value ?? '';
+      }
+      return;
+    }
+    const amendSrc = e.target.closest('.ba-amend-source-inp');
+    if (amendSrc) {
+      const found = _findSectionEntryByKey(amendSrc.dataset.baSecKey);
+      if (found?.secEntry?._amendOverlay) {
+        found.secEntry._amendOverlay.source = amendSrc.value ?? '';
+      }
+      return;
+    }
+
     const treeGroupCheck = e.target.closest('.ba-tree-group-check');
     if (treeGroupCheck && Array.isArray(_treeGroups)) {
       const gid = treeGroupCheck.dataset.treeGroupId;
@@ -2835,7 +3702,7 @@ function _bindPreviewInteractions() {
               it.status !== 'unmatched' &&
               it.status !== 'other_statute' &&
               (!it.isDuplicate || it.duplicateAction !== 'skip') &&
-              (it.rects?.length > 0 || (it.isDuplicate && it.existingAnnId))
+              (it.onAmendedOverlay || it.rects?.length > 0 || (it.isDuplicate && it.existingAnnId))
             ) {
               it._checked = true;
             }
@@ -2953,6 +3820,60 @@ function _bindPreviewInteractions() {
       return;
     }
 
+    if (act === 'toggle-amend-overlay') {
+      const secKey = btn.dataset.baSecKey;
+      const found = _findSectionEntryByKey(secKey);
+      if (!found) return;
+      const { secEntry } = found;
+      const sec = secEntry.section || {};
+      if (secEntry._amendOverlay?.enabled) {
+        _applyOverlayToSection(secEntry, { enabled: false });
+      } else {
+        const initText = secEntry._amendOverlay?.text
+          || secEntry._amendOverlay?.existingAmendment?.amended_text
+          || _stripQuoteMd(sec.codalQuote)
+          || '';
+        const initSource = secEntry._amendOverlay?.source
+          || secEntry._amendOverlay?.existingAmendment?.amendment_source
+          || '';
+        _applyOverlayToSection(secEntry, {
+          enabled: true,
+          text: initText,
+          source: initSource,
+          autoFromSaved: false,
+        });
+      }
+      _renderPreviewList();
+      return;
+    }
+
+    if (act === 'rematch-amend-overlay') {
+      const secKey = btn.dataset.baSecKey;
+      const found = _findSectionEntryByKey(secKey);
+      if (!found) return;
+      const { secEntry } = found;
+      const domTa = document.querySelector(`.ba-amend-textarea[data-ba-sec-key="${_cssEscape(secKey)}"]`);
+      const idTa = typeof document.getElementById === 'function' ? document.getElementById(`ba-amend-textarea-${secKey}`) : null;
+      const nextText = domTa
+        ? String(domTa.value ?? '')
+        : (idTa && idTa.value ? String(idTa.value) : String(secEntry._amendOverlay?.text ?? ''));
+
+      const domSrc = document.querySelector(`.ba-amend-source-inp[data-ba-sec-key="${_cssEscape(secKey)}"]`);
+      const idSrc = typeof document.getElementById === 'function' ? document.getElementById(`ba-amend-source-${secKey}`) : null;
+      const nextSource = domSrc
+        ? String(domSrc.value ?? '')
+        : (idSrc && idSrc.value ? String(idSrc.value) : String(secEntry._amendOverlay?.source ?? ''));
+
+      _applyOverlayToSection(secEntry, {
+        enabled: true,
+        text: nextText,
+        source: nextSource,
+        autoFromSaved: false,
+      });
+      _renderPreviewList();
+      return;
+    }
+
     const pair = key ? _findItemEntryByKey(key) : null;
     if (!pair) return;
 
@@ -3035,15 +3956,28 @@ function _bindPreviewInteractions() {
       const itemTargetPdfId = itemRes.targetPdfId || _lastRunResult.targetPdfId;
       _setBusy(true);
       try {
-        const annsForItem = (itemTargetPdfId === _targetTruePdfId && !_treeGroups && Array.isArray(_targetAnnotations))
-          ? _targetAnnotations
-          : await _loadAnnotationsForPdfId(itemTargetPdfId);
-        await undoSingleBatchItem(itemRes, {
-          targetPdfId: itemTargetPdfId,
-          targetAnnotations: annsForItem,
-        });
-        _pruneUndoneItemFromLastBatch(itemTargetPdfId, itemRes);
-        pruneItemFromUndoHistory(itemTargetPdfId, itemRes);
+        if (itemRes.amendmentId) {
+          const allAmendChgs = _lastRunResult.batchResult?.amendmentChanges || [];
+          const chg = allAmendChgs.find(c => String(c.amendmentId) === String(itemRes.amendmentId));
+          if (chg) {
+            await _undoAmendmentChanges([chg], itemTargetPdfId);
+          }
+          _pruneUndoneItemFromLastBatch(itemTargetPdfId, itemRes);
+          _pruneItemFromUndoHistoryLocal(itemTargetPdfId, itemRes);
+          if (itemTargetPdfId === _targetTruePdfId) {
+            _targetAmendments = getCachedAmendmentsForPdfSync(itemTargetPdfId);
+          }
+        } else {
+          const annsForItem = (itemTargetPdfId === _targetTruePdfId && !_treeGroups && Array.isArray(_targetAnnotations))
+            ? _targetAnnotations
+            : await _loadAnnotationsForPdfId(itemTargetPdfId);
+          await undoSingleBatchItem(itemRes, {
+            targetPdfId: itemTargetPdfId,
+            targetAnnotations: annsForItem,
+          });
+          _pruneUndoneItemFromLastBatch(itemTargetPdfId, itemRes);
+          _pruneItemFromUndoHistoryLocal(itemTargetPdfId, itemRes);
+        }
         _lastRunResult.undoneIndices.add(idx);
         _updateUndoVisibility();
         _renderRunResults();
@@ -3140,7 +4074,10 @@ function _collectFolderTree(rootFolder) {
 
 function _namespaceTreeMatchResult(matchResult, group, folderSmartResync) {
   if (!matchResult?.sections) return;
-  for (const secEntry of matchResult.sections) {
+  for (let sIdx = 0; sIdx < matchResult.sections.length; sIdx++) {
+    const secEntry = matchResult.sections[sIdx];
+    const baseKey = secEntry.section?.id || `sec-${sIdx}`;
+    secEntry._secKey = `${group.groupId}::${baseKey}`;
     const items = [
       ...(_hasRenderableHeader(secEntry) ? [secEntry.headerMatch] : []),
       ...(secEntry.paragraphMatches || []),
@@ -3160,6 +4097,12 @@ function _namespaceTreeMatchResult(matchResult, group, folderSmartResync) {
       item._compareOpen = false;
     }
   }
+  _applySavedAmendmentsToMatchResult(
+    matchResult,
+    group.amendments || [],
+    group.parsed?.ruleHeading || '',
+    group.groupId
+  );
 }
 
 async function _applyTreeGroupFallback(groupId) {
@@ -3567,15 +4510,18 @@ export async function openBulkAnnotateForFolderTree(rootFolder, opts = {}) {
         const annotations = await _loadAnnotationsForPdfId(folderTruePdfId, { overrideAnnotations: overrideAnns });
         if (runId !== _analyzeRunId) return;
 
+        const amendments = await _ensureTargetAmendments(folderTruePdfId).catch(() => []);
+        if (runId !== _analyzeRunId) return;
+
         if (pdfDoc) {
           const { pageFrom, pageTo } = _resolveSearchPageRange(pdfDoc);
           _setProgress(`Scanning ${folderPdf?.name || 'PDF'} (shared across subfolders)…`);
           const pagesData = await _extractPagesInRange(pdfDoc, folderTruePdfId, pageFrom, pageTo, runId);
           if (!pagesData || runId !== _analyzeRunId) return;
           const stream = buildDocumentTextStream(pagesData);
-          streamEntry = { pdfDoc, stream, annotations, range: { pageFrom, pageTo } };
+          streamEntry = { pdfDoc, stream, annotations, amendments, range: { pageFrom, pageTo } };
         } else {
-          streamEntry = { pdfDoc: null, stream: null, annotations, range: { pageFrom: 1, pageTo: 1 } };
+          streamEntry = { pdfDoc: null, stream: null, annotations, amendments, range: { pageFrom: 1, pageTo: 1 } };
         }
         streamCacheByPdfId.set(folderTruePdfId, streamEntry);
       }
@@ -3594,6 +4540,7 @@ export async function openBulkAnnotateForFolderTree(rootFolder, opts = {}) {
         pdfDoc: streamEntry?.pdfDoc || null,
         stream: streamEntry?.stream || null,
         annotations: streamEntry?.annotations || [],
+        amendments: streamEntry?.amendments || [],
         range: streamEntry?.range || { pageFrom: 1, pageTo: 1 },
         smartResync: folderSmartResync,
         parsed,
@@ -3689,6 +4636,7 @@ export function _resetBulkAnnotateStateForTest() {
   _targetTruePdfId = '';
   _targetPdfDoc = null;
   _targetAnnotations = [];
+  _targetAmendments = [];
   _sourceFolder = null;
   _sourceFolderHtml = '';
   _smartResync = false;

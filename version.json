@@ -1,7 +1,7 @@
 {
-    "version":  "1.36.1",
-    "build":  113,
-    "updatedAt":  "2026-12-14T13:47:09Z",
+    "version":  "1.37.0",
+    "build":  114,
+    "updatedAt":  "2026-12-14T23:04:48Z",
     "downloadUrl":  "https://github.com/larxe1/Legal-Annotator-App/releases/latest/download/Legal-Annotator.exe",
-    "notes":  "Fix Rule 111 and long-section auto-annotate matching, cross-page provision header detection, and nested (1a)(b) paragraph matcher accuracy."
+    "notes":  "Add Amended Codal Overlay for out-of-date reference PDFs with floating reader card, hover toggle, and auto-annotate overlay reuse; support renumbered (formerly Sec. N) provision headers; speed up Clear and Paste and fuzzy matching."
 }

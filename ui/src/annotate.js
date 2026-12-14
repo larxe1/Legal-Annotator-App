@@ -30,6 +30,15 @@ import {
   canonicalPdfId,
 } from './codal-ref-engine.js';
 
+let _codalAmendMod = null;
+function _getCodalAmendMod() {
+  if (_codalAmendMod) return Promise.resolve(_codalAmendMod);
+  return import('./codal-amendments.js').then(m => {
+    _codalAmendMod = m;
+    return m;
+  });
+}
+
 export {
   loadTagsForPdf, getAnnTags, addTagToAnn, removeTagFromAnn,
   getAllTopicsForCurrentPdf, renderAnnPanelTagsSection,
@@ -1326,7 +1335,7 @@ function _syncSpotlightClasses() {
   const scrollEl = document.getElementById('canvas-scroll');
   if (!scrollEl) return;
   scrollEl.classList.toggle('has-hi-hover', Boolean(_hoveredAnnId));
-  scrollEl.classList.toggle('has-hi-selected', Boolean(S.selAnn?.id));
+  scrollEl.classList.toggle('has-hi-selected', Boolean(S.selAnn?.id && !S.selAnn?._isAmendmentPhrase));
 }
 
 export function syncHighlightSpotlight() {
@@ -1560,6 +1569,12 @@ export function drawPageAnnotations(pageNum) {
   }
   annOv.querySelectorAll('.ann-tag-pill-badge').forEach(el => el.remove());
 
+  if (_codalAmendMod?.drawPageAmendments) {
+    _codalAmendMod.drawPageAmendments(pageNum);
+  } else {
+    _getCodalAmendMod().then(m => m.drawPageAmendments?.(pageNum)).catch(() => {});
+  }
+
   const pageAnns = _getAnnotationsForPage(pageNum);
   if (!pageAnns.length) return;
 
@@ -1694,6 +1709,13 @@ export function updateAnnPanelNav(ann = S.selAnn) {
   const posEl = document.getElementById('ap-nav-pos');
   if (!prevBtn && !nextBtn && !posEl) return;
 
+  if (ann?._isAmendmentPhrase) {
+    if (posEl) posEl.textContent = 'Amended';
+    if (prevBtn) prevBtn.disabled = true;
+    if (nextBtn) nextBtn.disabled = true;
+    return;
+  }
+
   const ordered = getReadingOrderAnnotations(S.annotations);
   const total = ordered.length;
   const idx = ann ? ordered.findIndex(a => String(a.id) === String(ann.id)) : -1;
@@ -1708,6 +1730,7 @@ export function updateAnnPanelNav(ann = S.selAnn) {
 }
 
 export async function navigateAnnPanel(delta) {
+  if (S.selAnn?._isAmendmentPhrase) return null;
   const ordered = getReadingOrderAnnotations(S.annotations);
   if (!ordered.length) return null;
   const curIdx = S.selAnn ? ordered.findIndex(a => String(a.id) === String(S.selAnn.id)) : -1;
@@ -1744,7 +1767,7 @@ let _backlinksRefreshing = false;
 export function renderAnnPanelBacklinks(ann) {
   const sec = document.getElementById('ann-backlinks-section');
   if (!sec) return;
-  if (!ann) {
+  if (!ann || ann._isAmendmentPhrase) {
     sec.hidden = true;
     sec.innerHTML = '';
     return;
@@ -1882,7 +1905,110 @@ export function renderAnnPanelBacklinks(ann) {
   });
 }
 
+async function _mutateAmendmentPhraseTags(ann, nextTags) {
+  if (!ann?._isAmendmentPhrase) return;
+  const cleaned = Array.from(new Set(
+    (Array.isArray(nextTags) ? nextTags : [])
+      .map(t => String(t ?? '').trim())
+      .filter(Boolean)
+  ));
+  autosave('saving');
+  try {
+    ann.tags = cleaned;
+    if (S.selAnn?.id === ann.id && S.selAnn?._isAmendmentPhrase) {
+      S.selAnn.tags = cleaned;
+      _renderPanelTagsSection(S.selAnn);
+    }
+    const m = await _getCodalAmendMod();
+    await m.updateAmendmentPhrase(
+      ann._amendmentPdfId || ann.pdf_file_id,
+      ann._amendmentId,
+      ann._phraseId,
+      { tags: cleaned }
+    );
+    autosave('saved');
+  } catch (e) {
+    console.error(e);
+    autosave('err');
+  }
+}
+
+function _renderPanelTagsSection(ann) {
+  renderAnnPanelTagsSection(ann);
+  if (!ann?._isAmendmentPhrase || typeof document === 'undefined') return;
+  const container = document.getElementById('ap-tags-container');
+  if (!container) return;
+
+  const replaceWithClone = (el) => {
+    if (!el || !el.parentNode) return el;
+    const clone = el.cloneNode(true);
+    el.parentNode.replaceChild(clone, el);
+    return clone;
+  };
+
+  container.querySelectorAll('.ap-tag-pill-del').forEach(btn => {
+    const tag = btn.closest('.ap-tag-pill')?.dataset?.tag || '';
+    const cloned = replaceWithClone(btn);
+    cloned?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (!tag) return;
+      const next = (Array.isArray(ann.tags) ? ann.tags : []).filter(t => t !== tag);
+      _mutateAmendmentPhraseTags(ann, next);
+    });
+  });
+
+  container.querySelectorAll('[data-add-tag]').forEach(btn => {
+    const tag = btn.dataset?.addTag || '';
+    const cloned = replaceWithClone(btn);
+    cloned?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (!tag) return;
+      const cur = Array.isArray(ann.tags) ? ann.tags : [];
+      _mutateAmendmentPhraseTags(ann, [...cur, tag]);
+    });
+  });
+
+  const input = replaceWithClone(container.querySelector('#ap-tag-input'));
+  const addBtn = replaceWithClone(container.querySelector('#ap-btn-add-tag'));
+  const doAdd = () => {
+    const val = input?.value?.trim() || '';
+    if (!val) return;
+    if (input) input.value = '';
+    const cur = Array.isArray(ann.tags) ? ann.tags : [];
+    _mutateAmendmentPhraseTags(ann, [...cur, val]);
+  };
+  addBtn?.addEventListener('click', doAdd);
+  input?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      doAdd();
+    }
+  });
+}
+
 // ── Annotation Panel ──
+export function openAmendmentPhrasePanel(amendment, phraseId) {
+  if (!amendment || phraseId == null) return null;
+  const phrases = Array.isArray(amendment.phrases) ? amendment.phrases : [];
+  const phrase = phrases.find(p => p && String(p.id) === String(phraseId));
+  if (!phrase) return null;
+  const virtualAnn = {
+    id: phrase.id,
+    pdf_file_id: amendment.pdf_file_id,
+    page: amendment.page,
+    highlighted_text: phrase.quote || '',
+    hex_color: normalizeHexColor(phrase.hex_color) || phrase.hex_color || '#c9a84c',
+    tags: Array.isArray(phrase.tags) ? [...phrase.tags] : [],
+    notes: Array.isArray(phrase.notes) ? phrase.notes.map(n => ({ ...n })) : [],
+    _isAmendmentPhrase: true,
+    _amendmentId: amendment.id,
+    _amendmentPdfId: amendment.pdf_file_id,
+    _phraseId: phrase.id,
+  };
+  openAnnPanel(virtualAnn);
+  return virtualAnn;
+}
+
 export function openAnnPanel(ann) {
   S.selAnn = ann;
   const notes = Array.isArray(ann.notes) ? ann.notes : [];
@@ -1892,7 +2018,7 @@ export function openAnnPanel(ann) {
   document.querySelectorAll('.ap-tab').forEach(b => {
     b.classList.toggle('active', b.dataset.aptab === activeNoteTab);
   });
-  _setSelectedAnnHighlight(ann.id);
+  _setSelectedAnnHighlight(ann._isAmendmentPhrase ? null : ann.id);
   const exEl = document.getElementById('ap-ex');
   if (exEl) {
     const txt = ann.highlighted_text || '';
@@ -1900,7 +2026,7 @@ export function openAnnPanel(ann) {
   }
   updateAnnPanelNav(ann);
   renderAnnColors();
-  renderAnnPanelTagsSection(ann);
+  _renderPanelTagsSection(ann);
   renderAnnPanelBacklinks(ann);
   renderNotes(ann);
   const ed = document.getElementById('note-editor');
@@ -1923,6 +2049,30 @@ export async function updateAnnotationColor(ann, nextHex) {
   if (!ann) return;
   const norm = normalizeHexColor(nextHex) || nextHex;
   if (!norm) return;
+  if (ann._isAmendmentPhrase) {
+    autosave('saving');
+    try {
+      ann.hex_color = norm;
+      if (S.selAnn?.id === ann.id && S.selAnn?._isAmendmentPhrase) {
+        S.selAnn.hex_color = norm;
+        renderAnnColors();
+        renderNotes(S.selAnn);
+      }
+      const m = await _getCodalAmendMod();
+      await m.updateAmendmentPhrase(
+        ann._amendmentPdfId || ann.pdf_file_id,
+        ann._amendmentId,
+        ann._phraseId,
+        { hex_color: norm }
+      );
+      autosave('saved');
+      toast('Color updated');
+    } catch (e) {
+      console.error(e);
+      autosave('err');
+    }
+    return;
+  }
   autosave('saving');
   try {
     ann.hex_color = norm;
@@ -1958,6 +2108,26 @@ export async function updateAnnotationColor(ann, nextHex) {
  */
 export async function deleteAnnotation(targetAnn) {
   if (!targetAnn) return;
+  if (targetAnn._isAmendmentPhrase) {
+    autosave('saving');
+    try {
+      if (S.selAnn?.id === targetAnn.id && S.selAnn?._isAmendmentPhrase) {
+        closeAnnPanel();
+      }
+      const m = await _getCodalAmendMod();
+      await m.deleteAmendmentPhrase(
+        targetAnn._amendmentPdfId || targetAnn.pdf_file_id,
+        targetAnn._amendmentId,
+        targetAnn._phraseId
+      );
+      autosave('saved');
+      toast('Highlight deleted');
+    } catch (e) {
+      console.error(e);
+      autosave('err');
+    }
+    return;
+  }
   const affectedPages = getAnnotationPages(targetAnn);
   if (_hoveredAnnId === String(targetAnn.id)) _clearHoverState();
   hideTip();
@@ -2296,6 +2466,30 @@ function renderNotes(ann) {
     });
 
     card.querySelector('.note-act-btn.del').addEventListener('click', async () => {
+      if (ann._isAmendmentPhrase) {
+        autosave('saving');
+        try {
+          const nextNotes = (Array.isArray(ann.notes) ? ann.notes : []).filter(n => n.id !== note.id);
+          ann.notes = nextNotes;
+          if (S.selAnn?.id === ann.id && S.selAnn?._isAmendmentPhrase) {
+            S.selAnn.notes = nextNotes;
+          }
+          renderNotes(ann);
+          const m = await _getCodalAmendMod();
+          await m.updateAmendmentPhrase(
+            ann._amendmentPdfId || ann.pdf_file_id,
+            ann._amendmentId,
+            ann._phraseId,
+            { notes: nextNotes }
+          );
+          autosave('saved');
+          import('./ui.js').then(ui => ui.toast(isCase ? 'Case summary deleted' : 'Note deleted'));
+        } catch (e) {
+          console.error(e);
+          autosave('err');
+        }
+        return;
+      }
       autosave('saving');
       try {
         ann.notes = ann.notes.filter(n => n.id !== note.id);
@@ -2373,6 +2567,38 @@ export function initAnnPanel() {
     }
     const savedTab = activeNoteTab;
     const htmlToSave = wrapNoteHtml(rawHtml, savedTab);
+    if (targetAnn._isAmendmentPhrase) {
+      autosave('saving');
+      try {
+        const existingNotes = Array.isArray(targetAnn.notes) ? targetAnn.notes : [];
+        const newNote = {
+          id: 'anote_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
+          note_html: htmlToSave,
+          order_index: existingNotes.length,
+          created_at: new Date().toISOString(),
+        };
+        const nextNotes = [...existingNotes, newNote];
+        targetAnn.notes = nextNotes;
+        if (S.selAnn?.id === targetAnn.id && S.selAnn?._isAmendmentPhrase) {
+          S.selAnn.notes = nextNotes;
+        }
+        ed.innerHTML = '';
+        if (S.selAnn?.id === targetAnn.id) renderNotes(targetAnn);
+        const m = await _getCodalAmendMod();
+        await m.updateAmendmentPhrase(
+          targetAnn._amendmentPdfId || targetAnn.pdf_file_id,
+          targetAnn._amendmentId,
+          targetAnn._phraseId,
+          { notes: nextNotes }
+        );
+        autosave('saved');
+        toast(savedTab === 'case' ? 'Case summary added' : 'Note added');
+      } catch (e) {
+        console.error(e);
+        autosave('err');
+      }
+      return;
+    }
     autosave('saving');
     try {
       const note = await dbCreateNote(targetAnn.id, htmlToSave, targetAnn.notes.length);
@@ -2399,7 +2625,7 @@ export function initAnnPanel() {
     if (!rawHtml) return;
     let targetAnn = S.selAnn;
     let note = targetAnn?.notes.find(n => n.id === S.editingNoteId);
-    if (!note && S.editingNoteId) {
+    if (!note && S.editingNoteId && !targetAnn?._isAmendmentPhrase) {
       for (const a of (S.annotations || [])) {
         const found = a.notes?.find(n => n.id === S.editingNoteId);
         if (found) { targetAnn = a; note = found; break; }
@@ -2414,6 +2640,32 @@ export function initAnnPanel() {
           type: noteType,
         })
       : wrapNoteHtml(rawHtml, noteType);
+    if (targetAnn?._isAmendmentPhrase) {
+      autosave('saving');
+      try {
+        if (note) {
+          note.note_html = htmlToSave;
+          const nextNotes = Array.isArray(targetAnn.notes) ? [...targetAnn.notes] : [];
+          if (S.selAnn?.id === targetAnn.id) renderNotes(targetAnn);
+          closeModal('mo-edit-note');
+          const m = await _getCodalAmendMod();
+          await m.updateAmendmentPhrase(
+            targetAnn._amendmentPdfId || targetAnn.pdf_file_id,
+            targetAnn._amendmentId,
+            targetAnn._phraseId,
+            { notes: nextNotes }
+          );
+        } else {
+          closeModal('mo-edit-note');
+        }
+        autosave('saved');
+        toast(noteType === 'case' ? 'Case summary updated' : 'Note updated');
+      } catch (e) {
+        console.error(e);
+        autosave('err');
+      }
+      return;
+    }
     autosave('saving');
     try {
       if (note) {

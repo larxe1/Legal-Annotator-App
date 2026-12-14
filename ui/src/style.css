@@ -9815,9 +9815,495 @@ body.theme-paper #ba-target-pdf-bar {
   background: rgba(219, 139, 85, 0.26);
 }
 
+/* ═══════════════════════════════════════════════════════════════
+   AMENDED CODAL OVERLAY (Page Badges, Reader Card, Editor & BA)
+   ═══════════════════════════════════════════════════════════════ */
 
+.sel-btn.sel-amend {
+  background: color-mix(in srgb, var(--gilt, #C7A455) 20%, var(--surface-paper, var(--surface)));
+  color: var(--subj-4, #6E4919);
+  border: 1px solid color-mix(in srgb, var(--gilt, #C7A455) 55%, var(--border));
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.sel-btn.sel-amend:hover {
+  background: var(--gilt, #C7A455);
+  color: #111822;
+  border-color: var(--gilt, #C7A455);
+}
+[data-skin="casebook"] .sel-btn.sel-amend {
+  background: rgba(219, 139, 85, 0.16);
+  color: var(--cb-amber-text, #db8b55);
+  border-color: rgba(219, 139, 85, 0.42);
+}
+[data-skin="casebook"] .sel-btn.sel-amend:hover {
+  background: var(--cb-amber-text, #db8b55);
+  color: #14110f;
+  border-color: var(--cb-amber-text, #db8b55);
+}
 
+/* ── PDF Page Overlay Layer (.amend-layer, .amend-badge, .amend-dim-veil) ── */
+.amend-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 6;
+}
+.amend-dim-veil {
+  position: absolute;
+  pointer-events: none;
+  border-radius: 2px;
+  background: rgba(244, 245, 242, 0.72);
+  border-bottom: 1px dashed rgba(110, 73, 25, 0.45);
+}
+[data-skin="casebook"] .amend-dim-veil {
+  background: rgba(21, 19, 17, 0.68);
+  border-bottom-color: rgba(219, 139, 85, 0.48);
+}
+.amend-badge {
+  position: absolute;
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--gilt, #C7A455) 68%, var(--border-strong));
+  background: color-mix(in srgb, var(--gilt-ink, #F6E7B8) 72%, var(--surface-paper, #FAFAF7));
+  color: var(--subj-4, #6E4919);
+  font-family: var(--font-ui);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  box-shadow: var(--shadow-lift);
+  cursor: pointer;
+  max-width: 240px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: transform var(--dur-fast) var(--ease-out), background var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out);
+}
+.amend-badge:hover {
+  transform: translateY(-1px);
+  border-color: var(--subj-4, #6E4919);
+  background: var(--gilt-ink, #F6E7B8);
+}
+[data-skin="casebook"] .amend-badge {
+  background: rgba(37, 33, 29, 0.96);
+  color: var(--cb-amber-text, #db8b55);
+  border-color: rgba(219, 139, 85, 0.55);
+}
+[data-skin="casebook"] .amend-badge:hover {
+  background: rgba(219, 139, 85, 0.24);
+  color: var(--cb-paper-lit, #efe7da);
+  border-color: var(--cb-amber-text, #db8b55);
+}
 
+/* ── Floating Reader Card (#codal-amend-card) ── */
+#codal-amend-card,
+.codal-amend-card {
+  position: fixed;
+  z-index: 1680;
+  width: min(500px, calc(100vw - 24px));
+  max-height: min(76vh, 640px);
+  display: flex;
+  flex-direction: column;
+  background: var(--surface-paper);
+  color: var(--ink);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-m);
+  box-shadow: 0 14px 36px rgba(17, 24, 34, 0.22);
+  overflow: hidden;
+  font-family: var(--font-ui);
+}
+#codal-amend-card[hidden],
+.codal-amend-card[hidden] {
+  display: none !important;
+}
+[data-skin="casebook"] #codal-amend-card,
+[data-skin="casebook"] .codal-amend-card {
+  background: var(--surface);
+  border-color: var(--cb-rule-strong);
+  box-shadow: var(--shadow-lift);
+}
+#codal-amend-card.is-locked,
+.codal-amend-card.is-locked {
+  border-color: var(--accent);
+  box-shadow: 0 16px 40px rgba(17, 24, 34, 0.28), 0 0 0 1px var(--accent);
+}
+.codal-amend-card__hd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  cursor: move;
+  user-select: none;
+  flex-shrink: 0;
+}
+[data-skin="casebook"] .codal-amend-card__hd {
+  background: var(--surface-2);
+  border-bottom-color: var(--cb-rule-strong);
+}
+.codal-amend-card__title-wrap {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 2px;
+}
+.codal-amend-card__title {
+  font-family: var(--font-display);
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.codal-amend-card__meta {
+  font-size: 11px;
+  color: var(--ink-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.codal-amend-card__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+.codal-amend-card__btn {
+  border: 1px solid var(--border);
+  background: var(--surface-paper);
+  color: var(--ink-muted);
+  border-radius: var(--radius-s);
+  padding: 3px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  font-family: var(--font-ui);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  transition: border-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out), background var(--dur-fast) var(--ease-out);
+}
+[data-skin="casebook"] .codal-amend-card__btn {
+  background: var(--surface);
+  border-color: var(--cb-rule-strong);
+}
+.codal-amend-card__btn:hover {
+  border-color: var(--accent);
+  color: var(--ink);
+}
+.codal-amend-card__btn.is-active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+}
+.codal-amend-card__btn--danger:hover {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+[data-skin="casebook"] .codal-amend-card__btn--danger:hover {
+  color: var(--cb-danger-text, var(--danger));
+}
 
+.codal-amend-card__sel-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 12px;
+  background: var(--accent-soft);
+  border-bottom: 1px solid var(--border);
+  font-size: 11.5px;
+  color: var(--ink);
+  flex-shrink: 0;
+}
+.codal-amend-card__sel-bar[hidden] {
+  display: none !important;
+}
+[data-skin="casebook"] .codal-amend-card__sel-bar {
+  background: var(--cb-accent-tint);
+  border-bottom-color: var(--cb-accent-rule);
+}
+.codal-amend-card__sel-hint {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink-muted);
+  font-style: italic;
+}
+
+.codal-amend-card__body {
+  padding: 12px 14px;
+  font-family: var(--font-display);
+  font-size: 13.5px;
+  line-height: 1.62;
+  color: var(--ink);
+  overflow-y: auto;
+  flex: 1;
+  word-break: break-word;
+  user-select: text;
+}
+.codal-amend-card__body p {
+  margin: 0 0 10px;
+}
+.codal-amend-card__body p:last-child {
+  margin-bottom: 0;
+}
+
+.amend-hl {
+  background: color-mix(in srgb, var(--amend-hl-color, var(--ink-yellow, #F2DF8D)) 42%, transparent);
+  color: inherit;
+  border-bottom: 2px solid var(--amend-hl-color, var(--gilt, #C7A455));
+  border-radius: 2px;
+  padding: 0 2px;
+  cursor: pointer;
+  transition: filter var(--dur-fast) var(--ease-out);
+}
+.amend-hl:hover {
+  filter: brightness(0.95);
+}
+[data-skin="casebook"] .amend-hl {
+  background: color-mix(in srgb, var(--amend-hl-color, #db8b55) 30%, transparent);
+  color: var(--cb-paper-lit, #efe7da);
+}
+[data-skin="casebook"] .amend-hl:hover {
+  filter: brightness(1.12);
+}
+
+.codal-amend-card__overview {
+  padding: 9px 12px;
+  background: var(--surface);
+  border-top: 1px solid var(--border);
+  max-height: 180px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.codal-amend-card__overview[hidden] {
+  display: none !important;
+}
+[data-skin="casebook"] .codal-amend-card__overview {
+  background: var(--surface-2);
+  border-top-color: var(--cb-rule-strong);
+}
+.codal-amend-card__overview-hd {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--ink-muted);
+}
+.codal-amend-card__overview-item {
+  padding: 6px 8px;
+  border-radius: var(--radius-s);
+  border: 1px solid var(--border);
+  background: var(--surface-paper);
+  font-size: 12px;
+  line-height: 1.48;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+[data-skin="casebook"] .codal-amend-card__overview-item {
+  background: var(--surface);
+  border-color: var(--cb-rule-strong);
+}
+.codal-amend-card__overview-body {
+  color: var(--ink);
+}
+
+/* ── Manual Amendment Editor Modal (#mo-codal-amend) ── */
+#mo-codal-amend .codal-amend-modal-box,
+.codal-amend-modal-box {
+  width: min(560px, 94vw);
+  max-height: 88vh;
+  overflow-y: auto;
+}
+.codal-amend-modal-hd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.codal-amend-modal-hd h3 {
+  margin-bottom: 0;
+}
+.codal-amend-check-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--ink);
+  cursor: pointer;
+  margin-top: 2px;
+}
+.codal-amend-modal-acts {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.codal-amend-del-btn {
+  margin-right: auto;
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 42%, var(--border));
+}
+.codal-amend-del-btn:hover {
+  background: color-mix(in srgb, var(--danger) 12%, var(--surface));
+  border-color: var(--danger);
+  color: var(--danger);
+}
+.codal-amend-del-btn[hidden] {
+  display: none !important;
+}
+
+/* ── Codal Ref Hover Card: Amended Badge & Toggle Row ── */
+.codal-ref-amend-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-family: var(--font-ui);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  background: color-mix(in srgb, var(--gilt, #C7A455) 24%, var(--surface));
+  color: var(--subj-4, #6E4919);
+  border: 1px solid color-mix(in srgb, var(--gilt, #C7A455) 60%, var(--border));
+  vertical-align: middle;
+  margin-left: 6px;
+}
+[data-skin="casebook"] .codal-ref-amend-pill {
+  background: rgba(219, 139, 85, 0.18);
+  color: var(--cb-amber-text, #db8b55);
+  border-color: rgba(219, 139, 85, 0.45);
+}
+.codal-ref-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 12px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  flex-shrink: 0;
+}
+[data-skin="casebook"] .codal-ref-toggle-row {
+  background: var(--surface-2);
+  border-bottom-color: var(--cb-rule-strong);
+}
+
+/* ── Bulk Annotate Amended Overlay Controls ── */
+.ba-amend-cta {
+  border: 1px solid color-mix(in srgb, var(--gilt, #C7A455) 68%, var(--border));
+  background: color-mix(in srgb, var(--gilt-ink, #F6E7B8) 72%, var(--surface-paper, var(--surface)));
+  color: var(--subj-4, #6E4919);
+  border-radius: var(--radius-s);
+  padding: 3px 9px;
+  font-size: 11px;
+  font-weight: 700;
+  font-family: var(--font-ui);
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out);
+}
+.ba-amend-cta:hover {
+  background: var(--gilt-ink, #F6E7B8);
+  border-color: var(--subj-4, #6E4919);
+}
+[data-skin="casebook"] .ba-amend-cta {
+  background: rgba(219, 139, 85, 0.16);
+  color: var(--cb-amber-text, #db8b55);
+  border-color: rgba(219, 139, 85, 0.48);
+}
+[data-skin="casebook"] .ba-amend-cta:hover {
+  background: rgba(219, 139, 85, 0.28);
+  border-color: var(--cb-amber-text, #db8b55);
+}
+
+.ba-amend-box {
+  margin: 8px 0 4px;
+  padding: 10px 12px;
+  border-radius: var(--radius-s);
+  border: 1px solid color-mix(in srgb, var(--gilt, #C7A455) 55%, var(--border));
+  background: color-mix(in srgb, var(--gilt-ink, #F6E7B8) 28%, var(--surface-paper, var(--surface)));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+[data-skin="casebook"] .ba-amend-box {
+  background: rgba(219, 139, 85, 0.08);
+  border-color: rgba(219, 139, 85, 0.36);
+}
+.ba-amend-textarea {
+  width: 100%;
+  min-height: 96px;
+  resize: vertical;
+  background: var(--surface-paper, var(--surface));
+  border: 1px solid var(--border);
+  border-radius: var(--radius-s);
+  color: var(--ink);
+  font-family: var(--font-display);
+  font-size: 12.5px;
+  line-height: 1.5;
+  padding: 8px 10px;
+  outline: none;
+}
+[data-skin="casebook"] .ba-amend-textarea {
+  background: var(--surface-2);
+  border-color: var(--cb-rule-strong);
+}
+.ba-amend-textarea:focus {
+  border-color: var(--accent);
+}
+.ba-amend-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.ba-amend-source-inp {
+  flex: 1;
+  min-width: 160px;
+  background: var(--surface-paper, var(--surface));
+  border: 1px solid var(--border);
+  border-radius: var(--radius-s);
+  color: var(--ink);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  padding: 5px 8px;
+  outline: none;
+}
+[data-skin="casebook"] .ba-amend-source-inp {
+  background: var(--surface-2);
+  border-color: var(--cb-rule-strong);
+}
+.ba-amend-source-inp:focus {
+  border-color: var(--accent);
+}
+.ba-pill--amend {
+  color: var(--subj-4, #6E4919);
+  border-color: color-mix(in srgb, var(--gilt, #C7A455) 60%, var(--border));
+  background: color-mix(in srgb, var(--gilt, #C7A455) 18%, var(--surface));
+}
+[data-skin="casebook"] .ba-pill--amend {
+  color: var(--cb-amber-text, #db8b55);
+  border-color: rgba(219, 139, 85, 0.45);
+  background: rgba(219, 139, 85, 0.16);
+}
 
 

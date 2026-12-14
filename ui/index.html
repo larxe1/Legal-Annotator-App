@@ -879,6 +879,7 @@
 <div id="sel-menu">
   <button class="sel-btn sel-confirm" id="sel-confirm"><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg><span>Highlight</span></button>
   <button class="sel-btn sel-copy" id="sel-copy"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy Text</span></button>
+  <button type="button" class="sel-btn sel-amend" id="sel-amend" title="Add/Edit Amended Codal Overlay"><svg class="icon" aria-hidden="true"><use href="#i-pen"/></svg><span>Amend</span></button>
   <button class="sel-btn sel-cancel"  id="sel-cancel"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg><span>Cancel</span></button>
 </div>
 
@@ -1983,6 +1984,60 @@
     <div class="modal-acts ref-pdf-modal-acts">
       <button type="button" class="btn-sec" id="ref-pdf-clear-btn">Clear Override</button>
       <button type="button" class="btn-sec" data-close="mo-ref-pdf">Close</button>
+    </div>
+  </div>
+</div>
+
+<!-- Floating Amended Codal Overlay Reader Card -->
+<div id="codal-amend-card" class="codal-amend-card" role="dialog" aria-labelledby="codal-amend-card-title" hidden>
+  <div id="codal-amend-card-hd" class="codal-amend-card__hd">
+    <div class="codal-amend-card__title-wrap">
+      <div id="codal-amend-card-title" class="codal-amend-card__title"></div>
+      <div id="codal-amend-card-meta" class="codal-amend-card__meta"></div>
+    </div>
+    <div class="codal-amend-card__actions">
+      <button type="button" class="codal-amend-card__btn" id="codal-amend-lock-btn" data-amend-act="lock">Lock</button>
+      <button type="button" class="codal-amend-card__btn" id="codal-amend-dim-btn" data-amend-act="dim">Dim Old Text</button>
+      <button type="button" class="codal-amend-card__btn" id="codal-amend-edit-btn" data-amend-act="edit">Edit</button>
+      <button type="button" class="codal-amend-card__btn codal-amend-card__btn--danger" id="codal-amend-delete-btn" data-amend-act="delete">Delete</button>
+      <button type="button" class="codal-amend-card__btn" id="codal-amend-close-btn" data-amend-act="close" aria-label="Close"><svg class="icon icon-sm" aria-hidden="true"><use href="#i-close"/></svg></button>
+    </div>
+  </div>
+  <div id="codal-amend-sel-bar" class="codal-amend-card__sel-bar" hidden>
+    <span id="codal-amend-sel-hint" class="codal-amend-card__sel-hint">Text selected</span>
+    <button type="button" class="codal-amend-card__btn is-active" id="codal-amend-hl-btn">Highlight Phrase</button>
+  </div>
+  <div id="codal-amend-card-body" class="codal-amend-card__body"></div>
+  <div id="codal-amend-card-overview" class="codal-amend-card__overview" hidden></div>
+</div>
+
+<!-- Amended Codal Overlay Editor Modal -->
+<div class="modal-ov" id="mo-codal-amend" role="dialog" aria-modal="true" aria-labelledby="ca-modal-title">
+  <div class="modal-box codal-amend-modal-box">
+    <div class="codal-amend-modal-hd">
+      <h3 id="ca-modal-title">Amended Codal Overlay</h3>
+      <button type="button" class="btn-sec" id="ca-close-btn" data-close="mo-codal-amend" aria-label="Close"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+    </div>
+    <div class="form-row">
+      <label for="ca-provision-label">Provision</label>
+      <input type="text" id="ca-provision-label" autocomplete="off" placeholder="e.g. Rule 112, Sec. 6">
+    </div>
+    <div class="form-row">
+      <label for="ca-amendment-source">Amendment Source (optional)</label>
+      <input type="text" id="ca-amendment-source" autocomplete="off" placeholder="e.g. DOJ DC No. 15, s. 2024">
+    </div>
+    <div class="form-row">
+      <label for="ca-amended-text">Amended Codal Text</label>
+      <textarea id="ca-amended-text" rows="8" placeholder="Paste the updated/amended codal provision text…"></textarea>
+    </div>
+    <label class="codal-amend-check-row">
+      <input type="checkbox" id="ca-dim-old-text">
+      <span>Dim original PDF text underneath</span>
+    </label>
+    <div class="modal-acts codal-amend-modal-acts">
+      <button type="button" class="btn-sec codal-amend-del-btn" id="ca-delete-btn" hidden>Delete</button>
+      <button type="button" class="btn-sec" data-close="mo-codal-amend">Cancel</button>
+      <button type="button" class="btn-gold" id="ca-save-btn">Save Amendment</button>
     </div>
   </div>
 </div>

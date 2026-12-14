@@ -35,6 +35,7 @@ import {
   rematchSingleTarget,
   createCanvasTextRatioMeasurer,
 } from './bulk-annotate-engine.js';
+import { findAmendmentForCitationSync } from './codal-amendments.js';
 
 export const HOVER_INTENT_MS = 90;
 const HIDE_DELAY_MS = 240;
@@ -811,6 +812,72 @@ function _renderProvisionBodyHtml(provision, par) {
   return _escHtml(body);
 }
 
+function _renderAmendedBodyHtml(amendedText, par) {
+  const body = String(amendedText || '');
+  if (!body.trim()) {
+    return '<span style="color:var(--ink-muted)">Amended provision text is empty.</span>';
+  }
+  if (!par) {
+    return _escHtml(body);
+  }
+  const parKey = String(par).toLowerCase();
+  const escapedPar = parKey.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const parenRe = new RegExp(`(\\(\\s*${escapedPar}\\s*\\)[^\\n]*)`, 'i');
+  const m1 = parenRe.exec(body);
+  if (m1) {
+    const before = body.slice(0, m1.index);
+    const hit = m1[1];
+    const after = body.slice(m1.index + hit.length);
+    return `${_escHtml(before)}<span class="codal-par-hit">${_escHtml(hit)}</span>${_escHtml(after)}`;
+  }
+  const numRe = new RegExp(`(^|\\n)(\\s*${escapedPar}[\\.)]\\s+[^\\n]*)`, 'i');
+  const m2 = numRe.exec(body);
+  if (m2) {
+    const prefixLen = m2[1].length;
+    const before = body.slice(0, m2.index + prefixLen);
+    const hit = m2[2];
+    const after = body.slice(m2.index + prefixLen + hit.length);
+    return `${_escHtml(before)}<span class="codal-par-hit">${_escHtml(hit)}</span>${_escHtml(after)}`;
+  }
+  return _escHtml(body);
+}
+
+function _collectAmendmentNoteItems(amendment, citation) {
+  if (!amendment) return [];
+  const items = [];
+  const overviewNotes = Array.isArray(amendment.overview_notes) ? amendment.overview_notes : [];
+  if (overviewNotes.length > 0) {
+    items.push({
+      quote: `${amendment.provision_label || _formatHeaderLabel(citation)} (Amended Overview)`,
+      notes: overviewNotes,
+    });
+  }
+  const phrases = Array.isArray(amendment.phrases) ? amendment.phrases : [];
+  const parStr = citation?.par ? String(citation.par).toLowerCase() : '';
+  const parRe = parStr ? new RegExp(`\\(\\s*${parStr.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*\\)`, 'i') : null;
+  const phrasesWithNotes = phrases.filter(p => p && Array.isArray(p.notes) && p.notes.length > 0);
+  const sortedPhrases = parRe
+    ? [
+        ...phrasesWithNotes.filter(p => parRe.test(String(p.quote || ''))),
+        ...phrasesWithNotes.filter(p => !parRe.test(String(p.quote || ''))),
+      ]
+    : phrasesWithNotes;
+  for (const p of sortedPhrases) {
+    items.push({
+      quote: p.quote || '',
+      notes: p.notes,
+    });
+  }
+  if (items.length === 0 && phrases.length > 0) {
+    for (const p of phrases.slice(0, 4)) {
+      if (p && p.quote) {
+        items.push({ quote: p.quote, notes: [] });
+      }
+    }
+  }
+  return items;
+}
+
 function _getMatchedAnnotationsForState(state) {
   const { truePdfId, citation, anns, pageTexts } = state;
   const resolvedPageTexts = (Array.isArray(pageTexts) && pageTexts.length > 0)
@@ -826,34 +893,38 @@ function _getMatchedAnnotationsForState(state) {
 
 function _buildAnnsSection(state) {
   const { allMatching } = _getMatchedAnnotationsForState(state);
+  const amendment = state.amendment || null;
+  const showingAmended = Boolean(amendment && String(amendment.amended_text || '').trim() && state.showOriginalPdf !== true);
+  const amendItems = showingAmended ? _collectAmendmentNoteItems(amendment, state.citation) : [];
+  const totalCount = amendItems.length + allMatching.length;
 
   const annsWrap = document.createElement('div');
   annsWrap.className = 'codal-ref-card__anns';
 
   const annsTitle = document.createElement('div');
   annsTitle.style.cssText = 'font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.04em;color:var(--ink-muted);';
-  annsTitle.textContent = `Your Annotations (${allMatching.length})`;
+  annsTitle.textContent = `Your Annotations (${totalCount})`;
   annsWrap.appendChild(annsTitle);
 
-  if (allMatching.length === 0) {
+  if (totalCount === 0) {
     const empty = document.createElement('div');
     empty.style.cssText = 'font-size:11.5px;color:var(--ink-muted);';
     empty.textContent = 'No annotations on this provision yet.';
     annsWrap.appendChild(empty);
   } else {
-    for (const { ann } of allMatching.slice(0, 6)) {
+    const renderEntry = (quoteText, notesList) => {
       const item = document.createElement('div');
       item.className = 'codal-ref-card__ann-item';
 
-      if (ann.highlighted_text) {
+      if (quoteText) {
         const q = document.createElement('div');
         q.className = 'codal-ref-card__ann-quote';
-        const txt = String(ann.highlighted_text).trim();
+        const txt = String(quoteText).trim();
         q.textContent = txt.length > 110 ? `${txt.slice(0, 107)}…` : txt;
         item.appendChild(q);
       }
 
-      const notes = Array.isArray(ann.notes) ? ann.notes : [];
+      const notes = Array.isArray(notesList) ? notesList : [];
       if (notes.length > 0) {
         for (const n of notes.slice(0, 3)) {
           const nDiv = document.createElement('div');
@@ -874,6 +945,14 @@ function _buildAnnsSection(state) {
         item.appendChild(noNote);
       }
       annsWrap.appendChild(item);
+    };
+
+    const combined = [
+      ...amendItems.map(entry => ({ quote: entry.quote, notes: entry.notes })),
+      ...allMatching.map(({ ann }) => ({ quote: ann.highlighted_text, notes: ann.notes })),
+    ];
+    for (const entry of combined.slice(0, 6)) {
+      renderEntry(entry.quote, entry.notes);
     }
   }
   return annsWrap;
@@ -881,10 +960,13 @@ function _buildAnnsSection(state) {
 
 function _renderCardContents(cardEl, state) {
   if (!cardEl || !state) return;
-  const { citation, targetPdf, truePdfId, provision, loadingMsg, anns, addingBullet } = state;
+  const { citation, targetPdf, truePdfId, provision, loadingMsg, anns, addingBullet, amendment } = state;
   const citeLabel = _formatCitationLabel(citation);
   const parObj = citation.par ? provision?.paragraphs?.[String(citation.par).toLowerCase()] : null;
-  const targetPage = parObj?.page || provision?.page || null;
+  const targetPage = parObj?.page || provision?.page || amendment?.page || null;
+  const hasAmendedText = Boolean(amendment && String(amendment.amended_text || '').trim());
+  const showingAmended = Boolean(hasAmendedText && state.showOriginalPdf !== true);
+  const hasOriginalProvision = Boolean(provision && String(provision.bodyText || '').trim());
 
   cardEl.classList.toggle('is-locked', _cardLocked);
   cardEl.classList.toggle('is-pinned', _cardLocked);
@@ -899,7 +981,11 @@ function _renderCardContents(cardEl, state) {
 
   const titleEl = document.createElement('div');
   titleEl.className = 'codal-ref-card__title';
-  titleEl.textContent = citeLabel;
+  if (showingAmended) {
+    titleEl.innerHTML = `${_escHtml(citeLabel)} <span class="codal-ref-amend-pill">AMENDED</span>`;
+  } else {
+    titleEl.textContent = citeLabel;
+  }
   titleWrap.appendChild(titleEl);
 
   const metaEl = document.createElement('div');
@@ -907,11 +993,14 @@ function _renderCardContents(cardEl, state) {
   if (!targetPdf) {
     metaEl.textContent = 'No Default Reference PDF set';
   } else if (loadingMsg) {
-    metaEl.textContent = loadingMsg;
+    metaEl.textContent = (showingAmended && amendment?.amendment_source)
+      ? `${loadingMsg} · ${amendment.amendment_source}`
+      : loadingMsg;
   } else {
-    metaEl.textContent = targetPage
-      ? `${targetPdf.name} · p. ${targetPage}`
-      : targetPdf.name;
+    const baseMeta = targetPage ? `${targetPdf.name} · p. ${targetPage}` : targetPdf.name;
+    metaEl.textContent = (showingAmended && amendment?.amendment_source)
+      ? `${baseMeta} · ${amendment.amendment_source}`
+      : baseMeta;
   }
   titleWrap.appendChild(metaEl);
   hd.appendChild(titleWrap);
@@ -968,6 +1057,27 @@ function _renderCardContents(cardEl, state) {
   cardEl.appendChild(hd);
   _attachDragBehavior(cardEl, hd);
 
+  if (hasAmendedText && hasOriginalProvision) {
+    const amendBar = document.createElement('div');
+    amendBar.className = 'codal-ref-card__amend-bar';
+    amendBar.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 12px;border-bottom:1px solid var(--border);background:var(--surface);flex-shrink:0;';
+    const statusLbl = document.createElement('span');
+    statusLbl.style.cssText = 'font-size:11px;color:var(--ink-muted);';
+    statusLbl.textContent = showingAmended ? 'Showing amended codal text' : 'Showing original PDF text';
+    const toggleBtn = document.createElement('button');
+    toggleBtn.type = 'button';
+    toggleBtn.className = 'codal-ref-card__btn codal-ref-amend-toggle';
+    toggleBtn.dataset.codalAct = 'toggle-amend';
+    toggleBtn.textContent = showingAmended ? 'Show original PDF text' : 'Show amended text';
+    toggleBtn.addEventListener('click', () => {
+      state.showOriginalPdf = !state.showOriginalPdf;
+      _renderCardContents(cardEl, state);
+    });
+    amendBar.appendChild(statusLbl);
+    amendBar.appendChild(toggleBtn);
+    cardEl.appendChild(amendBar);
+  }
+
   // ── Body ──
   const bodyEl = document.createElement('div');
   bodyEl.className = 'codal-ref-card__body';
@@ -992,14 +1102,17 @@ function _renderCardContents(cardEl, state) {
     return;
   }
 
-  if (loadingMsg) {
+  if (showingAmended) {
+    bodyEl.innerHTML = _renderAmendedBodyHtml(amendment.amended_text, citation.par);
+    cardEl.appendChild(bodyEl);
+  } else if (loadingMsg) {
     bodyEl.textContent = loadingMsg;
     cardEl.appendChild(bodyEl);
     return;
+  } else {
+    bodyEl.innerHTML = _renderProvisionBodyHtml(provision, citation.par);
+    cardEl.appendChild(bodyEl);
   }
-
-  bodyEl.innerHTML = _renderProvisionBodyHtml(provision, citation.par);
-  cardEl.appendChild(bodyEl);
 
   // Scroll highlighted paragraph into view inside body
   const parHit = bodyEl.querySelector('.codal-par-hit');
@@ -1154,6 +1267,8 @@ export async function _showHoverCardForCitation({ citation, textNode, anchorRect
       pageTexts: [],
       loadingMsg: '',
       anns: [],
+      amendment: null,
+      showOriginalPdf: false,
       addingBullet: false,
       attachToHeader: false,
     };
@@ -1164,8 +1279,10 @@ export async function _showHoverCardForCitation({ citation, textNode, anchorRect
 
   const getSyncProvFn = deps.getCachedProvisionIndexSync || getCachedProvisionIndexSync;
   const ensureProvFn = deps.ensurePdfProvisionIndex || ensurePdfProvisionIndex;
+  const findAmendFn = deps.findAmendmentForCitationSync || findAmendmentForCitationSync;
   const provMem = getSyncProvFn(truePdfId);
   const syncAnns = _getAnnotationsSyncOrCache(truePdfId);
+  const syncAmendment = findAmendFn(truePdfId, citation) || null;
 
   _cardState = {
     citation,
@@ -1177,6 +1294,8 @@ export async function _showHoverCardForCitation({ citation, textNode, anchorRect
     pageTexts: provMem?.pages || [],
     loadingMsg: provMem ? '' : 'Loading provision…',
     anns: syncAnns,
+    amendment: syncAmendment,
+    showOriginalPdf: false,
     addingBullet: false,
     attachToHeader: false,
   };
@@ -1405,5 +1524,15 @@ if (typeof window !== 'undefined' && typeof window.addEventListener === 'functio
       _annsCacheByPdf.clear();
       _bumpAnnsGen('');
     }
+  });
+
+  window.addEventListener('la:amendments-changed', (e) => {
+    if (!_cardEl || !_cardState || !_cardState.truePdfId) return;
+    if (_cardState.addingBullet) return;
+    const rawPdfId = e?.detail?.pdfId || '';
+    const truePdfId = rawPdfId ? canonicalPdfId(rawPdfId, S.pdfs || []) : '';
+    if (truePdfId && truePdfId !== _cardState.truePdfId) return;
+    _cardState.amendment = findAmendmentForCitationSync(_cardState.truePdfId, _cardState.citation) || null;
+    _renderCardContents(_cardEl, _cardState);
   });
 }
