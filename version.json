@@ -1,7 +1,7 @@
 {
-    "version": "1.35.0",
-    "build": 111,
-    "updatedAt": "2026-12-13T23:39:58Z",
+    "version": "1.36.0",
+    "build": 112,
+    "updatedAt": "2026-12-14T12:59:15Z",
     "downloadUrl": "https://github.com/larxe1/Legal-Annotator-App/releases/latest/download/Legal-Annotator.exe",
-    "notes": "Upgrade Auto-Annotate for paragraph-focused notes and post-phrase tables, add parent-folder provision fallback picker, add fuzzy/not-found diagnostic reasons, add right-click Folder Auto-Annotate with Parent > Folder multi-tagging and per-note topic badges, add side-by-side Compare, Run Results undo, and PDF Duplicate Cleaner, and make Folder Notes hover popovers instant via local memory pre-warming."
+    "notes": "Add Folder & Subfolders Auto-Annotate tree mode, persistent page-token caching, Smart Re-Sync status pills and similarity badges, Clear & Paste clipboard workflow, multi-law detection and routing, interactive Pick on PDF fallback, persistent Undo History, renumbered/range/Constitution codal matching, and slash/ellipsis phrase matching."
 }

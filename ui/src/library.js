@@ -30,6 +30,59 @@ import {
 } from './goodnotes-ui.js';
 import { renderEditableSchedule } from './schedule.js';
 import { resolveDefaultRefPdfForFolder } from './codal-ref.js';
+import { getFolderSyncStatus } from './bulk-annotate-store.js';
+
+let _folderSyncListenerBound = false;
+function _bindFolderSyncListenerOnce() {
+  if (_folderSyncListenerBound) return;
+  if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
+  _folderSyncListenerBound = true;
+  window.addEventListener('la:folder-sync-changed', () => {
+    if (typeof document !== 'undefined' && document.getElementById('lib-tree')) {
+      renderLibrary();
+    }
+  });
+}
+_bindFolderSyncListenerOnce();
+
+function _safeFolderSyncStatus(fold) {
+  if (!fold || !fold.id) return { state: 'none', record: null };
+  try {
+    if (typeof localStorage === 'undefined') return { state: 'none', record: null };
+    return getFolderSyncStatus(fold.id, fold.notes) || { state: 'none', record: null };
+  } catch {
+    return { state: 'none', record: null };
+  }
+}
+
+function _formatSyncDate(ts) {
+  if (!ts) return '';
+  try {
+    const d = new Date(ts);
+    if (Number.isNaN(d.getTime())) return '';
+    return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+  } catch {
+    return '';
+  }
+}
+
+function _buildFolderSyncDotHtml(fold) {
+  const status = _safeFolderSyncStatus(fold);
+  if (!status || status.state === 'none') return '';
+  const rec = status.record || {};
+  const pdfLabel = rec.pdfName ? String(rec.pdfName) : 'Reference PDF';
+  const dateStr = _formatSyncDate(rec.syncedAt);
+  if (status.state === 'stale') {
+    const title = dateStr
+      ? `Notes edited since last sync (${pdfLabel}, ${dateStr})`
+      : `Notes edited since last sync (${pdfLabel})`;
+    return `<span class="fld-sync-dot fld-sync-dot--stale" title="${escLibHtml(title)}" aria-label="${escLibHtml(title)}"></span>`;
+  }
+  const title = dateStr
+    ? `Synced to ${pdfLabel} on ${dateStr}`
+    : `Synced to ${pdfLabel}`;
+  return `<span class="fld-sync-dot fld-sync-dot--synced" title="${escLibHtml(title)}" aria-label="${escLibHtml(title)}"></span>`;
+}
 
 let _pdfToLink = null;
 let _folderNotesId = null;
@@ -270,6 +323,30 @@ function ensureLibCtxMenuItems() {
         .catch(() => {});
     });
   }
+  if (!document.getElementById('lib-ctx-auto-annotate-tree')) {
+    const autoAnnTreeItem = document.createElement('div');
+    autoAnnTreeItem.className = 'ctx-item';
+    autoAnnTreeItem.id = 'lib-ctx-auto-annotate-tree';
+    setCtxItemLabel(autoAnnTreeItem, 'i-highlight', 'Auto-Annotate Folder & Subfolders…');
+    const autoAnnItem = document.getElementById('lib-ctx-auto-annotate');
+    if (autoAnnItem && autoAnnItem.nextSibling) {
+      menu.insertBefore(autoAnnTreeItem, autoAnnItem.nextSibling);
+    } else if (autoAnnItem) {
+      menu.appendChild(autoAnnTreeItem);
+    } else {
+      const exportBtn = document.getElementById('lib-ctx-export-pdf');
+      if (exportBtn) menu.insertBefore(autoAnnTreeItem, exportBtn);
+      else menu.appendChild(autoAnnTreeItem);
+    }
+    autoAnnTreeItem.addEventListener('click', () => {
+      if (!_ctxTarget || !_ctxIsFolder || Array.isArray(_ctxTarget)) return;
+      const target = _ctxTarget;
+      hideLibCtxMenu();
+      import('./bulk-annotate.js')
+        .then(m => m.openBulkAnnotateForFolderTree?.(target))
+        .catch(() => {});
+    });
+  }
   if (!document.getElementById('ctx-folder-offline-remove')) {
     const remFoldItem = document.createElement('div');
     remFoldItem.className = 'ctx-item';
@@ -445,6 +522,14 @@ export function showLibCtxMenu(item, x, y, isFolder = false) {
         : 'Auto-Annotate Folder Notes…';
       setCtxItemLabel(autoAnnBtn, 'i-highlight', label);
     }
+  }
+  const autoAnnTreeBtn = document.getElementById('lib-ctx-auto-annotate-tree');
+  if (autoAnnTreeBtn) {
+    const hasChildFolders = Boolean(
+      isFolder && !isMultiFolder && item &&
+      (S.folders || []).some(f => f && f.parent_folder_id === item.id)
+    );
+    autoAnnTreeBtn.style.display = hasChildFolders ? 'flex' : 'none';
   }
   if (exportBtn) exportBtn.style.display = 'flex';
   if (exportTablesBtn) exportTablesBtn.style.display = 'flex';
@@ -1726,13 +1811,14 @@ function buildFolderEl(fold) {
   const offlineBadgeHtml = isFolderOfflineReady(fold.id)
     ? `<span class="fold-offline-badge" title="Folder cases & notes are saved on this device for offline study" style="font-size:9px;padding:1px 5px;border-radius:4px;background:rgba(16,185,129,0.16);color:#34d399;border:1px solid rgba(16,185,129,0.35);font-weight:600;margin-left:3px;flex-shrink:0;display:inline-flex;align-items:center;gap:3px;">${svgIcon('i-save')}<span>Offline</span></span>`
     : '';
+  const syncDotHtml = _buildFolderSyncDotHtml(fold);
 
   w.innerHTML = `
     <div class="li-fold-hd">
       <span class="li-chev tree__chevron ${exp ? 'open' : 'closed'}" title="Expand / collapse folder" aria-hidden="true">${svgIcon('i-chevron')}</span>
       <span class="li-fold-icon" style="display:inline-flex;align-items:center;">${svgIcon(foldIconId)}</span>
       <span class="li-fold-name" title="${fold.name.replace(/"/g, '&quot;')}">${fold.name}</span>
-      ${progBadgeHtml}${offlineBadgeHtml}
+      ${syncDotHtml}${progBadgeHtml}${offlineBadgeHtml}
       <div class="li-acts">
         <button class="li-act-btn" title="Import / Auto-Order from Syllabus" aria-label="Import / Auto-Order from Syllabus" data-act="syllabus">${svgIcon('i-list')}</button>
         <button class="li-act-btn" title="Add subfolder" aria-label="Add subfolder" data-act="subfolder">${svgIcon('i-folder')}</button>

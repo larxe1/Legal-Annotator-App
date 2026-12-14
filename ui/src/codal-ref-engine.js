@@ -236,8 +236,14 @@ export function computeFolderTopicTag(folderId, folders = []) {
 
 // ─── 4. Inline Codal Citation Parser ────────────────────────────────────────
 
-const CITATION_HEAD_RE =
-  /(?:(?<![A-Za-z0-9_])((?:Articles|Article|Sections|Section|Rules|Rule)\s+|(?:Arts|Art|Secs|Sec)(?:\.\s*|\s+))|(?<![A-Za-z0-9_§])(§§|§)\s*)(\d{1,4}(?:-[A-Za-z]{1,3}|[A-Za-z])?)(?![A-Za-z0-9])/gi;
+const ROMAN_ARTICLE_SRC =
+  '(?:XX(?:V|IV|I{1,3})?|X(?:IX|VIII|VII|VI|V|IV|I{1,3})?|IX|VIII|VII|VI|V|IV|I{1,3})';
+
+const CITATION_HEAD_RE = new RegExp(
+  `(?<![A-Za-z0-9_])(?:Articles?|Arts?\\.?)[ \\t]+(${ROMAN_ARTICLE_SRC})(?![A-Za-z0-9])[ \\t]*,?[ \\t]*((?:Sections|Section|Secs|Sec)(?:\\.[ \\t]*|[ \\t]+)|(?:§§|§)[ \\t]*)(\\d{1,4}(?:-[A-Za-z]{1,3}|[A-Za-z])?)(?![A-Za-z0-9])|` +
+  `(?:(?<![A-Za-z0-9_])((?:Articles|Article|Sections|Section|Rules|Rule)\\s+|(?:Arts|Art|Secs|Sec)(?:\\.\\s*|\\s+))|(?<![A-Za-z0-9_§])(§§|§)\\s*)(\\d{1,4}(?:-[A-Za-z]{1,3}|[A-Za-z])?)(?![A-Za-z0-9])`,
+  'gi'
+);
 
 const DIRECT_PAR_RE =
   /^[ \t]?(?:\((\d{1,2}[A-Za-z]?|[A-Za-z])\)|\[(\d{1,2}[A-Za-z]?|[A-Za-z])\])/;
@@ -247,6 +253,9 @@ const KEYWORD_PAR_RE =
 
 const CHAIN_BRACKET_PAR_RE =
   /^(?:,\s*(?:and|&)\s*|[ \t]+(?:and|&)[ \t]+|,\s*)(\((\d{1,2}[A-Za-z]?|[A-Za-z])\)|\[(\d{1,2}[A-Za-z]?|[A-Za-z])\])/i;
+
+const ADJACENT_BRACKET_PAR_RE =
+  /^[ \t]?(\((\d{1,2}[A-Za-z]?|[A-Za-z])\)|\[(\d{1,2}[A-Za-z]?|[A-Za-z])\])/;
 
 const CHAIN_BARE_PAR_RE =
   /^(?:,\s*(?:and|&)\s*|[ \t]+(?:and|&)[ \t]+|,\s*)(\d{1,2}[A-Za-z]?|[A-Za-z])(?![A-Za-z0-9])/i;
@@ -258,77 +267,72 @@ function _matchLeadingParSuffix(slice) {
   let m = DIRECT_PAR_RE.exec(slice);
   if (m) {
     const par = String(m[1] || m[2]).toLowerCase();
-    return { par, consumedLen: m[0].length, pluralKeyword: false };
+    return { par, consumedLen: m[0].length, pluralKeyword: false, isKeyword: false };
   }
   m = KEYWORD_PAR_RE.exec(slice);
   if (m) {
     const kw = String(m[1] || '').toLowerCase();
     const par = String(m[2] || m[3] || m[4]).toLowerCase();
     const pluralKeyword = kw.startsWith('pars') || kw.startsWith('paragraphs');
-    return { par, consumedLen: m[0].length, pluralKeyword };
+    return { par, consumedLen: m[0].length, pluralKeyword, isKeyword: true };
   }
   return null;
 }
 
-function _parseItemAndParagraphs(text, itemStart, numEnd, kind, num, out) {
+function _makeCitationEntry({ kind, num, par, start, end, rawText, key, parentArticleRoman }) {
+  const entry = { kind, num, par, start, end, rawText, key };
+  if (parentArticleRoman) {
+    entry.parentArticleRoman = parentArticleRoman;
+  }
+  return entry;
+}
+
+function _parseItemAndParagraphs(text, itemStart, numEnd, kind, num, out, parentArticleRoman = null) {
   const key = _normalizeProvisionKey(kind, num);
   let cursor = numEnd;
 
   const firstPar = _matchLeadingParSuffix(text.slice(cursor));
   if (!firstPar) {
-    out.push({
-      kind,
-      num,
-      par: null,
-      start: itemStart,
-      end: cursor,
-      rawText: text.slice(itemStart, cursor),
-      key,
-    });
+    out.push(
+      _makeCitationEntry({
+        kind,
+        num,
+        par: null,
+        start: itemStart,
+        end: cursor,
+        rawText: text.slice(itemStart, cursor),
+        key,
+        parentArticleRoman,
+      })
+    );
     return cursor;
   }
 
   cursor += firstPar.consumedLen;
-  out.push({
-    kind,
-    num,
-    par: firstPar.par,
-    start: itemStart,
-    end: cursor,
-    rawText: text.slice(itemStart, cursor),
-    key,
-  });
+  out.push(
+    _makeCitationEntry({
+      kind,
+      num,
+      par: firstPar.par,
+      start: itemStart,
+      end: cursor,
+      rawText: text.slice(itemStart, cursor),
+      key,
+      parentArticleRoman,
+    })
+  );
 
-  // Parse compound paragraph chains: e.g. "Art. 2208(1) and (4)", "Art. 2208(1), (2), and (4)"
+  // Parse compound paragraph chains: e.g. "Art. 2208(1) and (4)", "Arts. 97 (a)(b)(c)", "Art. XIII, Sec. 3, pars. 3 & 4"
   while (cursor < text.length) {
     const tail = text.slice(cursor);
-    const cm = CHAIN_BRACKET_PAR_RE.exec(tail);
+    const cm = CHAIN_BRACKET_PAR_RE.exec(tail) || ADJACENT_BRACKET_PAR_RE.exec(tail);
     if (cm) {
       const token = cm[1];
       const par = String(cm[2] || cm[3]).toLowerCase();
       const spanEnd = cursor + cm[0].length;
       const spanStart = spanEnd - token.length;
-      out.push({
-        kind,
-        num,
-        par,
-        start: spanStart,
-        end: spanEnd,
-        rawText: text.slice(spanStart, spanEnd),
-        key,
-      });
-      cursor = spanEnd;
-      continue;
-    }
-
-    if (firstPar.pluralKeyword) {
-      const bm = CHAIN_BARE_PAR_RE.exec(tail);
-      if (bm) {
-        const token = bm[1];
-        const par = token.toLowerCase();
-        const spanEnd = cursor + bm[0].length;
-        const spanStart = spanEnd - token.length;
-        out.push({
+      out.push(
+        _makeCitationEntry({
           kind,
           num,
           par,
@@ -336,7 +340,32 @@ function _parseItemAndParagraphs(text, itemStart, numEnd, kind, num, out) {
           end: spanEnd,
           rawText: text.slice(spanStart, spanEnd),
           key,
-        });
+          parentArticleRoman,
+        })
+      );
+      cursor = spanEnd;
+      continue;
+    }
+
+    if (firstPar.pluralKeyword || (firstPar.isKeyword && /^[ \t]*(?:&|\band\b)/i.test(tail))) {
+      const bm = CHAIN_BARE_PAR_RE.exec(tail);
+      if (bm) {
+        const token = bm[1];
+        const par = token.toLowerCase();
+        const spanEnd = cursor + bm[0].length;
+        const spanStart = spanEnd - token.length;
+        out.push(
+          _makeCitationEntry({
+            kind,
+            num,
+            par,
+            start: spanStart,
+            end: spanEnd,
+            rawText: text.slice(spanStart, spanEnd),
+            key,
+            parentArticleRoman,
+          })
+        );
         cursor = spanEnd;
         continue;
       }
@@ -356,13 +385,23 @@ export function parseCitationsInText(text) {
   let m;
 
   while ((m = re.exec(text)) !== null) {
-    const rawPrefix = m[1] || m[2] || '';
-    const num = m[3];
+    const isRomanConst = Boolean(m[1]);
+    const parentArticleRoman = isRomanConst ? String(m[1]).toUpperCase() : null;
+    const rawPrefix = isRomanConst ? (m[2] || '') : (m[4] || m[5] || '');
+    const num = isRomanConst ? m[3] : m[6];
     const { kind, isPlural } = _classifyPrefix(rawPrefix);
     const matchStart = m.index;
     const matchEnd = m.index + m[0].length;
 
-    let cursor = _parseItemAndParagraphs(text, matchStart, matchEnd, kind, num, results);
+    let cursor = _parseItemAndParagraphs(
+      text,
+      matchStart,
+      matchEnd,
+      kind,
+      num,
+      results,
+      parentArticleRoman
+    );
 
     if (isPlural) {
       while (cursor < text.length) {
@@ -372,7 +411,15 @@ export function parseCitationsInText(text) {
         const nextNum = lm[1];
         const nextNumEnd = cursor + lm[0].length;
         const nextNumStart = nextNumEnd - nextNum.length;
-        cursor = _parseItemAndParagraphs(text, nextNumStart, nextNumEnd, kind, nextNum, results);
+        cursor = _parseItemAndParagraphs(
+          text,
+          nextNumStart,
+          nextNumEnd,
+          kind,
+          nextNum,
+          results,
+          parentArticleRoman
+        );
       }
     }
 

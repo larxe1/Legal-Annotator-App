@@ -17,6 +17,7 @@ import { safeStorageGet, safeStorageSet, flushDebouncedStorageWrites } from './s
 import { notifyTabOpened, notifyTabClosedToHome, renderStudyDesk, getRecentPdfsForShelf } from './goodnotes-ui.js';
 import { setupDrawListeners, renderCanvas } from './draw.js';
 import { hasOcrData, applyOcrToRenderedPage } from './ocr.js';
+import { getFolderSyncStatus } from './bulk-annotate-store.js';
 
 // Guard set to prevent double listener registration (fixes bug #3)
 const _boxDone  = new Set();
@@ -71,6 +72,114 @@ let _currentFolderZoom = 1;
 let _folderZoomControlsBound = false;
 let _folderRefFlashTimer = null;
 let _folderRefFlashCleanup = null;
+let _viewerFolderSyncBound = false;
+
+function _bindViewerFolderSyncListenerOnce() {
+  if (_viewerFolderSyncBound) return;
+  if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
+  _viewerFolderSyncBound = true;
+  window.addEventListener('la:folder-sync-changed', (ev) => {
+    const changedId = ev?.detail?.folderId;
+    const activeId = _currentFolderDocId || S.activeFolderId;
+    if (!activeId) return;
+    if (changedId && changedId !== activeId) return;
+    updateFolderSyncPill(activeId);
+  });
+}
+_bindViewerFolderSyncListenerOnce();
+
+function _ensureFolderSyncPillEl() {
+  if (typeof document === 'undefined') return null;
+  let pill = document.getElementById('fld-sync-pill');
+  if (!pill) {
+    pill = document.createElement('button');
+    pill.type = 'button';
+    pill.id = 'fld-sync-pill';
+    pill.className = 'fld-sync-pill';
+    pill.hidden = true;
+    const autoAnnBtn = document.getElementById('folder-doc-auto-annotate-btn');
+    const titleWrap = document.querySelector?.('.folder-doc-title-wrap')
+      || autoAnnBtn?.parentElement
+      || document.getElementById('folder-doc-ref-pill')?.parentElement
+      || document.querySelector?.('.folder-doc-header');
+    if (titleWrap) {
+      if (autoAnnBtn && autoAnnBtn.parentElement === titleWrap && typeof titleWrap.insertBefore === 'function') {
+        titleWrap.insertBefore(pill, autoAnnBtn.nextSibling || null);
+      } else if (typeof titleWrap.appendChild === 'function') {
+        titleWrap.appendChild(pill);
+      }
+    }
+  }
+  if (pill && !pill.dataset.syncPillBound) {
+    pill.dataset.syncPillBound = 'true';
+    pill.addEventListener('click', async () => {
+      const state = pill.dataset.syncState || '';
+      if (state !== 'stale' && state !== 'synced') return;
+      await flushFolderDoc();
+      const folderId = _currentFolderDocId || S.activeFolderId;
+      const liveFold = (S.folders || []).find(f => f.id === folderId) || null;
+      if (!liveFold) return;
+      import('./bulk-annotate.js')
+        .then(m => m.openBulkAnnotateForFolder?.(liveFold, state === 'stale' ? { smartResync: true } : {}))
+        .catch(() => {});
+    });
+  }
+  return pill;
+}
+
+export function updateFolderSyncPill(folderId = _currentFolderDocId || S.activeFolderId, notesHtmlOverride = undefined) {
+  if (typeof document === 'undefined') return;
+  let notesHtml = notesHtmlOverride;
+  if (notesHtml === undefined && folderId) {
+    if (_currentFolderDocId === folderId) {
+      const ed = document.getElementById('folder-doc-editor');
+      if (ed) notesHtml = ed.innerHTML;
+    }
+    if (notesHtml === undefined) {
+      const fold = (S.folders || []).find(f => f.id === folderId);
+      notesHtml = fold?.notes;
+    }
+  }
+
+  let status = { state: 'none', record: null };
+  if (folderId) {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        status = getFolderSyncStatus(folderId, notesHtml) || status;
+      }
+    } catch {
+      status = { state: 'none', record: null };
+    }
+  }
+
+  const pill = _ensureFolderSyncPillEl();
+  if (!pill) return;
+  const rec = status.record || {};
+  const pdfLabel = rec.pdfName ? String(rec.pdfName) : 'Reference PDF';
+
+  if (status.state === 'stale') {
+    pill.hidden = false;
+    pill.style.display = '';
+    pill.className = 'fld-sync-pill fld-sync-pill--stale';
+    pill.dataset.syncState = 'stale';
+    pill.textContent = 'Re-Sync Updated Notes';
+    pill.title = `Notes edited since last sync to ${pdfLabel}. Click to Smart Re-Sync.`;
+  } else if (status.state === 'synced') {
+    pill.hidden = false;
+    pill.style.display = '';
+    pill.className = 'fld-sync-pill fld-sync-pill--synced';
+    pill.dataset.syncState = 'synced';
+    pill.textContent = 'Synced';
+    pill.title = `Synced with ${pdfLabel}. Click to open Auto-Annotate.`;
+  } else {
+    pill.hidden = true;
+    pill.style.display = 'none';
+    pill.className = 'fld-sync-pill';
+    pill.dataset.syncState = 'none';
+    pill.textContent = '';
+    pill.title = '';
+  }
+}
 
 const FOLDER_ZOOM_MIN = 0.7;
 const FOLDER_ZOOM_MAX = 1.8;
@@ -261,6 +370,7 @@ export async function flushFolderDoc() {
       const f = S.folders.find(x => x.id === prevId);
       if (f) f.notes = text;
       safeStorageSet('local_folder_notes_' + prevId, text);
+      updateFolderSyncPill(prevId, text);
       
       try {
         const { dbUpdateFolderNotes } = await import('./db.js');
@@ -349,6 +459,7 @@ export async function openFolderDoc(fold) {
   const openScrollGen = _folderUserScrolledGen;
   const targetFolderId = liveFold.id;
   _currentFolderDocId = targetFolderId;
+  updateFolderSyncPill(liveFold.id, initialNotes);
   import('./codal-ref.js').then(m => m.updateFolderDocRefPill?.(liveFold.id)).catch(() => {});
   import('./codal-ref-hover.js').then(m => m.refreshFolderCitationHighlights?.()).catch(() => {});
   import('./codal-ref-hover.js').then(m => m.prewarmCodalRefForFolder?.(liveFold.id)).catch(() => {});
@@ -378,6 +489,7 @@ export async function openFolderDoc(fold) {
           if (ed.innerHTML !== nextHtml) {
             ed.innerHTML = nextHtml;
             expectedHtml = ed.innerHTML;
+            updateFolderSyncPill(targetFolderId, nextHtml);
             import('./codal-ref-hover.js').then(m => m.refreshFolderCitationHighlights?.()).catch(() => {});
           }
           if (_folderUserScrolledGen === openScrollGen && hasSavedPos(activeTargetPos)) {
@@ -434,7 +546,10 @@ export async function openFolderDoc(fold) {
       const currentText = ed.innerHTML;
       const f = S.folders.find(x => x.id === currentId);
       if (f) f.notes = currentText;
-      if (currentId) safeStorageSet('local_folder_notes_' + currentId, currentText);
+      if (currentId) {
+        safeStorageSet('local_folder_notes_' + currentId, currentText);
+        updateFolderSyncPill(currentId, currentText);
+      }
       import('./codal-ref-hover.js').then(m => m.refreshFolderCitationHighlights?.()).catch(() => {});
 
       clearTimeout(_folderDocDebounce);
@@ -2339,6 +2454,18 @@ export async function onTextUp(pageNum, evt = null) {
     const joinedText = pageResults.map(r => r.text).filter(Boolean).join(' ').trim();
     const text = joinedText || rawSelText;
 
+    if (typeof S.bulkPickCallback === 'function') {
+      const normRects = allNormRects.map(r => ({ ...r, n: 1 }));
+      const pages = pageResults.map(r => r.pageNum);
+      const page = pages[0] || pageNum || 1;
+      try { window.getSelection()?.removeAllRanges?.(); } catch {}
+      document.getElementById('sel-menu')?.classList?.remove('open');
+      const cb = S.bulkPickCallback;
+      S.bulkPickCallback = null;
+      cb({ page, pages, rects: normRects, text });
+      return;
+    }
+
     const lastPageRes = pageResults[pageResults.length - 1];
     const lastRect = lastPageRes.rects[lastPageRes.rects.length - 1];
     const lastRight = lastPageRes.wr.left + (lastRect.x + lastRect.w) * lastPageRes.wr.width;
@@ -2370,6 +2497,7 @@ export async function onTextUp(pageNum, evt = null) {
   }
 
   if (overlappingAnnIds.length > 0) {
+    if (typeof S.bulkPickCallback === 'function') return;
     const lastClient = clientRects[clientRects.length - 1];
     const mx = Math.min(Math.max(10, lastClient.right), window.innerWidth - 170);
     const my = Math.min(Math.max(10, lastClient.bottom + 6), window.innerHeight - 60);
@@ -2427,6 +2555,17 @@ function setupBoxDrag(wrap, pageNum) {
     const boxRect = (wr.width > 0 && wr.height > 0)
       ? { x: rx / wr.width, y: ry / wr.height, w: rw / wr.width, h: rh / wr.height, n: 1 }
       : { x: rx, y: ry, w: rw, h: rh };
+    if (typeof S.bulkPickCallback === 'function') {
+      const normBoxRect = (wr.width > 0 && wr.height > 0)
+        ? { ...boxRect, n: 1 }
+        : { x: rx, y: ry, w: rw, h: rh, n: 1 };
+      try { window.getSelection()?.removeAllRanges?.(); } catch {}
+      document.getElementById('sel-menu')?.classList?.remove('open');
+      const cb = S.bulkPickCallback;
+      S.bulkPickCallback = null;
+      cb({ page: pageNum, pages: [pageNum], rects: [normBoxRect], text });
+      return;
+    }
     import('./annotate.js').then(({ createAnnotation }) => createAnnotation(pageNum, [boxRect], text, 'box'));
   }
 

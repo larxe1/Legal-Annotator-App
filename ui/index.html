@@ -1523,8 +1523,11 @@
           <div class="ba-action-bar">
             <button type="button" class="btn-gold" id="ba-btn-analyze">Analyze &amp; Match</button>
             <button type="button" class="btn-sec" id="ba-btn-clear">Clear</button>
+            <button type="button" class="btn-sec" id="ba-btn-clear-paste" title="Clear input, paste clipboard, and analyze">Clear &amp; Paste</button>
             <button type="button" class="btn-sec ba-btn-undo ba-hidden" id="ba-btn-undo">Undo Last Insert</button>
+            <button type="button" class="btn-sec ba-btn-undo-history ba-hidden" id="ba-btn-undo-history">Undo History</button>
           </div>
+          <div id="ba-undo-history-panel" class="ba-undo-history-panel" hidden></div>
         </div>
 
         <div id="ba-progress" class="ba-progress ba-hidden" role="status" aria-live="polite"></div>
@@ -1549,6 +1552,8 @@
     </div>
   </div>
 </div>
+
+<div id="ba-pick-banner" class="ba-pick-banner" hidden><span id="ba-pick-banner-text"></span><button type="button" class="btn-sec" id="ba-pick-cancel-btn">Cancel Pick</button></div>
 
 <!-- Fullscreen Diagram Lightbox Modal -->
 <div class="modal-ov" id="mo-diagram-lightbox" style="z-index:4000; padding:10px; background:rgba(4,7,15,0.72);">

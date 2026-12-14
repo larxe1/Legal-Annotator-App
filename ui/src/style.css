@@ -9451,6 +9451,370 @@ body.theme-paper #ba-target-pdf-bar {
   justify-content: space-between;
 }
 
+/* ═════════════════════════════════════════════════════════════════════════════
+   AUTO-ANNOTATE POWER UPGRADE (v1.36.0) — Tree Groups, Routing, Similarity,
+   Pick-on-PDF Banner, Undo History & Folder Sync Status
+   ═════════════════════════════════════════════════════════════════════════════ */
+
+/* ── Undo History Trigger & Panel ── */
+.ba-btn-undo-history {
+  margin-left: auto;
+  color: var(--ink);
+  border-color: var(--border-strong);
+}
+.ba-btn-undo:not(.ba-hidden) + .ba-btn-undo-history {
+  margin-left: 0;
+}
+.ba-btn-undo-history:hover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+#ba-undo-history-panel,
+.ba-undo-history-panel {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-s);
+  border: 1px solid var(--border);
+  background: var(--surface-paper, var(--surface));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 240px;
+  overflow-y: auto;
+}
+#ba-undo-history-panel[hidden],
+.ba-undo-history-panel[hidden] {
+  display: none !important;
+}
+[data-skin="casebook"] #ba-undo-history-panel,
+[data-skin="casebook"] .ba-undo-history-panel {
+  background: var(--surface);
+  border-color: var(--cb-rule-strong);
+}
+.ba-undo-run-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border-radius: var(--radius-s);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 12px;
+  color: var(--ink);
+}
+[data-skin="casebook"] .ba-undo-run-row {
+  background: var(--surface-2);
+}
+.ba-undo-run-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+.ba-undo-run-meta {
+  font-size: 11px;
+  color: var(--ink-muted);
+  font-family: var(--font-num);
+  font-variant-numeric: tabular-nums lining-nums;
+}
+
+/* ── Tree Groups (Folder & Subfolder Auto-Annotate) ── */
+.ba-tree-group {
+  border: 1px solid var(--border-strong, var(--border));
+  border-radius: var(--radius-m);
+  background: var(--surface-paper, var(--surface));
+  overflow: hidden;
+}
+[data-skin="casebook"] .ba-tree-group {
+  background: var(--surface);
+  border-color: var(--cb-rule-strong);
+}
+.ba-tree-group-hd {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  border: none;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--ink);
+  font-family: var(--font-ui);
+  font-size: 12.5px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-out);
+}
+.ba-tree-group-hd:hover {
+  background: var(--surface-pressed, var(--surface-2));
+}
+[data-skin="casebook"] .ba-tree-group-hd {
+  background: var(--surface-2);
+  border-bottom-color: var(--cb-rule-strong);
+}
+[data-skin="casebook"] .ba-tree-group-hd:hover {
+  background: var(--cb-hover);
+}
+.ba-tree-group-body {
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.ba-tree-group-body[hidden] {
+  display: none !important;
+}
+.ba-tree-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  font-family: var(--font-num);
+  font-variant-numeric: tabular-nums lining-nums;
+  background: var(--accent-soft);
+  color: var(--accent);
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--border));
+}
+[data-skin="casebook"] .ba-tree-badge {
+  background: var(--cb-accent-tint);
+  border-color: var(--cb-accent-rule);
+  color: var(--cb-accent-text, var(--accent));
+}
+.ba-fallback-inline-note {
+  padding: 8px 10px;
+  border-radius: var(--radius-s);
+  border: 1px dashed var(--border-strong, var(--border));
+  background: var(--surface-2);
+  color: var(--ink-muted);
+  font-size: 12px;
+  line-height: 1.45;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+[data-skin="casebook"] .ba-fallback-inline-note {
+  background: var(--surface-2);
+  border-color: var(--cb-rule-strong);
+}
+
+/* ── Other-Law Muted Rows & Statute Routing ── */
+.ba-row--other-law {
+  opacity: 0.78;
+  background: color-mix(in srgb, var(--surface-2) 65%, transparent);
+}
+[data-skin="casebook"] .ba-row--other-law {
+  background: rgba(255, 255, 255, 0.02);
+}
+.ba-pill--law {
+  color: var(--judicial-ink, #1D3557);
+  border-color: color-mix(in srgb, var(--judicial-ink, #1D3557) 35%, var(--border));
+  background: color-mix(in srgb, var(--judicial-ink, #1D3557) 9%, var(--surface));
+}
+[data-skin="casebook"] .ba-pill--law {
+  color: var(--cb-judicial, #8daac2);
+  border-color: rgba(141, 170, 194, 0.35);
+  background: rgba(141, 170, 194, 0.12);
+}
+.ba-route-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--judicial-ink, var(--accent));
+  cursor: pointer;
+}
+[data-skin="casebook"] .ba-route-label {
+  color: var(--cb-judicial, var(--accent));
+}
+
+/* ── Smart Re-Sync Text Similarity Pills ── */
+.ba-pill--sim-high {
+  color: var(--green);
+  border-color: color-mix(in srgb, var(--green) 42%, var(--border));
+  background: color-mix(in srgb, var(--green) 11%, var(--surface));
+}
+[data-skin="casebook"] .ba-pill--sim-high {
+  color: var(--cb-sage-text, #90b59a);
+  border-color: var(--cb-sage-rule);
+  background: var(--cb-sage-tint);
+}
+.ba-pill--sim-mid {
+  color: var(--subj-4, #6E4919);
+  border-color: color-mix(in srgb, var(--gilt, #C7A455) 55%, var(--border));
+  background: color-mix(in srgb, var(--gilt, #C7A455) 16%, var(--surface));
+}
+[data-skin="casebook"] .ba-pill--sim-mid {
+  color: var(--cb-amber-text, #db8b55);
+  border-color: rgba(219, 139, 85, 0.38);
+  background: rgba(219, 139, 85, 0.14);
+}
+.ba-pill--sim-new {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
+  background: var(--accent-soft);
+}
+[data-skin="casebook"] .ba-pill--sim-new {
+  color: var(--cb-accent-text, var(--accent));
+  border-color: var(--cb-accent-rule);
+  background: var(--cb-accent-tint);
+}
+
+/* ── Pick-on-PDF Action & Floating Viewer Banner ── */
+.ba-btn-pick,
+[data-ba-act="pick-on-pdf"] {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  color: var(--accent);
+}
+.ba-btn-pick:hover,
+[data-ba-act="pick-on-pdf"]:hover {
+  background: var(--accent);
+  color: var(--accent-ink);
+  border-color: var(--accent);
+}
+#ba-pick-banner,
+.ba-pick-banner {
+  position: fixed;
+  top: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 2200;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  max-width: min(680px, calc(100vw - 24px));
+  padding: 9px 14px;
+  border-radius: var(--radius-m);
+  background: var(--surface-paper, var(--surface));
+  color: var(--ink);
+  border: 1.5px solid var(--accent);
+  box-shadow: var(--shadow-lift);
+  font-family: var(--font-ui);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+#ba-pick-banner[hidden],
+.ba-pick-banner[hidden] {
+  display: none !important;
+}
+[data-skin="casebook"] #ba-pick-banner,
+[data-skin="casebook"] .ba-pick-banner {
+  background: var(--surface);
+  color: var(--ink);
+  border-color: var(--accent);
+  box-shadow: var(--shadow-lift);
+}
+#ba-pick-banner-text {
+  flex: 1;
+  min-width: 0;
+  line-height: 1.35;
+}
+#ba-pick-cancel-btn {
+  flex-shrink: 0;
+  background: var(--surface-2);
+  color: var(--ink);
+  border: 1px solid var(--border-strong, var(--border));
+  font-weight: 600;
+}
+#ba-pick-cancel-btn:hover {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+[data-skin="casebook"] #ba-pick-cancel-btn {
+  background: var(--surface-2);
+  color: var(--ink);
+  border-color: var(--cb-rule-strong);
+}
+[data-skin="casebook"] #ba-pick-cancel-btn:hover {
+  border-color: var(--danger);
+  color: var(--cb-danger-text, var(--danger));
+}
+
+/* ── Folder Sync Status Dot (Library Sidebar) & Header Pill (Folder Notes) ── */
+.fld-sync-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  vertical-align: middle;
+}
+.fld-sync-dot--synced {
+  background: var(--green);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--green) 35%, transparent);
+}
+[data-skin="casebook"] .fld-sync-dot--synced {
+  background: var(--cb-sage, #7fa389);
+}
+.fld-sync-dot--stale {
+  background: var(--gilt, #C7A455);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--gilt, #C7A455) 28%, transparent);
+}
+[data-skin="casebook"] .fld-sync-dot--stale {
+  background: var(--cb-amber-text, #db8b55);
+  box-shadow: 0 0 0 2px rgba(219, 139, 85, 0.24);
+}
+
+#fld-sync-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  font-family: var(--font-ui);
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid var(--border);
+  background: var(--surface-paper, var(--surface));
+  color: var(--ink-muted);
+  flex-shrink: 0;
+  transition: background var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+}
+#fld-sync-pill[hidden] {
+  display: none !important;
+}
+.fld-sync-pill--synced {
+  color: var(--green);
+  border-color: color-mix(in srgb, var(--green) 38%, var(--border));
+  background: color-mix(in srgb, var(--green) 9%, var(--surface-paper, var(--surface)));
+  cursor: default;
+}
+[data-skin="casebook"] .fld-sync-pill--synced {
+  color: var(--cb-sage-text, #90b59a);
+  border-color: var(--cb-sage-rule);
+  background: var(--cb-sage-tint);
+}
+.fld-sync-pill--stale {
+  color: var(--subj-4, #6E4919);
+  border-color: color-mix(in srgb, var(--gilt, #C7A455) 60%, var(--border));
+  background: color-mix(in srgb, var(--gilt, #C7A455) 18%, var(--surface-paper, var(--surface)));
+  cursor: pointer;
+}
+.fld-sync-pill--stale:hover {
+  border-color: var(--subj-4, #6E4919);
+  background: color-mix(in srgb, var(--gilt, #C7A455) 28%, var(--surface-paper, var(--surface)));
+}
+[data-skin="casebook"] .fld-sync-pill--stale {
+  color: var(--cb-amber-text, #db8b55);
+  border-color: rgba(219, 139, 85, 0.45);
+  background: rgba(219, 139, 85, 0.16);
+}
+[data-skin="casebook"] .fld-sync-pill--stale:hover {
+  border-color: var(--cb-amber-text, #db8b55);
+  background: rgba(219, 139, 85, 0.26);
+}
+
 
 
 

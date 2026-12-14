@@ -99,6 +99,9 @@ export const S = {
   pendingSel:  null,
   pendingEditorSel: null,
 
+  // Bulk Auto-Annotate Pick-on-PDF callback
+  bulkPickCallback: null,
+
   // Upload / folder target
   uploadFolderId:      null,
   newFolderSubjId:     null,

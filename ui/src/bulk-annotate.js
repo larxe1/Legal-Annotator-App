@@ -33,6 +33,17 @@ import {
   findDuplicateGroupsInAnnotations,
 } from './bulk-annotate-engine.js';
 import {
+  getFolderSyncStatus,
+  markFolderSynced,
+  getUndoHistory,
+  pushUndoHistoryEntry,
+  removeUndoHistoryEntry,
+  pruneItemFromUndoHistory,
+  computeOcrSignature,
+  getCachedBulkPageTokens,
+  setCachedBulkPageTokens,
+} from './bulk-annotate-store.js';
+import {
   createAnnotationBatch,
   undoAnnotationBatch,
   undoSingleBatchItem,
@@ -70,12 +81,23 @@ let _targetAnnotations = [];
 
 let _sourceFolder = null;
 let _sourceFolderHtml = '';
+let _smartResync = false;
 
 let _currentParsed = null;
 let _currentStream = null;
 let _currentMatchResult = null;
 let _currentPdfId = null;
 let _currentRange = { pageFrom: 1, pageTo: 1 };
+
+let _treeRootFolder = null;
+let _treeGroups = null;
+let _overridePdfDocsById = null;
+let _overrideAnnotationsById = null;
+const _routedStreamCacheByPdfId = new Map();
+
+let _pendingPick = null;
+let _pickKeyHandler = null;
+let _undoHistoryOpen = false;
 
 let _fallbackState = null; // { folderMentions, ancestorGroups, targetById, selectedIds }
 let _lastRunResult = null; // { batchResult, targetPdfId, targetPdf, undoneIndices }
@@ -210,7 +232,11 @@ function _updateModalSubtitle() {
 function _updateSourceFolderBadge() {
   const badgeEl = document.getElementById('ba-source-folder-badge');
   if (!badgeEl) return;
-  if (_sourceFolder) {
+  if (_treeRootFolder && Array.isArray(_treeGroups) && _treeGroups.length > 0) {
+    const topic = computeFolderTopicTag(_treeRootFolder.id, S.folders || []) || _treeRootFolder.name || 'Folder Tree';
+    badgeEl.textContent = `Source Tree: ${topic} (${_treeGroups.length} folder${_treeGroups.length === 1 ? '' : 's'})`;
+    badgeEl.hidden = false;
+  } else if (_sourceFolder) {
     const topic = computeFolderTopicTag(_sourceFolder.id, S.folders || []) || _sourceFolder.name || 'Folder Note';
     badgeEl.textContent = `Source: ${topic}`;
     badgeEl.hidden = false;
@@ -220,25 +246,21 @@ function _updateSourceFolderBadge() {
   }
 }
 
-async function _ensureTargetPdfDoc(targetPdf = _targetPdf, truePdfId = _targetTruePdfId, { overridePdfDoc = null } = {}) {
-  if (overridePdfDoc) {
-    _targetPdfDoc = overridePdfDoc;
-    return overridePdfDoc;
-  }
+async function _loadPdfDocForPdf(targetPdf, truePdfId, { overridePdfDoc = null } = {}) {
+  if (overridePdfDoc) return overridePdfDoc;
   if (!truePdfId) return null;
 
+  if (_overridePdfDocsById && _overridePdfDocsById[truePdfId]) {
+    return _overridePdfDocsById[truePdfId];
+  }
   if (_isTargetPdfCurrentlyOpen(truePdfId) && S.pdfDoc) {
-    _targetPdfDoc = S.pdfDoc;
     return S.pdfDoc;
   }
-
-  if (_targetPdfDoc && _targetTruePdfId === truePdfId) {
+  if (truePdfId === _targetTruePdfId && _targetPdfDoc) {
     return _targetPdfDoc;
   }
-
   if (_nonOpenPdfDocs.has(truePdfId)) {
-    _targetPdfDoc = _nonOpenPdfDocs.get(truePdfId);
-    return _targetPdfDoc;
+    return _nonOpenPdfDocs.get(truePdfId);
   }
 
   const pdfObj = targetPdf || _findPdfByTrueId(truePdfId);
@@ -266,7 +288,14 @@ async function _ensureTargetPdfDoc(targetPdf = _targetPdf, truePdfId = _targetTr
 
   const doc = await globalThis.pdfjsLib.getDocument({ data: bytes.slice(0) }).promise;
   _nonOpenPdfDocs.set(truePdfId, doc);
-  _targetPdfDoc = doc;
+  return doc;
+}
+
+async function _ensureTargetPdfDoc(targetPdf = _targetPdf, truePdfId = _targetTruePdfId, { overridePdfDoc = null } = {}) {
+  const doc = await _loadPdfDocForPdf(targetPdf, truePdfId, { overridePdfDoc });
+  if (doc && truePdfId === _targetTruePdfId) {
+    _targetPdfDoc = doc;
+  }
   return doc;
 }
 
@@ -282,24 +311,30 @@ function _readLocalAnnotationsFallback(truePdfId) {
   }
 }
 
-async function _ensureTargetAnnotations(truePdfId = _targetTruePdfId, { overrideAnnotations = null, forceRefresh = false } = {}) {
+async function _loadAnnotationsForPdfId(truePdfId, { overrideAnnotations = null, forceRefresh = false } = {}) {
   if (Array.isArray(overrideAnnotations)) {
-    _targetAnnotations = overrideAnnotations;
-    return _targetAnnotations;
+    if (truePdfId) overrideAnnotations._loadedForPdfId = truePdfId;
+    return overrideAnnotations;
   }
   if (!truePdfId) {
-    _targetAnnotations = [];
-    return _targetAnnotations;
+    return [];
+  }
+  if (_overrideAnnotationsById && Array.isArray(_overrideAnnotationsById[truePdfId]) && !forceRefresh) {
+    return _overrideAnnotationsById[truePdfId];
   }
 
   // Open PDF shares live S.annotations directly
   if (_isTargetPdfCurrentlyOpen(truePdfId) && Array.isArray(S.annotations)) {
-    _targetAnnotations = S.annotations;
+    return S.annotations;
+  }
+
+  if (!forceRefresh && truePdfId === _targetTruePdfId && Array.isArray(_targetAnnotations) && _targetAnnotations._loadedForPdfId === truePdfId) {
     return _targetAnnotations;
   }
 
-  if (!forceRefresh && _targetTruePdfId === truePdfId && Array.isArray(_targetAnnotations) && _targetAnnotations._loadedForPdfId === truePdfId) {
-    return _targetAnnotations;
+  if (!forceRefresh && Array.isArray(_treeGroups)) {
+    const grp = _treeGroups.find(g => g.targetPdfId === truePdfId && Array.isArray(g.annotations) && g.annotations._loadedForPdfId === truePdfId);
+    if (grp) return grp.annotations;
   }
 
   // Non-open PDF: fetch from Supabase without mutating S.annotations, with local cache fallback
@@ -345,8 +380,6 @@ async function _ensureTargetAnnotations(truePdfId = _targetTruePdfId, { override
       ...a,
       notes: notesByAnnId.get(a.id) || [],
     }));
-    // If cloud mock returned empty while local cache has data and DB is offline/mock, preserve local fallback only on error;
-    // when cloud succeeded with real rows, persist locally.
     if (loaded.length > 0) {
       safeStorageSet(`local_anns_${truePdfId}`, JSON.stringify(loaded), loaded);
     } else {
@@ -368,8 +401,14 @@ async function _ensureTargetAnnotations(truePdfId = _targetTruePdfId, { override
     }
   }
 
-  _targetAnnotations = Array.isArray(loaded) ? loaded : [];
-  _targetAnnotations._loadedForPdfId = truePdfId;
+  const out = Array.isArray(loaded) ? loaded : [];
+  out._loadedForPdfId = truePdfId;
+  return out;
+}
+
+async function _ensureTargetAnnotations(truePdfId = _targetTruePdfId, { overrideAnnotations = null, forceRefresh = false } = {}) {
+  const loaded = await _loadAnnotationsForPdfId(truePdfId, { overrideAnnotations, forceRefresh });
+  _targetAnnotations = loaded;
   return _targetAnnotations;
 }
 
@@ -389,6 +428,9 @@ function _isCombineNotesEnabled() {
 
 function _isItemEligibleForInsert(item) {
   if (!item || !item._checked) return false;
+  if (item.status === 'other_statute') {
+    return Boolean(item._routeToSuggested && item.otherStatute?.suggestedPdfId);
+  }
   if (item.isDuplicate) {
     if (item.duplicateAction === 'skip') return false;
     if (item.duplicateAction === 'append' || item.duplicateAction === 'replace') {
@@ -401,6 +443,9 @@ function _isItemEligibleForInsert(item) {
 
 function _computeDefaultChecked(item) {
   if (!item || item.status === 'unmatched') return false;
+  if (item.status === 'other_statute') {
+    return Boolean(item._routeToSuggested && item.otherStatute?.suggestedPdfId);
+  }
   if (!Array.isArray(item.rects) || item.rects.length === 0) return false;
   if (item.isDuplicate) {
     return item.duplicateAction === 'append' || item.duplicateAction === 'replace' || item.duplicateAction === 'create';
@@ -408,14 +453,22 @@ function _computeDefaultChecked(item) {
   return true;
 }
 
+function _getActiveMatchResults() {
+  if (Array.isArray(_treeGroups) && _treeGroups.length > 0) {
+    return _treeGroups.map(g => g.matchResult).filter(Boolean);
+  }
+  return _currentMatchResult ? [_currentMatchResult] : [];
+}
+
 function _syncHeaderNotesHtml() {
-  if (!_currentMatchResult?.sections) return;
   const combineOverviewAndPermutations = _isCombineNotesEnabled();
-  for (const secEntry of _currentMatchResult.sections) {
-    if (secEntry.headerMatch && secEntry.section) {
-      secEntry.headerMatch.notesHtml = buildSectionNotePayloads(secEntry.section, {
-        combineOverviewAndPermutations,
-      });
+  for (const mr of _getActiveMatchResults()) {
+    for (const secEntry of mr.sections || []) {
+      if (secEntry.headerMatch && secEntry.section) {
+        secEntry.headerMatch.notesHtml = buildSectionNotePayloads(secEntry.section, {
+          combineOverviewAndPermutations,
+        });
+      }
     }
   }
 }
@@ -431,7 +484,7 @@ function _hasRenderableHeader(secEntry) {
 }
 
 function _recomputeStats(matchResult) {
-  const stats = { total: 0, matched: 0, fuzzy: 0, duplicate: 0, unmatched: 0 };
+  const stats = { total: 0, matched: 0, fuzzy: 0, duplicate: 0, unmatched: 0, otherStatute: 0 };
   if (!matchResult?.sections) return stats;
   for (const sec of matchResult.sections) {
     const items = [
@@ -441,7 +494,9 @@ function _recomputeStats(matchResult) {
     ].filter(Boolean);
     for (const item of items) {
       stats.total++;
-      if (item.status === 'unmatched') {
+      if (item.status === 'other_statute') {
+        stats.otherStatute++;
+      } else if (item.status === 'unmatched') {
         stats.unmatched++;
       } else if (item.isDuplicate) {
         stats.duplicate++;
@@ -456,18 +511,52 @@ function _recomputeStats(matchResult) {
   return stats;
 }
 
+function _recomputeAggregateStats() {
+  if (Array.isArray(_treeGroups) && _treeGroups.length > 0) {
+    const agg = { total: 0, matched: 0, fuzzy: 0, duplicate: 0, unmatched: 0, otherStatute: 0 };
+    for (const g of _treeGroups) {
+      if (!g.matchResult) continue;
+      const s = _recomputeStats(g.matchResult);
+      agg.total += s.total;
+      agg.matched += s.matched;
+      agg.fuzzy += s.fuzzy;
+      agg.duplicate += s.duplicate;
+      agg.unmatched += s.unmatched;
+      agg.otherStatute += s.otherStatute || 0;
+    }
+    return agg;
+  }
+  return _recomputeStats(_currentMatchResult);
+}
+
 function _allMatchItems() {
-  if (!_currentMatchResult?.sections) return [];
   const out = [];
+  if (Array.isArray(_treeGroups) && _treeGroups.length > 0) {
+    for (const group of _treeGroups) {
+      for (const secEntry of group.matchResult?.sections || []) {
+        if (_hasRenderableHeader(secEntry)) {
+          out.push({ secEntry, item: secEntry.headerMatch, group });
+        }
+        for (const par of secEntry.paragraphMatches || []) {
+          out.push({ secEntry, item: par, group });
+        }
+        for (const pm of secEntry.phraseMatches || []) {
+          out.push({ secEntry, item: pm, group });
+        }
+      }
+    }
+    return out;
+  }
+  if (!_currentMatchResult?.sections) return out;
   for (const secEntry of _currentMatchResult.sections) {
     if (_hasRenderableHeader(secEntry)) {
-      out.push({ secEntry, item: secEntry.headerMatch });
+      out.push({ secEntry, item: secEntry.headerMatch, group: null });
     }
     for (const par of secEntry.paragraphMatches || []) {
-      out.push({ secEntry, item: par });
+      out.push({ secEntry, item: par, group: null });
     }
     for (const pm of secEntry.phraseMatches || []) {
-      out.push({ secEntry, item: pm });
+      out.push({ secEntry, item: pm, group: null });
     }
   }
   return out;
@@ -492,12 +581,16 @@ function _setBusy(busy) {
   _isBusy = Boolean(busy);
   const analyzeBtn = document.getElementById('ba-btn-analyze');
   const clearBtn = document.getElementById('ba-btn-clear');
+  const clearPasteBtn = document.getElementById('ba-btn-clear-paste');
   const undoBtn = document.getElementById('ba-btn-undo');
+  const undoHistBtn = document.getElementById('ba-btn-undo-history');
   const insertBtn = document.getElementById('ba-btn-insert');
   const dupScanBtn = document.getElementById('ba-dup-scan-btn');
   if (analyzeBtn) analyzeBtn.disabled = _isBusy;
   if (clearBtn) clearBtn.disabled = _isBusy;
+  if (clearPasteBtn) clearPasteBtn.disabled = _isBusy;
   if (undoBtn) undoBtn.disabled = _isBusy;
+  if (undoHistBtn) undoHistBtn.disabled = _isBusy;
   if (dupScanBtn) dupScanBtn.disabled = _isBusy;
   if (insertBtn) {
     if (_isBusy) insertBtn.disabled = true;
@@ -514,12 +607,81 @@ function _updateInsertButton() {
   btn.classList.toggle('ba-hidden', _activeTab !== 'annotate');
 }
 
+function _findLatestUndoHistoryForPdf(trueId) {
+  if (!trueId) return null;
+  const history = getUndoHistory();
+  for (const entry of history) {
+    const batches = Array.isArray(entry?.batches) ? entry.batches : [];
+    const hasMatch = batches.some(b => String(b?.targetPdfId || '') === String(trueId));
+    if (hasMatch) return entry;
+  }
+  return null;
+}
+
+function _formatHistoryTimestamp(ts) {
+  const n = Number(ts);
+  if (!Number.isFinite(n) || n <= 0) return 'Recent';
+  try {
+    return new Date(n).toLocaleString([], {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  } catch {
+    return new Date(n).toISOString();
+  }
+}
+
+function _renderUndoHistoryPanel() {
+  const panel = document.getElementById('ba-undo-history-panel');
+  if (!panel) return;
+  const history = getUndoHistory();
+  if (!_undoHistoryOpen || !history.length) {
+    panel.hidden = true;
+    if (!history.length) {
+      _undoHistoryOpen = false;
+      panel.innerHTML = '';
+    }
+    return;
+  }
+
+  panel.hidden = false;
+  panel.innerHTML = history.map(entry => {
+    const batches = Array.isArray(entry.batches) ? entry.batches : [];
+    const pdfNames = Array.from(new Set(batches.map(b => b?.pdfName || b?.targetPdfId).filter(Boolean))).join(', ') || entry.pdfName || 'PDF';
+    const itemCount = entry.totalItems || batches.reduce((acc, b) => acc + (b?.batchResult?.itemResults?.length || 0), 0);
+    const label = entry.sourceLabel || entry.pdfName || 'Auto-Annotate Run';
+    const timeStr = _formatHistoryTimestamp(entry.createdAt);
+    return `
+      <div class="ba-undo-run-row" data-undo-run-id="${_escHtml(entry.runId)}">
+        <div class="ba-undo-run-info">
+          <strong>${_escHtml(label)}</strong>
+          <span class="ba-undo-run-meta">${_escHtml(timeStr)} · ${_escHtml(pdfNames)} · ${_escHtml(itemCount)} item${itemCount === 1 ? '' : 's'}</span>
+        </div>
+        <button type="button" class="btn-sec" data-ba-history-undo="${_escHtml(entry.runId)}">Undo Run</button>
+      </div>
+    `;
+  }).join('');
+}
+
 function _updateUndoVisibility() {
   const undoBtn = document.getElementById('ba-btn-undo');
-  if (!undoBtn) return;
+  const undoHistBtn = document.getElementById('ba-btn-undo-history');
   const trueId = _targetTruePdfId || _getOpenTruePdfId();
-  const hasBatch = Boolean(trueId && _lastBatchByPdfId.has(trueId));
-  undoBtn.classList.toggle('ba-hidden', !hasBatch);
+  const history = getUndoHistory();
+
+  if (undoBtn) {
+    const hasInMemory = Boolean(trueId && _lastBatchByPdfId.has(trueId));
+    const hasPersisted = Boolean(trueId && _findLatestUndoHistoryForPdf(trueId));
+    undoBtn.classList.toggle('ba-hidden', !(hasInMemory || hasPersisted));
+  }
+  if (undoHistBtn) {
+    undoHistBtn.classList.toggle('ba-hidden', history.length === 0);
+  }
+  if (_undoHistoryOpen || history.length === 0) {
+    _renderUndoHistoryPanel();
+  }
 }
 
 function _updateTagOption(defaultTag = null) {
@@ -697,6 +859,10 @@ function _setActiveTab(tabName) {
 // ───────────────────────────────────────────────────────────────
 
 function _getStatusBadgeInfo(item) {
+  if (item.status === 'other_statute') {
+    const lawLabel = item.otherStatute?.label || 'Other Statute';
+    return { text: `Other Law · ${lawLabel}`, cls: 'ba-pill--law' };
+  }
   if (item.status === 'unmatched') {
     return { text: 'Not Found', cls: 'ba-pill--miss' };
   }
@@ -713,7 +879,39 @@ function _getStatusBadgeInfo(item) {
     const pct = Math.round((item.confidence || 0) * 100);
     return { text: `${pgLabel} • ${pct}% Fuzzy`, cls: 'ba-pill--fuzzy' };
   }
+  if (item.pickedManually) {
+    return { text: `${pgLabel} • Picked`, cls: 'ba-pill--exact' };
+  }
   return { text: `${pgLabel} • Exact`, cls: 'ba-pill--exact' };
+}
+
+function _buildSimilarityPillHtml(item) {
+  if (!item?.isDuplicate || !item?.similarityLabel) return '';
+  const pct = Math.round((Number(item.similarityScore) || 0) * 100);
+  if (item.similarityLabel === 'identical') {
+    return `<span class="ba-pill ba-pill--sim-high">${_escHtml(pct)}% Same Text</span>`;
+  }
+  if (item.similarityLabel === 'partial') {
+    return `<span class="ba-pill ba-pill--sim-mid">${_escHtml(pct)}% Similar</span>`;
+  }
+  if (item.similarityLabel === 'new') {
+    return '<span class="ba-pill ba-pill--sim-new">New Content</span>';
+  }
+  return '';
+}
+
+function _getAnnotationsListForItem(item) {
+  const tid = item?._routedForPdfId || item?._targetPdfId || _targetTruePdfId;
+  if (tid && _isTargetPdfCurrentlyOpen(tid) && Array.isArray(S.annotations)) {
+    return S.annotations;
+  }
+  if (Array.isArray(_treeGroups) && item?._groupId) {
+    const grp = _treeGroups.find(g => g.groupId === item._groupId);
+    if (grp && Array.isArray(grp.annotations) && (!tid || grp.targetPdfId === tid)) {
+      return grp.annotations;
+    }
+  }
+  return _targetAnnotations || [];
 }
 
 function _buildNotePreviewHtml(item) {
@@ -730,8 +928,9 @@ function _buildNotePreviewHtml(item) {
 
 function _buildComparePanelHtml(item) {
   const keyEsc = _escHtml(item.key);
+  const annsList = _getAnnotationsListForItem(item);
   const existingAnn = item.existingAnnId
-    ? (_targetAnnotations || []).find(a => String(a?.id) === String(item.existingAnnId))
+    ? annsList.find(a => String(a?.id) === String(item.existingAnnId))
     : null;
   const existingNotes = Array.isArray(existingAnn?.notes) ? existingAnn.notes.filter(Boolean) : [];
   const existingPage = existingAnn?.page || item.page || '?';
@@ -759,10 +958,11 @@ function _buildComparePanelHtml(item) {
       }).join('')
     : '<div class="ba-hint">No existing notes attached to this highlight.</div>';
 
-  const incomingTag = _getActiveTagToApply();
+  const incomingTag = item._topicTag || _getActiveTagToApply();
   const incomingTagChip = incomingTag
     ? ` <span class="ba-pill ba-pill--exact">${_escHtml(incomingTag)}</span>`
     : '';
+  const simPill = _buildSimilarityPillHtml(item);
 
   return `
     <div class="ba-compare-grid" data-ba-compare-key="${keyEsc}">
@@ -771,7 +971,7 @@ function _buildComparePanelHtml(item) {
         ${leftCardsHtml}
       </div>
       <div class="ba-compare-col">
-        <div class="ba-compare-col-hd">New Incoming${incomingTagChip}</div>
+        <div class="ba-compare-col-hd">New Incoming${incomingTagChip} ${simPill}</div>
         <div class="ba-compare-note-card">${_buildNotePreviewHtml(item)}</div>
       </div>
     </div>
@@ -781,15 +981,19 @@ function _buildComparePanelHtml(item) {
 function _renderSummary() {
   const summaryEl = document.getElementById('ba-summary');
   if (!summaryEl) return;
-  if (!_currentMatchResult) {
+  const hasTree = Array.isArray(_treeGroups) && _treeGroups.length > 0;
+  if (!_currentMatchResult && !hasTree) {
     summaryEl.innerHTML = '';
     summaryEl.classList.add('ba-hidden');
     return;
   }
-  const stats = _recomputeStats(_currentMatchResult);
+  const stats = _recomputeAggregateStats();
   const issueCount = (stats.fuzzy || 0) + (stats.unmatched || 0);
   const copyIssuesBtn = issueCount > 0
     ? `<button type="button" class="ba-mini-btn" data-ba-act="copy-all-issues">Copy All Issues (${issueCount})</button>`
+    : '';
+  const otherLawPill = (stats.otherStatute || 0) > 0
+    ? `<span class="ba-pill ba-pill--law">Other Law: ${_escHtml(stats.otherStatute)}</span>`
     : '';
 
   summaryEl.classList.remove('ba-hidden');
@@ -799,6 +1003,7 @@ function _renderSummary() {
       <span class="ba-pill ba-pill--fuzzy">Fuzzy: ${_escHtml(stats.fuzzy)}</span>
       <span class="ba-pill ba-pill--dup">Already Highlighted: ${_escHtml(stats.duplicate)}</span>
       <span class="ba-pill ba-pill--miss">Not Found: ${_escHtml(stats.unmatched)}</span>
+      ${otherLawPill}
     </div>
     <div class="ba-summary-acts">
       ${copyIssuesBtn}
@@ -812,6 +1017,7 @@ function _renderItemRowHtml(item) {
   const keyEsc = _escHtml(item.key);
   const statusInfo = _getStatusBadgeInfo(item);
   const isHeader = item.kind === 'header';
+  const isOtherLaw = item.status === 'other_statute';
   const kindLabel = item.label || (isHeader ? 'Section Header' : item.kind === 'paragraph' ? 'Paragraph' : 'Phrase');
   const noteCount = Array.isArray(item.notesHtml) ? item.notesHtml.filter(Boolean).length : 0;
   const checkedAttr = item._checked ? 'checked' : '';
@@ -820,9 +1026,10 @@ function _renderItemRowHtml(item) {
     (item.duplicateAction === 'append' || item.duplicateAction === 'replace') &&
     item.existingAnnId
   );
-  const disabledCheck = (item.status === 'unmatched' || (!item.rects?.length && !canUseExisting))
-    ? 'disabled'
-    : '';
+  const isRoutedReady = isOtherLaw && Boolean(item.otherStatute?.suggestedPdfId && item._routeToSuggested);
+  const disabledCheck = isOtherLaw
+    ? (isRoutedReady ? '' : 'disabled')
+    : ((item.status === 'unmatched' || (!item.rects?.length && !canUseExisting)) ? 'disabled' : '');
   const snippet = _truncateText(item.targetText || '', 170);
   const matchedSnippet = item.matchedText && item.matchedText !== item.targetText
     ? _truncateText(item.matchedText, 160)
@@ -841,8 +1048,22 @@ function _renderItemRowHtml(item) {
     </select>
   ` : '';
 
+  const similarityPillHtml = _buildSimilarityPillHtml(item);
+
+  const routeHtml = (isOtherLaw && item.otherStatute?.suggestedPdfId) ? `
+    <label class="ba-route-label">
+      <input type="checkbox" class="ba-route-cb" data-ba-act="route-other-statute" data-ba-key="${keyEsc}" ${item._routeToSuggested ? 'checked' : ''}>
+      <span>Send to ${_escHtml(item.otherStatute.suggestedPdfName || 'Suggested PDF')}</span>
+    </label>
+  ` : '';
+
   const pageBtnHtml = item.page ? `
     <button type="button" class="ba-mini-btn" data-ba-act="jump-page" data-page="${_escHtml(item.page)}">Page ${_escHtml(item.page)}</button>
+  ` : '';
+
+  const showPickBtn = item.status === 'unmatched' || item.status === 'fuzzy';
+  const pickBtnHtml = showPickBtn ? `
+    <button type="button" class="ba-mini-btn ba-btn-pick" data-ba-act="pick-on-pdf" data-ba-key="${keyEsc}">Pick on PDF</button>
   ` : '';
 
   const compareOpen = Boolean(item._compareOpen);
@@ -853,11 +1074,11 @@ function _renderItemRowHtml(item) {
     </button>
   ` : '';
 
-  const showDiagnostic = (item.status === 'fuzzy' || item.status === 'unmatched') && item.diagnostic?.reason;
+  const showDiagnostic = (item.status === 'fuzzy' || item.status === 'unmatched' || isOtherLaw) && item.diagnostic?.reason;
   const diagnosticHtml = showDiagnostic ? `
     <div class="ba-diag-reason" data-diag-code="${_escHtml(item.diagnostic.code || '')}">
       <span>${_escHtml(item.diagnostic.reason)}</span>
-      <button type="button" class="ba-mini-btn" data-ba-act="copy-debug" data-ba-key="${keyEsc}">Copy Debug</button>
+      ${!isOtherLaw ? `<button type="button" class="ba-mini-btn" data-ba-act="copy-debug" data-ba-key="${keyEsc}">Copy Debug</button>` : ''}
     </div>
   ` : '';
 
@@ -865,14 +1086,16 @@ function _renderItemRowHtml(item) {
   const editOpen = Boolean(item._editOpen);
 
   return `
-    <div class="ba-item-row" data-ba-key="${keyEsc}">
+    <div class="ba-item-row${isOtherLaw ? ' ba-row--other-law' : ''}" data-ba-key="${keyEsc}">
       <div class="ba-item-top">
         <input type="checkbox" class="ba-item-check" data-ba-key="${keyEsc}" ${checkedAttr} ${disabledCheck} aria-label="Select ${_escHtml(kindLabel)}">
         <div class="ba-item-main">
           <div class="ba-item-badges">
             <span class="ba-kind-badge${isHeader ? '' : ' ba-kind-badge--phrase'}">${_escHtml(kindLabel)}</span>
             <span class="ba-pill ${statusInfo.cls}">${_escHtml(statusInfo.text)}</span>
+            ${similarityPillHtml}
             ${dupSelectHtml}
+            ${routeHtml}
           </div>
           <div class="ba-target-snippet">${_escHtml(snippet)}</div>
           ${matchedSnippet ? `<div class="ba-matched-snippet">Matched: ${_escHtml(matchedSnippet)}</div>` : ''}
@@ -882,6 +1105,7 @@ function _renderItemRowHtml(item) {
             <button type="button" class="ba-mini-btn" data-ba-act="toggle-preview" data-ba-key="${keyEsc}">
               ${previewOpen ? 'Hide Note' : `Preview Note (${noteCount})`}
             </button>
+            ${pickBtnHtml}
             ${compareBtnHtml}
             ${pageBtnHtml}
           </div>
@@ -897,9 +1121,144 @@ function _renderItemRowHtml(item) {
   `;
 }
 
+function _renderSectionsCardsHtml(sections = []) {
+  return sections.map((secEntry, idx) => {
+    const sec = secEntry.section || {};
+    const items = [
+      ...(_hasRenderableHeader(secEntry) ? [secEntry.headerMatch] : []),
+      ...(secEntry.paragraphMatches || []),
+      ...(secEntry.phraseMatches || []),
+    ].filter(Boolean);
+    if (!items.length) return '';
+
+    const title = sec.sectionHeading || sec.sectionTitle || (sections.length === 1 ? 'Matched Targets' : `Section ${idx + 1}`);
+    const matchedCount = items.filter(it => it.status !== 'unmatched' && it.status !== 'other_statute').length;
+
+    return `
+      <div class="ba-sec-card">
+        <div class="ba-sec-hd">
+          <div class="ba-sec-title">${_escHtml(title)}</div>
+          <div class="ba-sec-meta">${_escHtml(matchedCount)}/${_escHtml(items.length)} matched</div>
+        </div>
+        <div class="ba-items-wrap">
+          ${items.map(_renderItemRowHtml).join('')}
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+
+function _collectGroupItems(group) {
+  const out = [];
+  for (const secEntry of group?.matchResult?.sections || []) {
+    if (_hasRenderableHeader(secEntry)) out.push(secEntry.headerMatch);
+    for (const par of secEntry.paragraphMatches || []) out.push(par);
+    for (const pm of secEntry.phraseMatches || []) out.push(pm);
+  }
+  return out.filter(Boolean);
+}
+
+function _renderTreeGroupInlineFallbackHtml(group) {
+  const gidEsc = _escHtml(group.groupId);
+  const collected = group.fallbackCollected || { folderMentions: [], ancestorGroups: [] };
+  const targetMap = new Map();
+  const chips = [];
+
+  for (const m of collected.folderMentions || []) {
+    const uid = `folder:${m.id}`;
+    targetMap.set(uid, m);
+    const checked = group.fallbackSelectedUids?.has(uid) ? 'checked' : '';
+    chips.push(`
+      <label class="ba-fallback-chip" title="${_escHtml(m.snippet || m.label)}">
+        <input type="checkbox" class="ba-tree-fb-cb" data-tree-group-id="${gidEsc}" data-fb-uid="${_escHtml(uid)}" ${checked}>
+        <span>${_escHtml(m.label)}</span>
+      </label>
+    `);
+  }
+  for (const [gIdx, grp] of (collected.ancestorGroups || []).entries()) {
+    for (const m of grp.mentions || []) {
+      const uid = `anc-${gIdx}:${m.id}`;
+      targetMap.set(uid, m);
+      const checked = group.fallbackSelectedUids?.has(uid) ? 'checked' : '';
+      chips.push(`
+        <label class="ba-fallback-chip" title="${_escHtml(m.snippet || m.label)}">
+          <input type="checkbox" class="ba-tree-fb-cb" data-tree-group-id="${gidEsc}" data-fb-uid="${_escHtml(uid)}" ${checked}>
+          <span>${_escHtml(m.label)} (${_escHtml(grp.folderName)})</span>
+        </label>
+      `);
+    }
+  }
+  group.fallbackTargetById = targetMap;
+
+  const pickerBody = group.fallbackExpanded ? `
+    <div style="margin-top:8px;display:flex;flex-direction:column;gap:8px;">
+      ${chips.length ? `<div class="ba-fallback-chips">${chips.join('')}</div>` : ''}
+      <div class="ba-fallback-manual">
+        <input type="text" id="ba-tree-fb-input-${gidEsc}" class="ba-edit-input ba-tree-fb-input" data-tree-group-id="${gidEsc}" placeholder="Enter provision/phrase (e.g. Art. 2205(2))" aria-label="Fallback provision for ${_escHtml(group.folder?.name || 'subfolder')}">
+        <button type="button" class="btn-gold" data-ba-act="apply-tree-fallback" data-tree-group-id="${gidEsc}">Match Targets</button>
+      </div>
+    </div>
+  ` : '';
+
+  return `
+    <div class="ba-fallback-inline-note" data-tree-group-id="${gidEsc}">
+      <span>No codal headers detected in "${_escHtml(group.folder?.name || 'Subfolder')}".</span>
+      <button type="button" class="ba-mini-btn" data-ba-act="toggle-tree-fallback" data-tree-group-id="${gidEsc}">
+        ${group.fallbackExpanded ? 'Hide Fallback Picker' : 'Pick Target Provision…'}
+      </button>
+      ${pickerBody}
+    </div>
+  `;
+}
+
+function _renderTreeGroupsPreview() {
+  return _treeGroups.map(group => {
+    const gidEsc = _escHtml(group.groupId);
+    const items = _collectGroupItems(group);
+    const matchedCount = items.filter(it => it.status !== 'unmatched' && it.status !== 'other_statute').length;
+    const eligibleItems = items.filter(it =>
+      it.status !== 'unmatched' &&
+      it.status !== 'other_statute' &&
+      (it.rects?.length > 0 || (it.isDuplicate && it.existingAnnId))
+    );
+    const selectableItems = eligibleItems.filter(it => !it.isDuplicate || it.duplicateAction !== 'skip');
+    const allChecked = selectableItems.length > 0 && selectableItems.every(it => it._checked);
+    const sectionsHtml = _renderSectionsCardsHtml(group.matchResult?.sections || []);
+    const bodyHtml = sectionsHtml || _renderTreeGroupInlineFallbackHtml(group);
+    const tagLabel = group.topicTag || group.folder?.name || 'Folder';
+    const pdfLabel = group.targetPdf?.name || '';
+    const smartBadge = group.smartResync ? '<span class="ba-pill ba-pill--sim-mid">Smart Re-Sync</span>' : '';
+
+    return `
+      <div class="ba-tree-group" data-tree-group-id="${gidEsc}">
+        <div class="ba-tree-group-hd">
+          <div style="display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap;">
+            <input type="checkbox" class="ba-tree-group-check" data-tree-group-id="${gidEsc}" ${allChecked ? 'checked' : ''} ${selectableItems.length === 0 ? 'disabled' : ''} aria-label="Select folder ${_escHtml(tagLabel)}">
+            <button type="button" class="ba-mini-btn" data-ba-act="toggle-tree-group" data-tree-group-id="${gidEsc}" aria-expanded="${group.collapsed ? 'false' : 'true'}">${group.collapsed ? '▸' : '▾'}</button>
+            <span class="ba-tree-badge">${_escHtml(tagLabel)}</span>
+            ${smartBadge}
+            ${pdfLabel ? `<span class="ba-hint">${_escHtml(pdfLabel)}</span>` : ''}
+          </div>
+          <span class="ba-sec-meta">${_escHtml(matchedCount)}/${_escHtml(items.length)} matched</span>
+        </div>
+        <div class="ba-tree-group-body"${group.collapsed ? ' hidden' : ''}>
+          ${bodyHtml}
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+
 function _renderPreviewList() {
   const listEl = document.getElementById('ba-preview-list');
   if (!listEl) return;
+
+  if (Array.isArray(_treeGroups) && _treeGroups.length > 0) {
+    listEl.innerHTML = _renderTreeGroupsPreview();
+    _renderSummary();
+    _updateInsertButton();
+    return;
+  }
 
   if (!_currentMatchResult) {
     listEl.innerHTML = '';
@@ -916,30 +1275,7 @@ function _renderPreviewList() {
     return;
   }
 
-  listEl.innerHTML = sections.map((secEntry, idx) => {
-    const sec = secEntry.section || {};
-    const items = [
-      ...(_hasRenderableHeader(secEntry) ? [secEntry.headerMatch] : []),
-      ...(secEntry.paragraphMatches || []),
-      ...(secEntry.phraseMatches || []),
-    ].filter(Boolean);
-    if (!items.length) return '';
-
-    const title = sec.sectionHeading || sec.sectionTitle || (sections.length === 1 ? 'Matched Targets' : `Section ${idx + 1}`);
-    const matchedCount = items.filter(it => it.status !== 'unmatched').length;
-
-    return `
-      <div class="ba-sec-card">
-        <div class="ba-sec-hd">
-          <div class="ba-sec-title">${_escHtml(title)}</div>
-          <div class="ba-sec-meta">${_escHtml(matchedCount)}/${_escHtml(items.length)} matched</div>
-        </div>
-        <div class="ba-items-wrap">
-          ${items.map(_renderItemRowHtml).join('')}
-        </div>
-      </div>
-    `;
-  }).join('');
+  listEl.innerHTML = _renderSectionsCardsHtml(sections);
 
   _renderSummary();
   _updateInsertButton();
@@ -1290,6 +1626,22 @@ async function _extractPagesInRange(pdfDoc, trueId, pageFrom, pageTo, runId) {
     _pageTokensCache.set(pdfDoc, docCache);
   }
 
+  const totalPages = Math.max(1, Number(pdfDoc?.numPages || 0) || pageTo || 1);
+  const ocrSig = trueId ? computeOcrSignature(trueId, totalPages, getOcrPageData) : '';
+
+  if (trueId && !docCache._idbChecked) {
+    docCache._idbChecked = true;
+    const persisted = await getCachedBulkPageTokens(trueId, totalPages, ocrSig).catch(() => null);
+    if (runId !== _analyzeRunId) return null;
+    if (persisted instanceof Map) {
+      for (const [pgNum, val] of persisted.entries()) {
+        if (!docCache.has(pgNum) && val?.pageData) {
+          docCache.set(pgNum, { pageData: val.pageData, hadOcr: Boolean(val.hadOcr) });
+        }
+      }
+    }
+  }
+
   const uncachedPages = [];
   for (let p = pageFrom; p <= pageTo; p++) {
     const ocrData = getOcrPageData(trueId, p);
@@ -1318,6 +1670,14 @@ async function _extractPagesInRange(pdfDoc, trueId, pageFrom, pageTo, runId) {
 
   if (runId !== _analyzeRunId) return null;
 
+  if (trueId && totalToExtract > 0 && docCache.size > 0) {
+    const updatedOcrSig = computeOcrSignature(trueId, totalPages, getOcrPageData);
+    await Promise.race([
+      setCachedBulkPageTokens(trueId, totalPages, updatedOcrSig, docCache).catch(() => false),
+      new Promise(resolve => setTimeout(resolve, 40)),
+    ]);
+  }
+
   const pagesData = [];
   for (let p = pageFrom; p <= pageTo; p++) {
     const entry = docCache.get(p);
@@ -1332,9 +1692,13 @@ function _resetAnalysisState() {
   _currentStream = null;
   _currentMatchResult = null;
   _currentPdfId = null;
+  _treeRootFolder = null;
+  _treeGroups = null;
+  _routedStreamCacheByPdfId.clear();
   _hideFallbackPicker();
   _hideRunResults();
   _setProgress('', { visible: false });
+  _updateSourceFolderBadge();
   _renderPreviewList();
 }
 
@@ -1347,6 +1711,7 @@ function _countParsedMatchableItems(parsed) {
 
 async function _runMatchAgainstStream(parsed, stream, { pageFrom, pageTo }) {
   const curPage = _isTargetPdfCurrentlyOpen(_targetTruePdfId) ? (S.curPage || 1) : 1;
+  const libraryPdfs = _getCanonicalLibraryPdfs().map(c => c.pdf);
   const matchResult = matchCodalSectionsToPdf(parsed, stream, {
     curPage,
     pageFrom,
@@ -1355,6 +1720,9 @@ async function _runMatchAgainstStream(parsed, stream, { pageFrom, pageTo }) {
     sourceFolderId: _sourceFolder?.id || '',
     combineOverviewAndPermutations: _isCombineNotesEnabled(),
     measureTextRatio: createCanvasTextRatioMeasurer(),
+    targetPdfName: _targetPdf?.name || '',
+    libraryPdfs,
+    smartResync: _smartResync,
   });
 
   _currentParsed = parsed;
@@ -1514,11 +1882,11 @@ async function runAnalyzeAndMatch({ overridePdfDoc = null, overrideAnnotations =
     if (runId !== _analyzeRunId) return;
 
     const s = matchResult.stats || {};
-    const anyMatched = (s.matched || 0) + (s.fuzzy || 0) + (s.duplicate || 0) > 0;
-    if (_sourceFolder && !anyMatched) {
+    if (_sourceFolder && !((s.matched || 0) + (s.fuzzy || 0) + (s.duplicate || 0) > 0) && !(s.otherStatute > 0)) {
       await _showFallbackPickerForInput(rawText);
     }
-    _setProgress(`Matched ${s.matched || 0} exact, ${s.fuzzy || 0} fuzzy, ${s.duplicate || 0} already highlighted, ${s.unmatched || 0} not found.`);
+    const otherMsg = s.otherStatute > 0 ? `, ${s.otherStatute} other law` : '';
+    _setProgress(`Matched ${s.matched || 0} exact, ${s.fuzzy || 0} fuzzy, ${s.duplicate || 0} already highlighted, ${s.unmatched || 0} not found${otherMsg}.`);
   } catch (err) {
     console.error('[BulkAnnotate] Analyze error:', err);
     _setProgress(`Analysis failed: ${err?.message || err}`, { isError: true });
@@ -1529,9 +1897,10 @@ async function runAnalyzeAndMatch({ overridePdfDoc = null, overrideAnnotations =
 }
 
 function _handleRematchItem(key) {
-  if (!_currentStream || !_currentMatchResult) return;
   const pair = _findItemEntryByKey(key);
   if (!pair) return;
+  const stream = pair.group?.stream || _currentStream;
+  if (!stream) return;
 
   const inputEl = document.querySelector(`.ba-edit-input[data-ba-key="${_cssEscape(key)}"]`);
   const nextQuery = (inputEl?.value || '').trim();
@@ -1540,19 +1909,23 @@ function _handleRematchItem(key) {
     return;
   }
 
-  const { item } = pair;
+  const { item, group } = pair;
+  const pdfId = item._targetPdfId || group?.targetPdfId || _targetTruePdfId;
+  const range = group?.range || _currentRange;
+  const existingAnns = _getAnnotationsListForItem(item);
   const savedNotes = item.notesHtml;
-  const rematched = rematchSingleTarget(nextQuery, _currentStream, {
+  const rematched = rematchSingleTarget(nextQuery, stream, {
     windowStart: item.windowStart,
     windowEnd: item.windowEnd,
-    curPage: _isTargetPdfCurrentlyOpen(_targetTruePdfId) ? (S.curPage || 1) : 1,
-    pageFrom: _currentRange.pageFrom,
-    pageTo: _currentRange.pageTo,
-    existingAnnotations: _targetAnnotations || [],
-    sourceFolderId: _sourceFolder?.id || '',
+    curPage: _isTargetPdfCurrentlyOpen(pdfId) ? (S.curPage || 1) : 1,
+    pageFrom: range.pageFrom,
+    pageTo: range.pageTo,
+    existingAnnotations: existingAnns,
+    sourceFolderId: item._sourceFolderId || _sourceFolder?.id || '',
     incomingNotesHtml: savedNotes,
     kind: item.kind,
     label: item.label,
+    smartResync: item._smartResync ?? _smartResync,
     measureTextRatio: createCanvasTextRatioMeasurer(),
   });
 
@@ -1570,26 +1943,29 @@ function _handleRematchItem(key) {
 
 async function _handleDeleteExistingNoteInCompare(key, annId, noteId) {
   if (_isBusy || !annId || !noteId) return;
-  const existingAnn = (_targetAnnotations || []).find(a => String(a?.id) === String(annId));
+  const pair = _findItemEntryByKey(key);
+  const annsList = pair ? _getAnnotationsListForItem(pair.item) : (_targetAnnotations || []);
+  const targetPdfId = pair?.item?._routedForPdfId || pair?.item?._targetPdfId || _targetTruePdfId;
+  const existingAnn = annsList.find(a => String(a?.id) === String(annId));
   if (!existingAnn) return;
 
   _setBusy(true);
   try {
     await deleteSingleNoteFromAnn(existingAnn, noteId, {
-      targetPdfId: _targetTruePdfId,
-      targetAnnotations: _targetAnnotations,
+      targetPdfId,
+      targetAnnotations: annsList,
     });
-    const pair = _findItemEntryByKey(key);
     if (pair) {
       const { item } = pair;
       const dup = _detectDuplicate(
         item.rects || [],
         item.pages?.length ? item.pages : (item.page ? [item.page] : []),
         item.matchedText || item.targetText || '',
-        _targetAnnotations || [],
+        annsList,
         {
-          sourceFolderId: _sourceFolder?.id || '',
+          sourceFolderId: item._sourceFolderId || _sourceFolder?.id || '',
           incomingNotesHtml: item.notesHtml,
+          smartResync: item._smartResync ?? _smartResync,
         }
       );
       item.isDuplicate = dup.isDuplicate;
@@ -1597,6 +1973,9 @@ async function _handleDeleteExistingNoteInCompare(key, annId, noteId) {
       item.duplicateReason = dup.duplicateReason;
       item.duplicateAction = dup.duplicateAction;
       item.sameFolderNoteCount = dup.sameFolderNoteCount;
+      item.similarityScore = dup.similarityScore;
+      item.similarityLabel = dup.similarityLabel;
+      item.mostSimilarNoteId = dup.mostSimilarNoteId;
       item._checked = _computeDefaultChecked(item);
     }
     _rerenderSingleRow(key);
@@ -1609,102 +1988,401 @@ async function _handleDeleteExistingNoteInCompare(key, annId, noteId) {
   }
 }
 
-async function runInsertSelected() {
-  if (_isBusy || !_currentMatchResult) return;
-  if (!_targetTruePdfId) {
-    toast('Select a Target PDF first.');
-    return;
+async function _ensureStreamAndAnnsForPdf(pdfObj, truePdfId) {
+  if (!truePdfId) return null;
+  const treeMatch = Array.isArray(_treeGroups)
+    ? _treeGroups.find(g => g.targetPdfId === truePdfId && g.stream)
+    : null;
+  if (treeMatch) {
+    return {
+      pdfDoc: treeMatch.pdfDoc,
+      stream: treeMatch.stream,
+      annotations: treeMatch.annotations,
+      pageFrom: treeMatch.range?.pageFrom || 1,
+      pageTo: treeMatch.range?.pageTo || (treeMatch.pdfDoc?.numPages || 1),
+    };
   }
-  if (_currentPdfId && _currentPdfId !== _targetTruePdfId) {
+  if (truePdfId === _targetTruePdfId && _currentStream && _targetPdfDoc) {
+    return {
+      pdfDoc: _targetPdfDoc,
+      stream: _currentStream,
+      annotations: _targetAnnotations,
+      pageFrom: _currentRange.pageFrom,
+      pageTo: _currentRange.pageTo,
+    };
+  }
+  if (_routedStreamCacheByPdfId.has(truePdfId)) {
+    return _routedStreamCacheByPdfId.get(truePdfId);
+  }
+
+  const pdfDoc = await _loadPdfDocForPdf(pdfObj, truePdfId);
+  if (!pdfDoc) return null;
+  const annotations = await _loadAnnotationsForPdfId(truePdfId);
+  const totalPages = Math.max(1, pdfDoc.numPages || 1);
+  const runId = _analyzeRunId;
+  const pagesData = await _extractPagesInRange(pdfDoc, truePdfId, 1, totalPages, runId);
+  if (!pagesData) return null;
+  const stream = buildDocumentTextStream(pagesData);
+  const entry = { pdfDoc, stream, annotations, pageFrom: 1, pageTo: totalPages };
+  _routedStreamCacheByPdfId.set(truePdfId, entry);
+  return entry;
+}
+
+async function _matchRoutedOtherStatuteItem(pair, targetPdfId, targetPdf) {
+  const { secEntry, item, group } = pair;
+  if (!item || !targetPdfId) return false;
+  const resolved = await _ensureStreamAndAnnsForPdf(targetPdf, targetPdfId);
+  if (!resolved?.stream) return false;
+
+  const anns = resolved.annotations || [];
+  const sourceFolderId = item._sourceFolderId || group?.folder?.id || _sourceFolder?.id || '';
+  const smartResync = item._smartResync ?? _smartResync;
+  let matched = null;
+
+  if (item.kind === 'header' && secEntry?.section) {
+    const clonedSec = { ...secEntry.section, statute: null, paragraphs: [], phrases: [] };
+    const mr = matchCodalSectionsToPdf({ sections: [clonedSec] }, resolved.stream, {
+      curPage: _isTargetPdfCurrentlyOpen(targetPdfId) ? (S.curPage || 1) : 1,
+      pageFrom: resolved.pageFrom,
+      pageTo: resolved.pageTo,
+      existingAnnotations: anns,
+      sourceFolderId,
+      combineOverviewAndPermutations: _isCombineNotesEnabled(),
+      measureTextRatio: createCanvasTextRatioMeasurer(),
+      smartResync,
+    });
+    matched = mr?.sections?.[0]?.headerMatch || null;
+  } else {
+    matched = rematchSingleTarget(item.targetText, resolved.stream, {
+      curPage: _isTargetPdfCurrentlyOpen(targetPdfId) ? (S.curPage || 1) : 1,
+      pageFrom: resolved.pageFrom,
+      pageTo: resolved.pageTo,
+      existingAnnotations: anns,
+      sourceFolderId,
+      incomingNotesHtml: item.notesHtml,
+      kind: item.kind,
+      label: item.label,
+      smartResync,
+      measureTextRatio: createCanvasTextRatioMeasurer(),
+    });
+  }
+
+  if (!matched || matched.status === 'unmatched' || (!matched.rects?.length && !matched.existingAnnId)) {
+    item._routedForPdfId = targetPdfId;
+    item._routedMatchFound = false;
+    return false;
+  }
+
+  item.rects = matched.rects || [];
+  item.page = matched.page || null;
+  item.pages = matched.pages || [];
+  item.matchedText = matched.matchedText || '';
+  item.confidence = matched.confidence || 0;
+  item.isDuplicate = Boolean(matched.isDuplicate);
+  item.existingAnnId = matched.existingAnnId || null;
+  item.duplicateReason = matched.duplicateReason || null;
+  item.duplicateAction = matched.duplicateAction || 'create';
+  item.sameFolderNoteCount = matched.sameFolderNoteCount || 0;
+  item.similarityScore = matched.similarityScore || 0;
+  item.similarityLabel = matched.similarityLabel || null;
+  item.mostSimilarNoteId = matched.mostSimilarNoteId || null;
+  item._routedForPdfId = targetPdfId;
+  item._routedMatchFound = true;
+  return true;
+}
+
+function _mergeBatchResult(target, next) {
+  if (!target) return { ...next };
+  return {
+    targetPdfId: target.targetPdfId || next.targetPdfId,
+    createdAnnIds: [...(target.createdAnnIds || []), ...(next.createdAnnIds || [])],
+    appendedNotes: [...(target.appendedNotes || []), ...(next.appendedNotes || [])],
+    replacedNotes: [...(target.replacedNotes || []), ...(next.replacedNotes || [])],
+    itemResults: [...(target.itemResults || []), ...(next.itemResults || [])],
+    touchedPages: Array.from(new Set([...(target.touchedPages || []), ...(next.touchedPages || [])])),
+    totalNotesCreated: (target.totalNotesCreated || 0) + (next.totalNotesCreated || 0),
+  };
+}
+
+async function runInsertSelected() {
+  const hasTree = Array.isArray(_treeGroups) && _treeGroups.length > 0;
+  if (_isBusy || (!_currentMatchResult && !hasTree)) return;
+  if (!hasTree && !_targetTruePdfId) {
+    const anyRouted = _allMatchItems().some(({ item }) => item._checked && item.status === 'other_statute' && item._routeToSuggested);
+    if (!anyRouted) {
+      toast('Select a Target PDF first.');
+      return;
+    }
+  }
+  if (!hasTree && _currentPdfId && _currentPdfId !== _targetTruePdfId) {
     _resetAnalysisState();
     toast('Target PDF changed — please re-analyze before inserting.');
     return;
   }
 
   const combineOverviewAndPermutations = _isCombineNotesEnabled();
-  const entries = [];
-  for (const { secEntry, item } of _allMatchItems()) {
-    if (!_isItemEligibleForInsert(item)) continue;
+  const color = _selectedColor || normalizeHexColor(S.activeColor) || '#c9a84c';
+  const applyTagEl = document.getElementById('ba-apply-tag');
+  const applyTagAllowed = !applyTagEl || applyTagEl.checked;
+  const fallbackTag = _getActiveTagToApply() || '';
 
-    let action = 'create';
-    if (item.isDuplicate) {
-      if (item.duplicateAction === 'skip') continue;
-      if (item.duplicateAction === 'replace' && item.existingAnnId) {
-        action = 'replace';
-      } else if (item.duplicateAction === 'append' && item.existingAnnId) {
-        action = 'append';
-      } else {
-        action = 'create';
-      }
-    }
-
-    if (action === 'create' && (!Array.isArray(item.rects) || item.rects.length === 0)) continue;
-    if ((action === 'append' || action === 'replace') && !item.existingAnnId) continue;
-
-    const notes = item.kind === 'header'
-      ? buildSectionNotePayloads(secEntry.section, { combineOverviewAndPermutations })
-      : (Array.isArray(item.notesHtml) ? item.notesHtml : []);
-
-    entries.push({
-      key: item.key,
-      label: item.label || item.targetText || '',
-      action,
-      existingAnnId: (action === 'append' || action === 'replace') ? item.existingAnnId : null,
-      page: item.page || item.pages?.[0] || 1,
-      rects: item.rects || [],
-      highlighted_text: item.matchedText || item.targetText || '',
-      hex_color: _selectedColor || normalizeHexColor(S.activeColor) || '#c9a84c',
-      notes,
-    });
-  }
-
-  if (!entries.length) {
+  const allSelected = _allMatchItems().filter(({ item }) => _isItemEligibleForInsert(item));
+  if (!allSelected.length) {
     toast('Select at least one matched item to insert.');
     return;
   }
 
-  const tag = _getActiveTagToApply();
-  const color = _selectedColor || normalizeHexColor(S.activeColor) || '#c9a84c';
-  const trueId = _targetTruePdfId;
-
   _setBusy(true);
   try {
-    _setProgress(`Inserting 0/${entries.length} annotations…`);
-    const result = await createAnnotationBatch(entries, {
-      targetPdfId: trueId,
-      targetAnnotations: _targetAnnotations,
-      sourceFolderId: _sourceFolder?.id || '',
-      sourceTopic: tag || '',
-      color,
-      tag,
-      onProgress: (done, total) => {
-        _setProgress(`Inserting ${done}/${total} annotations…`);
-      },
-    });
+    const bucketsMap = new Map();
+    const routedSkipped = [];
 
-    if (trueId && (result?.createdAnnIds?.length || result?.appendedNotes?.length || result?.replacedNotes?.length)) {
-      _lastBatchByPdfId.set(trueId, {
-        ...result,
-        createdAnnIds: Array.isArray(result.createdAnnIds) ? [...result.createdAnnIds] : [],
-        appendedNotes: Array.isArray(result.appendedNotes) ? [...result.appendedNotes] : [],
-        replacedNotes: Array.isArray(result.replacedNotes) ? [...result.replacedNotes] : [],
+    for (const pair of allSelected) {
+      const { secEntry, item, group } = pair;
+      let effPdfId = item._targetPdfId || group?.targetPdfId || _targetTruePdfId;
+      let effPdf = item._targetPdf || group?.targetPdf || _targetPdf;
+
+      if (item.status === 'other_statute') {
+        if (!item._routeToSuggested || !item.otherStatute?.suggestedPdfId) continue;
+        const suggestedRawId = String(item.otherStatute.suggestedPdfId);
+        const suggestedPdfObj = _findPdfByTrueId(suggestedRawId) || {
+          id: suggestedRawId,
+          name: item.otherStatute.suggestedPdfName || suggestedRawId,
+        };
+        effPdfId = canonicalPdfId(suggestedPdfObj, S.pdfs || []) || suggestedRawId;
+        effPdf = suggestedPdfObj;
+        if (item._routedForPdfId !== effPdfId) {
+          await _matchRoutedOtherStatuteItem(pair, effPdfId, effPdf);
+        }
+        if (!item._routedMatchFound && (!item.rects?.length && !item.existingAnnId)) {
+          routedSkipped.push(item.label || item.targetText || 'Other Law item');
+          continue;
+        }
+      }
+
+      if (!effPdfId) continue;
+
+      let action = 'create';
+      if (item.isDuplicate) {
+        if (item.duplicateAction === 'skip') continue;
+        if (item.duplicateAction === 'replace' && item.existingAnnId) {
+          action = 'replace';
+        } else if (item.duplicateAction === 'append' && item.existingAnnId) {
+          action = 'append';
+        } else {
+          action = 'create';
+        }
+      }
+
+      if (action === 'create' && (!Array.isArray(item.rects) || item.rects.length === 0)) continue;
+      if ((action === 'append' || action === 'replace') && !item.existingAnnId) continue;
+
+      const notes = item.kind === 'header'
+        ? buildSectionNotePayloads(secEntry.section, { combineOverviewAndPermutations })
+        : (Array.isArray(item.notesHtml) ? item.notesHtml : []);
+
+      const effSourceFolderId = item._sourceFolderId || group?.folder?.id || _sourceFolder?.id || '';
+      const effTopicTag = applyTagAllowed
+        ? (group ? (group.topicTag || fallbackTag) : fallbackTag)
+        : '';
+
+      const isRoutedSecondary = item.status === 'other_statute';
+      const bucketKey = `${effPdfId}::${effTopicTag}::${effSourceFolderId}::${isRoutedSecondary ? 'routed' : 'primary'}`;
+      let bucket = bucketsMap.get(bucketKey);
+      if (!bucket) {
+        bucket = {
+          targetPdfId: effPdfId,
+          targetPdf: effPdf,
+          topicTag: effTopicTag,
+          sourceFolderId: effSourceFolderId,
+          sourceFolderHtml: group ? (group.html || group.folder?.notes || '') : (_sourceFolderHtml || _sourceFolder?.notes || ''),
+          smartResync: Boolean(group ? group.smartResync : _smartResync),
+          isRoutedSecondary,
+          group,
+          entries: [],
+        };
+        bucketsMap.set(bucketKey, bucket);
+      }
+
+      bucket.entries.push({
+        key: item.key,
+        label: item.label || item.targetText || '',
+        action,
+        existingAnnId: (action === 'append' || action === 'replace') ? item.existingAnnId : null,
+        page: item.page || item.pages?.[0] || 1,
+        rects: item.rects || [],
+        highlighted_text: item.matchedText || item.targetText || '',
+        hex_color: color,
+        notes,
       });
     }
 
+    const buckets = Array.from(bucketsMap.values()).filter(b => b.entries.length > 0);
+    if (!buckets.length) {
+      toast(routedSkipped.length
+        ? `Could not match routed item(s) in secondary PDF (${routedSkipped[0]}).`
+        : 'Select at least one matched item to insert.');
+      return;
+    }
+
+    const totalEntries = buckets.reduce((sum, b) => sum + b.entries.length, 0);
+    let completedEntries = 0;
+    const savedBatches = [];
+    const runBatchesByPdfId = new Map();
+    const mergedItemResults = [];
+    const mergedTouchedPages = new Set();
+    let totalCreated = 0;
+    let totalNotesCreated = 0;
+    const syncedFolders = new Map();
+
+    const annsCacheByPdfId = new Map();
+    for (const bucket of buckets) {
+      let bucketAnns = annsCacheByPdfId.get(bucket.targetPdfId);
+      if (!bucketAnns) {
+        if (!hasTree && bucket.targetPdfId === _targetTruePdfId && Array.isArray(_targetAnnotations)) {
+          bucketAnns = _targetAnnotations;
+        } else if (bucket.group && bucket.group.targetPdfId === bucket.targetPdfId && Array.isArray(bucket.group.annotations)) {
+          bucketAnns = bucket.group.annotations;
+        } else {
+          bucketAnns = await _loadAnnotationsForPdfId(bucket.targetPdfId);
+        }
+        annsCacheByPdfId.set(bucket.targetPdfId, bucketAnns);
+      }
+
+      _setProgress(`Inserting ${completedEntries}/${totalEntries} annotations…`);
+      const result = await createAnnotationBatch(bucket.entries, {
+        targetPdfId: bucket.targetPdfId,
+        targetAnnotations: bucketAnns,
+        sourceFolderId: bucket.sourceFolderId,
+        sourceTopic: bucket.topicTag,
+        color,
+        tag: bucket.topicTag || null,
+        smartResync: bucket.smartResync,
+        onProgress: (done) => {
+          _setProgress(`Inserting ${completedEntries + done}/${totalEntries} annotations…`);
+        },
+      });
+      completedEntries += bucket.entries.length;
+
+      const annotatedItemResults = (result?.itemResults || []).map(ir => ({
+        ...ir,
+        targetPdfId: bucket.targetPdfId,
+      }));
+      const enrichedResult = {
+        ...result,
+        targetPdfId: bucket.targetPdfId,
+        itemResults: annotatedItemResults,
+      };
+
+      const hasChanges = Boolean(
+        enrichedResult.createdAnnIds?.length ||
+        enrichedResult.appendedNotes?.length ||
+        enrichedResult.replacedNotes?.length
+      );
+
+      if (hasChanges) {
+        savedBatches.push({
+          targetPdfId: bucket.targetPdfId,
+          pdfName: bucket.targetPdf?.name || bucket.targetPdfId,
+          batchResult: enrichedResult,
+        });
+        const prevRunBatch = runBatchesByPdfId.get(bucket.targetPdfId);
+        runBatchesByPdfId.set(
+          bucket.targetPdfId,
+          prevRunBatch
+            ? _mergeBatchResult(prevRunBatch, enrichedResult)
+            : {
+                ...enrichedResult,
+                createdAnnIds: [...(enrichedResult.createdAnnIds || [])],
+                appendedNotes: [...(enrichedResult.appendedNotes || [])],
+                replacedNotes: [...(enrichedResult.replacedNotes || [])],
+                itemResults: [...(enrichedResult.itemResults || [])],
+                touchedPages: [...(enrichedResult.touchedPages || [])],
+              }
+        );
+
+        totalCreated += enrichedResult.createdAnnIds?.length || 0;
+        totalNotesCreated += enrichedResult.totalNotesCreated || 0;
+        mergedItemResults.push(...annotatedItemResults);
+        for (const pg of enrichedResult.touchedPages || []) {
+          mergedTouchedPages.add(pg);
+        }
+
+        if (bucket.sourceFolderId) {
+          const prevSync = syncedFolders.get(bucket.sourceFolderId);
+          const isPrimary = !bucket.isRoutedSecondary;
+          const keepPrevPdf = Boolean(prevSync && (!isPrimary || prevSync.hasPrimary));
+          syncedFolders.set(bucket.sourceFolderId, {
+            folderId: bucket.sourceFolderId,
+            pdfId: keepPrevPdf ? prevSync.pdfId : bucket.targetPdfId,
+            pdfName: keepPrevPdf ? prevSync.pdfName : (bucket.targetPdf?.name || ''),
+            hasPrimary: Boolean(prevSync?.hasPrimary || isPrimary),
+            notesHtml: bucket.sourceFolderHtml,
+            itemCount: (prevSync?.itemCount || 0) + bucket.entries.length,
+            tag: bucket.topicTag || prevSync?.tag || '',
+          });
+        }
+      }
+    }
+
+    for (const [pdfId, runBatch] of runBatchesByPdfId.entries()) {
+      _lastBatchByPdfId.set(pdfId, runBatch);
+    }
+
+    if (savedBatches.length > 0) {
+      const firstBatch = savedBatches[0];
+      const sourceLabel = hasTree && _treeRootFolder
+        ? `${_treeRootFolder.name || 'Folder Tree'} (${syncedFolders.size || _treeGroups.length} folders)`
+        : (_sourceFolder
+            ? (computeFolderTopicTag(_sourceFolder.id, S.folders || []) || _sourceFolder.name || 'Folder Note')
+            : (firstBatch.pdfName || 'Manual Paste'));
+
+      pushUndoHistoryEntry({
+        createdAt: Date.now(),
+        pdfId: _targetTruePdfId || firstBatch.targetPdfId,
+        pdfName: _targetPdf?.name || firstBatch.pdfName || '',
+        sourceLabel,
+        tag: fallbackTag,
+        totalItems: mergedItemResults.length,
+        batches: savedBatches,
+      });
+
+      for (const syncRec of syncedFolders.values()) {
+        markFolderSynced(syncRec.folderId, {
+          pdfId: syncRec.pdfId,
+          pdfName: syncRec.pdfName,
+          notesHtml: syncRec.notesHtml,
+          itemCount: syncRec.itemCount,
+          tag: syncRec.tag,
+        });
+      }
+    }
+
+    const combinedBatchResult = savedBatches.length === 1
+      ? savedBatches[0].batchResult
+      : {
+          targetPdfId: savedBatches[0]?.targetPdfId || _targetTruePdfId,
+          createdAnnIds: savedBatches.flatMap(b => b.batchResult.createdAnnIds || []),
+          appendedNotes: savedBatches.flatMap(b => b.batchResult.appendedNotes || []),
+          replacedNotes: savedBatches.flatMap(b => b.batchResult.replacedNotes || []),
+          itemResults: mergedItemResults,
+          touchedPages: Array.from(mergedTouchedPages),
+          totalNotesCreated,
+        };
+
     _lastRunResult = {
-      batchResult: result,
-      targetPdfId: trueId,
-      targetPdf: _targetPdf,
+      batchResult: combinedBatchResult,
+      targetPdfId: savedBatches[0]?.targetPdfId || _targetTruePdfId,
+      targetPdf: _targetPdf || buckets[0]?.targetPdf || null,
       undoneIndices: new Set(),
     };
 
     _updateUndoVisibility();
     _renderRunResults();
 
-    const createdCount = result?.createdAnnIds?.length || 0;
-    const noteCount = result?.totalNotesCreated || 0;
-    _setProgress(`Saved ${createdCount} highlight${createdCount === 1 ? '' : 's'} and ${noteCount} note${noteCount === 1 ? '' : 's'}. Review Run Results below or click Done.`);
-    toast(`Saved ${createdCount} highlight${createdCount === 1 ? '' : 's'} and ${noteCount} note${noteCount === 1 ? '' : 's'}.`);
+    const skippedNote = routedSkipped.length ? ` (${routedSkipped.length} routed item unmatched)` : '';
+    _setProgress(`Saved ${totalCreated} highlight${totalCreated === 1 ? '' : 's'} and ${totalNotesCreated} note${totalNotesCreated === 1 ? '' : 's'}${skippedNote}. Review Run Results below or click Done.`);
+    toast(`Saved ${totalCreated} highlight${totalCreated === 1 ? '' : 's'} and ${totalNotesCreated} note${totalNotesCreated === 1 ? '' : 's'}.`);
   } catch (err) {
     console.error('[BulkAnnotate] Insert failed:', err);
     _setProgress(`Insert failed: ${err?.message || err}`, { isError: true });
@@ -1749,17 +2427,46 @@ function _pruneUndoneItemFromLastBatch(targetPdfId, itemRes) {
 async function runUndoLastBatch() {
   if (_isBusy) return;
   const trueId = _targetTruePdfId || _getOpenTruePdfId();
-  const lastBatch = trueId ? _lastBatchByPdfId.get(trueId) : null;
-  if (!lastBatch) return;
+  const inMemBatch = trueId ? _lastBatchByPdfId.get(trueId) : null;
+  const histEntry = trueId ? _findLatestUndoHistoryForPdf(trueId) : null;
+  if (!inMemBatch && !histEntry) return;
 
   _setBusy(true);
   try {
     _setProgress('Undoing last batch insert…');
-    await undoAnnotationBatch(lastBatch, {
-      targetPdfId: trueId,
-      targetAnnotations: _targetAnnotations,
-    });
-    _lastBatchByPdfId.delete(trueId);
+    if (inMemBatch) {
+      const anns = await _loadAnnotationsForPdfId(trueId);
+      await undoAnnotationBatch(inMemBatch, {
+        targetPdfId: trueId,
+        targetAnnotations: anns,
+      });
+      _lastBatchByPdfId.delete(trueId);
+      if (histEntry) {
+        const remaining = (histEntry.batches || []).filter(b => String(b?.targetPdfId || '') !== String(trueId));
+        if (remaining.length === 0) {
+          removeUndoHistoryEntry(histEntry.runId);
+        } else {
+          removeUndoHistoryEntry(histEntry.runId);
+          pushUndoHistoryEntry({ ...histEntry, batches: remaining });
+        }
+      }
+    } else if (histEntry) {
+      const matchingBatches = (histEntry.batches || []).filter(b => String(b?.targetPdfId || '') === String(trueId));
+      for (const b of matchingBatches) {
+        const anns = await _loadAnnotationsForPdfId(b.targetPdfId);
+        await undoAnnotationBatch(b.batchResult, {
+          targetPdfId: b.targetPdfId,
+          targetAnnotations: anns,
+        });
+        _lastBatchByPdfId.delete(b.targetPdfId);
+      }
+      const remaining = (histEntry.batches || []).filter(b => String(b?.targetPdfId || '') !== String(trueId));
+      removeUndoHistoryEntry(histEntry.runId);
+      if (remaining.length > 0) {
+        pushUndoHistoryEntry({ ...histEntry, batches: remaining });
+      }
+    }
+
     _hideRunResults();
     _updateUndoVisibility();
 
@@ -1778,18 +2485,55 @@ async function runUndoLastBatch() {
   }
 }
 
-async function _openTargetPdfAtPage(pageNum = 1) {
+async function _undoHistoryRun(runId) {
+  if (_isBusy || !runId) return;
+  const entry = getUndoHistory().find(e => String(e.runId) === String(runId));
+  if (!entry) return;
+
+  _setBusy(true);
+  try {
+    _setProgress('Undoing saved Auto-Annotate run…');
+    for (const b of entry.batches || []) {
+      if (!b?.targetPdfId || !b?.batchResult) continue;
+      const anns = await _loadAnnotationsForPdfId(b.targetPdfId);
+      await undoAnnotationBatch(b.batchResult, {
+        targetPdfId: b.targetPdfId,
+        targetAnnotations: anns,
+      });
+      _lastBatchByPdfId.delete(b.targetPdfId);
+    }
+    removeUndoHistoryEntry(entry.runId);
+    _hideRunResults();
+    _updateUndoVisibility();
+    _renderUndoHistoryPanel();
+
+    if (_currentParsed && _currentStream && _currentPdfId) {
+      await _runMatchAgainstStream(_currentParsed, _currentStream, _currentRange);
+    }
+
+    _setProgress('Undid saved Auto-Annotate run.');
+    toast('Undid Auto-Annotate run');
+  } catch (err) {
+    console.error('[BulkAnnotate] Undo history run failed:', err);
+    _setProgress(`Undo failed: ${err?.message || err}`, { isError: true });
+    toastError(err, 'Undo History Run');
+  } finally {
+    _setBusy(false);
+  }
+}
+
+async function _openTargetPdfAtPage(pageNum = 1, targetPdf = _targetPdf, truePdfId = _targetTruePdfId) {
   const targetPage = Number(pageNum) > 0 ? Number(pageNum) : 1;
-  if (_isTargetPdfCurrentlyOpen(_targetTruePdfId)) {
+  if (_isTargetPdfCurrentlyOpen(truePdfId)) {
     await jumpToPage(targetPage);
     return;
   }
-  if (_targetPdf) {
+  if (targetPdf) {
     closeModal('mo-bulk-annotate');
     const viewerMod = await import('./viewer.js');
     if (typeof viewerMod.openPDFFromLibrary === 'function') {
-      await viewerMod.openPDFFromLibrary(_targetPdf);
-      if (targetPage > 1) {
+      await viewerMod.openPDFFromLibrary(targetPdf, 5, { page: targetPage });
+      if (targetPage > 1 && S.curPage !== targetPage) {
         await jumpToPage(targetPage);
       }
     }
@@ -1803,6 +2547,241 @@ function _clearAll() {
   _resetAnalysisState();
 }
 
+async function _clearAndPaste() {
+  if (_isBusy) return;
+  _clearAll();
+
+  let pastedText = '';
+  let permissionDenied = false;
+  let readFailed = false;
+
+  try {
+    const clip = typeof navigator !== 'undefined' ? navigator.clipboard : null;
+    if (!clip) {
+      readFailed = true;
+    } else {
+      if (typeof clip.read === 'function') {
+        try {
+          const items = await clip.read();
+          if (Array.isArray(items)) {
+            for (const clipItem of items) {
+              const types = Array.isArray(clipItem?.types) ? clipItem.types : [];
+              if (types.includes('text/html') && typeof clipItem.getType === 'function') {
+                const blob = await clipItem.getType('text/html');
+                const html = typeof blob?.text === 'function' ? await blob.text() : String(blob || '');
+                if (html && html.trim()) {
+                  const md = convertPastedHtmlToMarkdown(html);
+                  if (md && md.trim()) {
+                    pastedText = md;
+                    break;
+                  }
+                }
+              }
+              if (!pastedText && types.includes('text/plain') && typeof clipItem.getType === 'function') {
+                const blob = await clipItem.getType('text/plain');
+                const plain = typeof blob?.text === 'function' ? await blob.text() : String(blob || '');
+                if (plain && plain.trim()) {
+                  pastedText = plain;
+                }
+              }
+            }
+          }
+        } catch (err) {
+          if (err?.name === 'NotAllowedError' || err?.name === 'SecurityError') {
+            permissionDenied = true;
+          }
+        }
+      }
+
+      if (!pastedText && typeof clip.readText === 'function') {
+        try {
+          const plain = await clip.readText();
+          if (plain && plain.trim()) {
+            pastedText = plain;
+            permissionDenied = false;
+          }
+        } catch (err) {
+          if (err?.name === 'NotAllowedError' || err?.name === 'SecurityError') {
+            permissionDenied = true;
+          } else {
+            readFailed = true;
+          }
+        }
+      }
+    }
+  } catch (err) {
+    if (err?.name === 'NotAllowedError' || err?.name === 'SecurityError') {
+      permissionDenied = true;
+    } else {
+      readFailed = true;
+    }
+  }
+
+  if (permissionDenied && !pastedText) {
+    toast('Clipboard permission denied. Paste manually with Ctrl+V.');
+    _setProgress('Clipboard permission denied. Paste manually into the input box and click Analyze & Match.', { isError: true });
+    return;
+  }
+
+  if (readFailed || !pastedText.trim()) {
+    toast('Clipboard is empty or could not be read.');
+    _setProgress('Clipboard is empty or unreadable. Paste manually into the input box.', { isError: true });
+    return;
+  }
+
+  const inputEl = document.getElementById('ba-input');
+  if (inputEl) {
+    inputEl.value = pastedText;
+    inputEl.dispatchEvent?.(new Event('input', { bubbles: true }));
+  }
+  _updateModalSubtitle();
+  _updateInsertButton();
+
+  if (_targetTruePdfId) {
+    await runAnalyzeAndMatch();
+  } else {
+    _setProgress('Pasted from clipboard. Select a Target PDF above and click Analyze & Match.');
+  }
+}
+
+function _cleanupPickUi() {
+  const banner = document.getElementById('ba-pick-banner');
+  if (banner) banner.hidden = true;
+  if (_pickKeyHandler && typeof document !== 'undefined') {
+    document.removeEventListener('keydown', _pickKeyHandler);
+  }
+  _pickKeyHandler = null;
+}
+
+function _abortPendingPick() {
+  if (_pendingPick || typeof S.bulkPickCallback === 'function') {
+    S.bulkPickCallback = null;
+    _pendingPick = null;
+    _cleanupPickUi();
+  }
+}
+
+function _cancelPickOnPdf() {
+  if (!_pendingPick && typeof S.bulkPickCallback !== 'function') return;
+  _abortPendingPick();
+  openModal('mo-bulk-annotate');
+}
+
+async function _startPickOnPdf(key) {
+  const pair = _findItemEntryByKey(key);
+  if (!pair) return;
+  const { item, group } = pair;
+  const pickTargetPdf = item._targetPdf || group?.targetPdf || _targetPdf;
+  const pickTargetPdfId = item._targetPdfId || group?.targetPdfId || _targetTruePdfId;
+  if (!pickTargetPdfId && !pickTargetPdf) {
+    toast('Select a Target PDF first.');
+    return;
+  }
+
+  const targetPage = Number(item.diagnostic?.closestPage || item.page || 1) || 1;
+  const label = item.label || item.targetText || 'Item';
+  _pendingPick = {
+    key,
+    targetPdf: pickTargetPdf,
+    targetPdfId: pickTargetPdfId,
+    returnPage: targetPage,
+    prevMode: S.mode,
+    label,
+  };
+
+  closeModal('mo-bulk-annotate');
+
+  const viewerMod = await import('./viewer.js');
+  if (!_isTargetPdfCurrentlyOpen(pickTargetPdfId) && pickTargetPdf) {
+    if (typeof viewerMod.openPDFFromLibrary === 'function') {
+      await viewerMod.openPDFFromLibrary(pickTargetPdf, 5, { page: targetPage });
+    }
+    if (targetPage > 1 && S.curPage !== targetPage) {
+      await jumpToPage(targetPage);
+    }
+  } else if (targetPage >= 1) {
+    await jumpToPage(targetPage);
+  }
+
+  if (S.mode !== 'text') {
+    if (typeof viewerMod.setMode === 'function') {
+      viewerMod.setMode('text');
+    } else {
+      S.mode = 'text';
+    }
+  }
+
+  const banner = document.getElementById('ba-pick-banner');
+  const bannerText = document.getElementById('ba-pick-banner-text');
+  if (bannerText) {
+    bannerText.textContent = `Select text or drag a box on ${pickTargetPdf?.name || 'PDF'} for: ${_truncateText(label, 80)}`;
+  }
+  if (banner) banner.hidden = false;
+
+  if (_pickKeyHandler && typeof document !== 'undefined') {
+    document.removeEventListener('keydown', _pickKeyHandler);
+  }
+  _pickKeyHandler = (ev) => {
+    if (ev?.key === 'Escape' && _pendingPick) {
+      ev.preventDefault?.();
+      _cancelPickOnPdf();
+    }
+  };
+  document?.addEventListener?.('keydown', _pickKeyHandler);
+
+  S.bulkPickCallback = async (picked) => {
+    const activePick = _pendingPick;
+    _pendingPick = null;
+    _cleanupPickUi();
+
+    const rawRects = Array.isArray(picked?.rects) ? picked.rects : [];
+    const normRects = rawRects.map(r => ({ ...r, n: 1 }));
+    if (!normRects.length) {
+      openModal('mo-bulk-annotate');
+      toast('No text or box region was selected.');
+      return;
+    }
+
+    const pages = Array.isArray(picked?.pages) && picked.pages.length
+      ? picked.pages.map(Number).filter(p => Number.isFinite(p) && p > 0)
+      : (Number(picked?.page) > 0 ? [Number(picked.page)] : [1]);
+    const page = Number(picked?.page) || pages[0] || 1;
+    const matchedText = String(picked?.text || '').trim() || item.targetText || '';
+
+    const annsForDup = activePick?.targetPdfId && _isTargetPdfCurrentlyOpen(activePick.targetPdfId) && Array.isArray(S.annotations)
+      ? S.annotations
+      : _getAnnotationsListForItem(item);
+
+    const dup = _detectDuplicate(normRects, pages, matchedText, annsForDup, {
+      sourceFolderId: item._sourceFolderId || _sourceFolder?.id || '',
+      incomingNotesHtml: item.notesHtml,
+      smartResync: item._smartResync ?? _smartResync,
+    });
+
+    item.status = 'exact';
+    item.confidence = 1;
+    item.pickedManually = true;
+    item.page = page;
+    item.pages = pages;
+    item.rects = normRects;
+    item.matchedText = matchedText;
+    item.diagnostic = null;
+    item.isDuplicate = dup.isDuplicate;
+    item.existingAnnId = dup.existingAnnId;
+    item.duplicateReason = dup.duplicateReason;
+    item.duplicateAction = dup.duplicateAction;
+    item.sameFolderNoteCount = dup.sameFolderNoteCount;
+    item.similarityScore = dup.similarityScore;
+    item.similarityLabel = dup.similarityLabel;
+    item.mostSimilarNoteId = dup.mostSimilarNoteId;
+    item._checked = _computeDefaultChecked(item);
+
+    openModal('mo-bulk-annotate');
+    _rerenderSingleRow(key);
+    toast(`Anchored "${_truncateText(label, 40)}" on page ${page}`);
+  };
+}
+
 // ───────────────────────────────────────────────────────────────
 // Event Bindings
 // ───────────────────────────────────────────────────────────────
@@ -1811,10 +2790,14 @@ function _bindPreviewInteractions() {
   const summaryEl = document.getElementById('ba-summary');
   summaryEl?.addEventListener('click', async (e) => {
     const btn = e.target.closest('[data-ba-act]');
-    if (!btn || !_currentMatchResult) return;
+    const hasTree = Array.isArray(_treeGroups) && _treeGroups.length > 0;
+    if (!btn || (!_currentMatchResult && !hasTree)) return;
     const act = btn.dataset.baAct;
     if (act === 'select-matched') {
       for (const { item } of _allMatchItems()) {
+        if (item.status === 'other_statute' && !item._routeToSuggested) {
+          continue;
+        }
         item._checked = item.status !== 'unmatched'
           && (item.rects?.length > 0 || (item.isDuplicate && (item.duplicateAction === 'append' || item.duplicateAction === 'replace') && item.existingAnnId))
           && (!item.isDuplicate || item.duplicateAction !== 'skip');
@@ -1840,7 +2823,66 @@ function _bindPreviewInteractions() {
   });
 
   const listEl = document.getElementById('ba-preview-list');
-  listEl?.addEventListener('change', (e) => {
+  listEl?.addEventListener('change', async (e) => {
+    const treeGroupCheck = e.target.closest('.ba-tree-group-check');
+    if (treeGroupCheck && Array.isArray(_treeGroups)) {
+      const gid = treeGroupCheck.dataset.treeGroupId;
+      const group = _treeGroups.find(g => String(g.groupId) === String(gid));
+      if (group) {
+        for (const it of _collectGroupItems(group)) {
+          if (treeGroupCheck.checked) {
+            if (
+              it.status !== 'unmatched' &&
+              it.status !== 'other_statute' &&
+              (!it.isDuplicate || it.duplicateAction !== 'skip') &&
+              (it.rects?.length > 0 || (it.isDuplicate && it.existingAnnId))
+            ) {
+              it._checked = true;
+            }
+          } else {
+            it._checked = false;
+          }
+        }
+        _renderPreviewList();
+      }
+      return;
+    }
+
+    const treeFbCb = e.target.closest('.ba-tree-fb-cb');
+    if (treeFbCb && Array.isArray(_treeGroups)) {
+      const gid = treeFbCb.dataset.treeGroupId;
+      const uid = treeFbCb.dataset.fbUid;
+      const group = _treeGroups.find(g => String(g.groupId) === String(gid));
+      if (group && uid) {
+        if (!group.fallbackSelectedUids) group.fallbackSelectedUids = new Set();
+        if (treeFbCb.checked) group.fallbackSelectedUids.add(uid);
+        else group.fallbackSelectedUids.delete(uid);
+      }
+      return;
+    }
+
+    const routeCb = e.target.closest('.ba-route-cb');
+    if (routeCb) {
+      const key = routeCb.dataset.baKey;
+      const pair = _findItemEntryByKey(key);
+      if (pair) {
+        pair.item._routeToSuggested = routeCb.checked;
+        pair.item._checked = routeCb.checked;
+        if (!routeCb.checked) {
+          pair.item._routedForPdfId = null;
+          pair.item._routedMatchFound = false;
+        }
+        _rerenderSingleRow(key);
+        if (routeCb.checked && pair.item.otherStatute?.suggestedPdfId && pair.item._routedForPdfId !== pair.item.otherStatute.suggestedPdfId) {
+          const sugId = String(pair.item.otherStatute.suggestedPdfId);
+          const sugPdf = _findPdfByTrueId(sugId) || { id: sugId, name: pair.item.otherStatute.suggestedPdfName || sugId };
+          await _matchRoutedOtherStatuteItem(pair, canonicalPdfId(sugPdf, S.pdfs || []) || sugId, sugPdf).catch(() => false);
+          _rerenderSingleRow(key);
+        }
+      }
+      return;
+    }
+
     const check = e.target.closest('.ba-item-check');
     if (check) {
       const pair = _findItemEntryByKey(check.dataset.baKey);
@@ -1869,10 +2911,39 @@ function _bindPreviewInteractions() {
     const act = btn.dataset.baAct;
     const key = btn.dataset.baKey;
 
+    if (act === 'toggle-tree-group' && Array.isArray(_treeGroups)) {
+      const gid = btn.dataset.treeGroupId;
+      const group = _treeGroups.find(g => String(g.groupId) === String(gid));
+      if (group) {
+        group.collapsed = !group.collapsed;
+        _renderPreviewList();
+      }
+      return;
+    }
+
+    if (act === 'toggle-tree-fallback' && Array.isArray(_treeGroups)) {
+      const gid = btn.dataset.treeGroupId;
+      const group = _treeGroups.find(g => String(g.groupId) === String(gid));
+      if (group) {
+        group.fallbackExpanded = !group.fallbackExpanded;
+        _renderPreviewList();
+      }
+      return;
+    }
+
+    if (act === 'apply-tree-fallback' && Array.isArray(_treeGroups)) {
+      const gid = btn.dataset.treeGroupId;
+      await _applyTreeGroupFallback(gid);
+      return;
+    }
+
     if (act === 'jump-page') {
       const pageNum = parseInt(btn.dataset.page || '', 10);
       if (Number.isFinite(pageNum) && pageNum >= 1) {
-        await _openTargetPdfAtPage(pageNum);
+        const pair = key ? _findItemEntryByKey(key) : null;
+        const pdfObj = pair?.item?._targetPdf || _targetPdf;
+        const pdfId = pair?.item?._targetPdfId || _targetTruePdfId;
+        await _openTargetPdfAtPage(pageNum, pdfObj, pdfId);
       }
       return;
     }
@@ -1885,7 +2956,9 @@ function _bindPreviewInteractions() {
     const pair = key ? _findItemEntryByKey(key) : null;
     if (!pair) return;
 
-    if (act === 'edit') {
+    if (act === 'pick-on-pdf') {
+      await _startPickOnPdf(key);
+    } else if (act === 'edit') {
       pair.item._editOpen = !pair.item._editOpen;
       _rerenderSingleRow(key);
       if (pair.item._editOpen) {
@@ -1901,8 +2974,8 @@ function _bindPreviewInteractions() {
       _rerenderSingleRow(key);
     } else if (act === 'copy-debug') {
       const text = formatDiagnosticDebugText([pair.item], {
-        pdfName: _targetPdf?.name || '',
-        sourceFolderName: _sourceFolder?.name || '',
+        pdfName: pair.item._targetPdf?.name || _targetPdf?.name || '',
+        sourceFolderName: pair.group?.folder?.name || _sourceFolder?.name || '',
         pageScope: `pp. ${_currentRange.pageFrom}-${_currentRange.pageTo}`,
       });
       await _copyTextToClipboard(text);
@@ -1959,13 +3032,18 @@ function _bindPreviewInteractions() {
       const idx = parseInt(btn.dataset.runIdx || '-1', 10);
       const itemRes = _lastRunResult.batchResult?.itemResults?.[idx];
       if (!itemRes || _lastRunResult.undoneIndices.has(idx) || _isBusy) return;
+      const itemTargetPdfId = itemRes.targetPdfId || _lastRunResult.targetPdfId;
       _setBusy(true);
       try {
+        const annsForItem = (itemTargetPdfId === _targetTruePdfId && !_treeGroups && Array.isArray(_targetAnnotations))
+          ? _targetAnnotations
+          : await _loadAnnotationsForPdfId(itemTargetPdfId);
         await undoSingleBatchItem(itemRes, {
-          targetPdfId: _lastRunResult.targetPdfId,
-          targetAnnotations: _targetAnnotations,
+          targetPdfId: itemTargetPdfId,
+          targetAnnotations: annsForItem,
         });
-        _pruneUndoneItemFromLastBatch(_lastRunResult.targetPdfId, itemRes);
+        _pruneUndoneItemFromLastBatch(itemTargetPdfId, itemRes);
+        pruneItemFromUndoHistory(itemTargetPdfId, itemRes);
         _lastRunResult.undoneIndices.add(idx);
         _updateUndoVisibility();
         _renderRunResults();
@@ -2038,6 +3116,107 @@ function _bindPreviewInteractions() {
   });
 }
 
+function _collectFolderTree(rootFolder) {
+  if (!rootFolder) return [];
+  const allFolders = Array.isArray(S.folders) ? S.folders.filter(Boolean) : [];
+  const liveRoot = (rootFolder.id ? allFolders.find(f => f.id === rootFolder.id) : null) || rootFolder;
+  const result = [];
+  const visited = new Set();
+
+  const visit = (folder) => {
+    if (!folder || !folder.id || visited.has(folder.id)) return;
+    visited.add(folder.id);
+    result.push(folder);
+    const children = allFolders
+      .filter(f => f.parent_folder_id === folder.id)
+      .sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0));
+    for (const child of children) {
+      visit(child);
+    }
+  };
+  visit(liveRoot);
+  return result;
+}
+
+function _namespaceTreeMatchResult(matchResult, group, folderSmartResync) {
+  if (!matchResult?.sections) return;
+  for (const secEntry of matchResult.sections) {
+    const items = [
+      ...(_hasRenderableHeader(secEntry) ? [secEntry.headerMatch] : []),
+      ...(secEntry.paragraphMatches || []),
+      ...(secEntry.phraseMatches || []),
+    ].filter(Boolean);
+    for (const item of items) {
+      item.key = `${group.groupId}::${item.key}`;
+      item._groupId = group.groupId;
+      item._sourceFolderId = group.folder.id;
+      item._topicTag = group.topicTag;
+      item._targetPdfId = group.targetPdfId;
+      item._targetPdf = group.targetPdf;
+      item._smartResync = folderSmartResync;
+      item._checked = _computeDefaultChecked(item);
+      item._editOpen = false;
+      item._previewOpen = false;
+      item._compareOpen = false;
+    }
+  }
+}
+
+async function _applyTreeGroupFallback(groupId) {
+  if (_isBusy || !Array.isArray(_treeGroups)) return;
+  const group = _treeGroups.find(g => String(g.groupId) === String(groupId));
+  if (!group) return;
+
+  const selectedTargets = [];
+  for (const uid of group.fallbackSelectedUids || []) {
+    const t = group.fallbackTargetById?.get(uid);
+    if (t) selectedTargets.push(t);
+  }
+
+  const manualInput = document.getElementById(`ba-tree-fb-input-${groupId}`)
+    || document.querySelector(`.ba-tree-fb-input[data-tree-group-id="${_cssEscape(groupId)}"]`);
+  const manualVal = (manualInput?.value || '').trim();
+  if (manualVal) {
+    for (const part of manualVal.split(';').map(s => s.trim()).filter(Boolean)) {
+      selectedTargets.push(part);
+    }
+  }
+
+  if (!selectedTargets.length) {
+    toast('Select a provision chip or enter a target provision/phrase.');
+    return;
+  }
+
+  const builtParsed = buildParsedFromSelectedTargets(group.markdown || '', selectedTargets);
+  if (!builtParsed.sections.length) {
+    toast('Could not build target items from the selection.');
+    return;
+  }
+  if (!group.stream) {
+    toast('No PDF stream available for this subfolder.');
+    return;
+  }
+
+  const libraryPdfs = _getCanonicalLibraryPdfs().map(c => c.pdf);
+  const mr = matchCodalSectionsToPdf(builtParsed, group.stream, {
+    curPage: _isTargetPdfCurrentlyOpen(group.targetPdfId) ? (S.curPage || 1) : 1,
+    pageFrom: group.range?.pageFrom || 1,
+    pageTo: group.range?.pageTo || (group.pdfDoc?.numPages || 1),
+    existingAnnotations: group.annotations || [],
+    sourceFolderId: group.folder.id,
+    combineOverviewAndPermutations: _isCombineNotesEnabled(),
+    measureTextRatio: createCanvasTextRatioMeasurer(),
+    targetPdfName: group.targetPdf?.name || '',
+    libraryPdfs,
+    smartResync: group.smartResync,
+  });
+
+  _namespaceTreeMatchResult(mr, group, group.smartResync);
+  group.matchResult = mr;
+  group.fallbackExpanded = false;
+  _renderPreviewList();
+}
+
 function _bindSmartPaste() {
   const inputEl = document.getElementById('ba-input');
   if (!inputEl) return;
@@ -2085,7 +3264,7 @@ export function initBulkAnnotate() {
     combineEl.checked = saved === '1' || saved === 'true';
     combineEl.addEventListener('change', () => {
       safeStorageSet(COMBINE_NOTES_STORAGE_KEY, combineEl.checked ? '1' : '0');
-      if (_currentMatchResult) {
+      if (_currentMatchResult || (Array.isArray(_treeGroups) && _treeGroups.length > 0)) {
         _syncHeaderNotesHtml();
         _renderPreviewList();
       }
@@ -2135,7 +3314,18 @@ export function initBulkAnnotate() {
 
   document.getElementById('ba-btn-analyze')?.addEventListener('click', () => runAnalyzeAndMatch());
   document.getElementById('ba-btn-clear')?.addEventListener('click', _clearAll);
+  document.getElementById('ba-btn-clear-paste')?.addEventListener('click', _clearAndPaste);
   document.getElementById('ba-btn-undo')?.addEventListener('click', runUndoLastBatch);
+  document.getElementById('ba-btn-undo-history')?.addEventListener('click', () => {
+    _undoHistoryOpen = !_undoHistoryOpen;
+    _renderUndoHistoryPanel();
+  });
+  document.getElementById('ba-undo-history-panel')?.addEventListener('click', async (e) => {
+    const btn = e.target.closest('[data-ba-history-undo]');
+    if (!btn) return;
+    await _undoHistoryRun(btn.dataset.baHistoryUndo);
+  });
+  document.getElementById('ba-pick-cancel-btn')?.addEventListener('click', _cancelPickOnPdf);
   document.getElementById('ba-btn-insert')?.addEventListener('click', runInsertSelected);
 }
 
@@ -2144,6 +3334,7 @@ export function initBulkAnnotate() {
  */
 export async function openBulkAnnotateModal(opts = {}) {
   initBulkAnnotate();
+  _abortPendingPick();
 
   const sourceFolder = opts?.sourceFolder || null;
   const resolvedPdf = opts?.targetPdf || S.curPDF || null;
@@ -2160,6 +3351,11 @@ export async function openBulkAnnotateModal(opts = {}) {
 
   _sourceFolder = sourceFolder;
   _sourceFolderHtml = typeof opts?.prefillHtml === 'string' ? opts.prefillHtml : '';
+  _smartResync = Boolean(opts?.smartResync);
+  _treeRootFolder = null;
+  _treeGroups = null;
+  _overridePdfDocsById = opts?.targetPdfDocsById || null;
+  _overrideAnnotationsById = opts?.targetAnnotationsById || null;
 
   const prevPdfId = _targetTruePdfId;
   _targetPdf = resolvedPdf;
@@ -2168,6 +3364,7 @@ export async function openBulkAnnotateModal(opts = {}) {
 
   if (Array.isArray(opts?.targetAnnotations)) {
     _targetAnnotations = opts.targetAnnotations;
+    if (resolvedTrueId) _targetAnnotations._loadedForPdfId = resolvedTrueId;
   } else if (_isTargetPdfCurrentlyOpen(resolvedTrueId) && Array.isArray(S.annotations)) {
     _targetAnnotations = S.annotations;
   } else if (prevPdfId !== resolvedTrueId) {
@@ -2238,6 +3435,9 @@ export async function openBulkAnnotateForFolder(folder, opts = {}) {
     html = await dbLoadFolderNotes(liveFolder.id, { onlyIfUnloaded: true }).catch(() => '');
   }
 
+  const syncStatus = getFolderSyncStatus(liveFolder.id, html || '');
+  const smartResync = Boolean(opts?.smartResync || syncStatus?.state === 'stale');
+
   const resolvedRef = resolveDefaultRefPdfForFolder(liveFolder.id);
   const targetPdf = opts?.targetPdf || resolvedRef?.pdf || S.curPDF || null;
   const defaultTag = opts?.defaultTag !== undefined
@@ -2249,10 +3449,215 @@ export async function openBulkAnnotateForFolder(folder, opts = {}) {
     targetPdf,
     prefillHtml: html || '',
     defaultTag,
+    smartResync,
     autoAnalyze: opts?.autoAnalyze !== undefined ? Boolean(opts.autoAnalyze) : true,
     targetPdfDoc: opts?.targetPdfDoc || null,
     targetAnnotations: opts?.targetAnnotations || null,
+    targetPdfDocsById: opts?.targetPdfDocsById || null,
+    targetAnnotationsById: opts?.targetAnnotationsById || null,
   });
+}
+
+/**
+ * Launch Whole-Folder + Subfolders Batch Auto-Annotate for a parent folder tree.
+ */
+export async function openBulkAnnotateForFolderTree(rootFolder, opts = {}) {
+  if (!rootFolder) return;
+  initBulkAnnotate();
+  _abortPendingPick();
+
+  const allTreeFolders = _collectFolderTree(rootFolder);
+  if (!allTreeFolders.length) return;
+
+  const loadedEntries = [];
+  for (const f of allTreeFolders) {
+    let html = opts?.folderNotesById && typeof opts.folderNotesById[f.id] === 'string'
+      ? opts.folderNotesById[f.id]
+      : f.notes;
+    if (html === undefined) {
+      html = await dbLoadFolderNotes(f.id, { onlyIfUnloaded: true }).catch(() => '');
+    }
+    const safeHtml = html || '';
+    const markdown = convertPastedHtmlToMarkdown(safeHtml);
+    loadedEntries.push({ folder: f, html: safeHtml, markdown });
+  }
+
+  const nonEmpty = loadedEntries.filter(e => e.markdown.trim() || _stripHtmlToPlain(e.html));
+  const activeEntries = nonEmpty.length > 0 ? nonEmpty : [loadedEntries[0]];
+
+  const liveRoot = allTreeFolders[0];
+  const rootRef = resolveDefaultRefPdfForFolder(liveRoot.id);
+  const rootPdf = opts?.targetPdf || rootRef?.pdf || S.curPDF || null;
+  const rootTrueId = rootPdf ? canonicalPdfId(rootPdf, S.pdfs || []) : '';
+
+  _analyzeRunId++;
+  const runId = _analyzeRunId;
+
+  _sourceFolder = liveRoot;
+  _sourceFolderHtml = loadedEntries[0]?.html || '';
+  _smartResync = Boolean(opts?.smartResync);
+  _treeRootFolder = liveRoot;
+  _treeGroups = [];
+  _overridePdfDocsById = opts?.targetPdfDocsById || null;
+  _overrideAnnotationsById = opts?.targetAnnotationsById || null;
+  _currentParsed = null;
+  _currentStream = null;
+  _currentMatchResult = null;
+  _currentPdfId = null;
+  _routedStreamCacheByPdfId.clear();
+
+  _targetPdf = rootPdf;
+  _targetTruePdfId = rootTrueId;
+  _targetPdfDoc = opts?.targetPdfDoc || (_isTargetPdfCurrentlyOpen(rootTrueId) ? S.pdfDoc : (_nonOpenPdfDocs.get(rootTrueId) || null));
+  if (Array.isArray(opts?.targetAnnotations)) {
+    _targetAnnotations = opts.targetAnnotations;
+    if (rootTrueId) _targetAnnotations._loadedForPdfId = rootTrueId;
+  } else if (_isTargetPdfCurrentlyOpen(rootTrueId) && Array.isArray(S.annotations)) {
+    _targetAnnotations = S.annotations;
+  } else {
+    _targetAnnotations = [];
+  }
+
+  _hideFallbackPicker();
+  _hideRunResults();
+
+  const inputEl = document.getElementById('ba-input');
+  if (inputEl) {
+    inputEl.value = activeEntries.map(e => e.markdown).filter(Boolean).join('\n\n---\n\n');
+  }
+
+  _populateTargetPdfSelect(rootTrueId);
+  _updateSourceFolderBadge();
+  _updateModalSubtitle();
+  _renderColorSelector();
+  _syncScopeUi();
+  _updateTagOption(computeFolderTopicTag(liveRoot.id, S.folders || []) || liveRoot.name || '');
+  _updateUndoVisibility();
+  _setActiveTab('annotate');
+  _updateInsertButton();
+
+  openModal('mo-bulk-annotate');
+
+  _setBusy(true);
+  try {
+    const streamCacheByPdfId = new Map();
+    const libraryPdfs = _getCanonicalLibraryPdfs().map(c => c.pdf);
+    const groups = [];
+
+    for (let i = 0; i < activeEntries.length; i++) {
+      if (runId !== _analyzeRunId) return;
+      const { folder, html, markdown } = activeEntries[i];
+      const resolvedRef = resolveDefaultRefPdfForFolder(folder.id);
+      const folderPdf = resolvedRef?.pdf || opts?.targetPdf || rootPdf || S.curPDF || null;
+      const folderTruePdfId = folderPdf ? canonicalPdfId(folderPdf, S.pdfs || []) : '';
+      const topicTag = computeFolderTopicTag(folder.id, S.folders || []) || folder.name || '';
+      const syncStatus = getFolderSyncStatus(folder.id, html);
+      const folderSmartResync = Boolean(opts?.smartResync || syncStatus?.state === 'stale');
+
+      let streamEntry = folderTruePdfId ? streamCacheByPdfId.get(folderTruePdfId) : null;
+      if (folderTruePdfId && !streamEntry) {
+        const overrideDoc = opts?.targetPdfDocsById?.[folderTruePdfId]
+          || (folderTruePdfId === rootTrueId ? opts?.targetPdfDoc : null)
+          || null;
+        const pdfDoc = await _loadPdfDocForPdf(folderPdf, folderTruePdfId, { overridePdfDoc: overrideDoc });
+        if (runId !== _analyzeRunId) return;
+
+        const overrideAnns = opts?.targetAnnotationsById?.[folderTruePdfId]
+          || (folderTruePdfId === rootTrueId && Array.isArray(opts?.targetAnnotations) ? opts.targetAnnotations : null);
+        const annotations = await _loadAnnotationsForPdfId(folderTruePdfId, { overrideAnnotations: overrideAnns });
+        if (runId !== _analyzeRunId) return;
+
+        if (pdfDoc) {
+          const { pageFrom, pageTo } = _resolveSearchPageRange(pdfDoc);
+          _setProgress(`Scanning ${folderPdf?.name || 'PDF'} (shared across subfolders)…`);
+          const pagesData = await _extractPagesInRange(pdfDoc, folderTruePdfId, pageFrom, pageTo, runId);
+          if (!pagesData || runId !== _analyzeRunId) return;
+          const stream = buildDocumentTextStream(pagesData);
+          streamEntry = { pdfDoc, stream, annotations, range: { pageFrom, pageTo } };
+        } else {
+          streamEntry = { pdfDoc: null, stream: null, annotations, range: { pageFrom: 1, pageTo: 1 } };
+        }
+        streamCacheByPdfId.set(folderTruePdfId, streamEntry);
+      }
+
+      const parsed = parseCodalAnnotations(markdown || '');
+      const matchableCount = _countParsedMatchableItems(parsed);
+
+      const group = {
+        groupId: folder.id,
+        folder,
+        html,
+        markdown,
+        topicTag,
+        targetPdf: folderPdf,
+        targetPdfId: folderTruePdfId,
+        pdfDoc: streamEntry?.pdfDoc || null,
+        stream: streamEntry?.stream || null,
+        annotations: streamEntry?.annotations || [],
+        range: streamEntry?.range || { pageFrom: 1, pageTo: 1 },
+        smartResync: folderSmartResync,
+        parsed,
+        matchResult: { sections: [], stats: { total: 0, matched: 0, fuzzy: 0, duplicate: 0, unmatched: 0, otherStatute: 0 } },
+        fallbackCollected: null,
+        fallbackSelectedUids: new Set(),
+        fallbackExpanded: false,
+        collapsed: false,
+      };
+
+      if (matchableCount === 0) {
+        const ancestors = await _loadAncestorFoldersForFallback(folder);
+        group.fallbackCollected = collectFallbackProvisionTargets({
+          folderHtml: html,
+          folderName: folder.name || '',
+          ancestors,
+        });
+      } else if (streamEntry?.stream) {
+        const mr = matchCodalSectionsToPdf(parsed, streamEntry.stream, {
+          curPage: _isTargetPdfCurrentlyOpen(folderTruePdfId) ? (S.curPage || 1) : 1,
+          pageFrom: streamEntry.range.pageFrom,
+          pageTo: streamEntry.range.pageTo,
+          existingAnnotations: streamEntry.annotations || [],
+          sourceFolderId: folder.id,
+          combineOverviewAndPermutations: _isCombineNotesEnabled(),
+          measureTextRatio: createCanvasTextRatioMeasurer(),
+          targetPdfName: folderPdf?.name || '',
+          libraryPdfs,
+          smartResync: folderSmartResync,
+        });
+        _namespaceTreeMatchResult(mr, group, folderSmartResync);
+        group.matchResult = mr;
+      }
+
+      groups.push(group);
+    }
+
+    if (runId !== _analyzeRunId) return;
+    _treeGroups = groups;
+
+    if (rootTrueId && streamCacheByPdfId.has(rootTrueId)) {
+      const rootStreamEntry = streamCacheByPdfId.get(rootTrueId);
+      _currentStream = rootStreamEntry.stream;
+      _currentRange = rootStreamEntry.range;
+      _targetPdfDoc = rootStreamEntry.pdfDoc;
+      _targetAnnotations = rootStreamEntry.annotations;
+      _currentPdfId = rootTrueId;
+    }
+
+    _updateSourceFolderBadge();
+    _updateModalSubtitle();
+    _syncScopeUi();
+    _renderPreviewList();
+
+    const s = _recomputeAggregateStats();
+    const otherMsg = s.otherStatute > 0 ? `, ${s.otherStatute} other law` : '';
+    _setProgress(`Tree scan (${groups.length} folder${groups.length === 1 ? '' : 's'}): ${s.matched} exact, ${s.fuzzy} fuzzy, ${s.duplicate} already highlighted, ${s.unmatched} not found${otherMsg}.`);
+  } catch (err) {
+    console.error('[BulkAnnotate] Folder tree analyze error:', err);
+    _setProgress(`Folder tree analysis failed: ${err?.message || err}`, { isError: true });
+    toastError(err, 'Bulk Annotate Folder Tree');
+  } finally {
+    _setBusy(false);
+  }
 }
 
 /**
@@ -2286,11 +3691,30 @@ export function _resetBulkAnnotateStateForTest() {
   _targetAnnotations = [];
   _sourceFolder = null;
   _sourceFolderHtml = '';
+  _smartResync = false;
   _currentParsed = null;
   _currentStream = null;
   _currentMatchResult = null;
   _currentPdfId = null;
   _currentRange = { pageFrom: 1, pageTo: 1 };
+  _treeRootFolder = null;
+  _treeGroups = null;
+  _overridePdfDocsById = null;
+  _overrideAnnotationsById = null;
+  _routedStreamCacheByPdfId.clear();
+  _pendingPick = null;
+  if (_pickKeyHandler && typeof document !== 'undefined') {
+    document.removeEventListener('keydown', _pickKeyHandler);
+  }
+  _pickKeyHandler = null;
+  _undoHistoryOpen = false;
+  S.bulkPickCallback = null;
+  _cleanupPickUi();
+  const histPanel = typeof document !== 'undefined' ? document.getElementById('ba-undo-history-panel') : null;
+  if (histPanel) {
+    histPanel.hidden = true;
+    histPanel.innerHTML = '';
+  }
   _fallbackState = null;
   _lastRunResult = null;
   _lastDupScan = null;
