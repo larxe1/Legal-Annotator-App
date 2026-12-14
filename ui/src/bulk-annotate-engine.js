@@ -3259,7 +3259,7 @@ export function createCanvasTextRatioMeasurer() {
   };
 }
 
-function _buildRectsForRawSpan(stream, rawStart, rawEnd, measureTextRatio) {
+function _buildRectsForRawSpan(stream, rawStart, rawEnd, measureTextRatio, opts = {}) {
   const measurer = typeof measureTextRatio === 'function' ? measureTextRatio : createCanvasTextRatioMeasurer();
   const slices = [];
   let cur = null;
@@ -3319,10 +3319,17 @@ function _buildRectsForRawSpan(stream, rawStart, rawEnd, measureTextRatio) {
 
   const pages = Array.from(perPage.keys()).sort((a, b) => a - b);
   const isMultiPage = pages.length > 1;
+  const skipMarginHeaders = Boolean(opts?.skipMarginHeaders && isMultiPage);
   const finalRects = [];
 
   for (const p of pages) {
-    const rawRects = perPage.get(p) || [];
+    let rawRects = perPage.get(p) || [];
+    if (skipMarginHeaders && rawRects.length > 1) {
+      const bodyRects = rawRects.filter(r => r.y >= 0.06 && r.y <= 0.94);
+      if (bodyRects.length > 0) {
+        rawRects = bodyRects;
+      }
+    }
     const merged = [];
     for (const r of rawRects) {
       const prev = merged[merged.length - 1];
@@ -3463,6 +3470,14 @@ function _findAllAlnumMatchesInRange(stream, alnumQuery, rawMin, rawMax, require
   return hits;
 }
 
+const MATCH_STOP_WORDS = new Set([
+  'the', 'of', 'and', 'to', 'in', 'a', 'an', 'or', 'by', 'for', 'be', 'is', 'are',
+  'was', 'were', 'as', 'with', 'shall', 'that', 'this', 'may', 'not', 'any', 'on',
+  'at', 'it', 'its', 'from', 'has', 'have', 'had', 'if', 'all', 'such', 'which', 'who',
+]);
+
+const TRAILING_HISTORICAL_TAG_RE = /\s*\((?:\d+[a-z]?|n|cir\.[^)]+|as\s+amended[^)]+)\)\.?\s*$/i;
+
 function _fuzzyMatchInRange(stream, queryText, rawMin, rawMax) {
   const qAlnum = _normalizeStringForAlnum(queryText);
   if (!qAlnum) return null;
@@ -3486,17 +3501,19 @@ function _fuzzyMatchInRange(stream, queryText, rawMin, rawMax) {
   }
   if (!winWords.length) return null;
 
-  // Build candidate start indices using anchor words (exact, prefix-3, or edit dist <= 1)
-  const qSet = new Set(qWords);
-  const qPrefixes = new Set(qWords.filter(w => w.length >= 3).map(w => w.slice(0, 3)));
+  // Build candidate start indices using meaningful content words (exact, prefix-3, or edit dist <= 1)
+  const contentWords = qWords.filter(w => w.length >= 3 && !MATCH_STOP_WORDS.has(w));
+  const anchorWords = contentWords.length ? contentWords : qWords;
+  const qSet = new Set(anchorWords);
+  const qPrefixes = new Set(anchorWords.filter(w => w.length >= 3).map(w => w.slice(0, 3)));
   const candidateStarts = new Set();
 
   for (let wi = 0; wi < winWords.length; wi++) {
     const w = winWords[wi].word;
     let isAnchor = qSet.has(w) || (w.length >= 3 && qPrefixes.has(w.slice(0, 3)));
     if (!isAnchor && w.length >= 4) {
-      for (let qi = 0; qi < M; qi++) {
-        if (Math.abs(qWords[qi].length - w.length) <= 1 && _levenshtein(qWords[qi], w) <= 1) {
+      for (let ai = 0; ai < anchorWords.length; ai++) {
+        if (Math.abs(anchorWords[ai].length - w.length) <= 1 && _levenshtein(anchorWords[ai], w) <= 1) {
           isAnchor = true;
           break;
         }
@@ -3648,6 +3665,77 @@ function _matchEllipsisInRange(stream, queryText, rawMin, rawMax) {
   return null;
 }
 
+function _matchAcrossPageBreakInRange(stream, queryText, rawMin, rawMax, { minRecall = 1.0 } = {}) {
+  const qAlnum = _normalizeStringForAlnum(queryText);
+  if (!qAlnum) return null;
+  const qWords = qAlnum.split(' ').filter(Boolean);
+  if (qWords.length < 8) return null;
+
+  const qTotal = qWords.length;
+  const qFreq = new Map();
+  for (const w of qWords) qFreq.set(w, (qFreq.get(w) || 0) + 1);
+
+  const maxSpan = Math.max(queryText.length * 1.6 + 320, 900);
+
+  for (const k of [5, 4]) {
+    if (qWords.length < k * 2) continue;
+    const headQ = qWords.slice(0, k).join(' ');
+    const tailQ = qWords.slice(-k).join(' ');
+    const headHits = _findAllAlnumMatchesInRange(stream, headQ, rawMin, rawMax, true);
+    if (!headHits.length) continue;
+    const tailHits = _findAllAlnumMatchesInRange(stream, tailQ, rawMin, rawMax, true);
+    if (!tailHits.length) continue;
+
+    let best = null;
+    for (const hh of headHits) {
+      const headPage = _getPageAtRawPos(stream, hh.rawStart);
+      for (const th of tailHits) {
+        if (th.rawStart < hh.rawEnd) continue;
+        const spanLen = th.rawEnd - hh.rawStart;
+        if (spanLen > maxSpan) continue;
+        const tailPage = _getPageAtRawPos(stream, Math.max(hh.rawStart, th.rawEnd - 1));
+        if (headPage === null || tailPage === null || tailPage !== headPage + 1) continue;
+
+        const spanAlnum = _normalizeStringForAlnum(stream.rawText.slice(hh.rawStart, th.rawEnd));
+        if (!spanAlnum) continue;
+        const sWords = spanAlnum.split(' ').filter(Boolean);
+        if (sWords.length > qTotal + 35) continue;
+        const remaining = new Map(qFreq);
+        let matched = 0;
+        for (const sw of sWords) {
+          const rem = remaining.get(sw) || 0;
+          if (rem > 0) {
+            matched++;
+            remaining.set(sw, rem - 1);
+          }
+        }
+        const recall = matched / qTotal;
+        if (recall >= minRecall && (!best || spanLen < best.spanLen)) {
+          const isExact = recall >= 0.999;
+          best = {
+            rawStart: hh.rawStart,
+            rawEnd: th.rawEnd,
+            spanLen,
+            confidence: isExact ? 0.95 : Math.round(recall * 1000) / 1000,
+            status: isExact ? 'exact' : 'fuzzy',
+            bridgedPageBreak: true,
+          };
+        }
+      }
+    }
+    if (best) {
+      return {
+        rawStart: best.rawStart,
+        rawEnd: best.rawEnd,
+        confidence: best.confidence,
+        status: best.status,
+        bridgedPageBreak: true,
+      };
+    }
+  }
+  return null;
+}
+
 function _matchFourStages(stream, queryText, rawMin, rawMax, opts = {}) {
   const normQ = _normalizeStringForNorm(queryText);
   if (!normQ) return null;
@@ -3679,15 +3767,42 @@ function _matchFourStages(stream, queryText, rawMin, rawMax, opts = {}) {
     if (s2.length) return pickBestHit(s2);
   }
 
+  // Retry Stages 1 & 2 after stripping trailing historical/circular tags like `(cir. 57-97)`, `(1a)`, `(5a)`, `(n)`
+  const bareQuery = TRAILING_HISTORICAL_TAG_RE.test(queryText)
+    ? queryText.replace(TRAILING_HISTORICAL_TAG_RE, '').trim()
+    : '';
+  if (bareQuery && bareQuery.length >= 6) {
+    const bareNorm = _normalizeStringForNorm(bareQuery);
+    if (bareNorm) {
+      const b1 = _findAllNormMatchesInRange(stream, bareNorm, rawMin, rawMax);
+      if (b1.length) return pickBestHit(b1);
+    }
+    const bareAlnum = _normalizeStringForAlnum(bareQuery);
+    if (bareAlnum) {
+      const b2 = _findAllAlnumMatchesInRange(stream, bareAlnum, rawMin, rawMax, true);
+      if (b2.length) return pickBestHit(b2);
+    }
+  }
+
   // Stage 3: Ellipsis-bridged or `/` clause-joined anchor segment match (up to 2500 chars)
   if (/(?:\.{3,}|…|\/)/.test(queryText)) {
     const s3 = _matchEllipsisInRange(stream, queryText, rawMin, rawMax);
     if (s3) return s3;
   }
 
+  // Stage 3.5: Verbatim page-break bridge across running headers/footers (100% query word recall; never intercepts OCR typos)
+  const s35 = _matchAcrossPageBreakInRange(stream, bareQuery || queryText, rawMin, rawMax, { minRecall: 1.0 })
+    || (bareQuery ? _matchAcrossPageBreakInRange(stream, queryText, rawMin, rawMax, { minRecall: 1.0 }) : null);
+  if (s35) return s35;
+
   // Stage 4: Fuzzy token-window alignment
-  const s4 = _fuzzyMatchInRange(stream, queryText, rawMin, rawMax);
+  const s4 = _fuzzyMatchInRange(stream, bareQuery || queryText, rawMin, rawMax);
   if (s4) return s4;
+
+  // Stage 5: Relaxed page-break bridge when both running header/footer AND minor OCR diffs occur
+  const s5 = _matchAcrossPageBreakInRange(stream, bareQuery || queryText, rawMin, rawMax, { minRecall: 0.85 })
+    || (bareQuery ? _matchAcrossPageBreakInRange(stream, queryText, rawMin, rawMax, { minRecall: 0.85 }) : null);
+  if (s5) return s5;
 
   return null;
 }
@@ -4331,12 +4446,14 @@ function _findClosestPartialMatchInRange(stream, queryText, rawMin, rawMax) {
   }
   if (!winWords.length) return null;
 
-  const qSet = new Set(qWords);
-  const qPrefixes = new Set(qWords.filter(w => w.length >= 3).map(w => w.slice(0, 3)));
+  const contentWords = qWords.filter(w => w.length >= 3 && !MATCH_STOP_WORDS.has(w));
+  const anchorWords = contentWords.length ? contentWords : qWords;
+  const qSet = new Set(anchorWords);
+  const qPrefixes = new Set(anchorWords.filter(w => w.length >= 3).map(w => w.slice(0, 3)));
   const candidateStarts = [];
   const seenStarts = new Set();
 
-  for (let wi = 0; wi < winWords.length && candidateStarts.length < 160; wi++) {
+  for (let wi = 0; wi < winWords.length && candidateStarts.length < 600; wi++) {
     const w = winWords[wi].word;
     if (qSet.has(w) || (w.length >= 3 && qPrefixes.has(w.slice(0, 3)))) {
       for (let off = 0; off <= Math.min(M, 2); off++) {
@@ -4344,7 +4461,7 @@ function _findClosestPartialMatchInRange(stream, queryText, rawMin, rawMax) {
         if (s >= 0 && !seenStarts.has(s)) {
           seenStarts.add(s);
           candidateStarts.push(s);
-          if (candidateStarts.length >= 160) break;
+          if (candidateStarts.length >= 600) break;
         }
       }
     }
@@ -4605,7 +4722,7 @@ export function formatDiagnosticDebugText(items, context = {}) {
 }
 
 function _findNextProvisionBoundary(stream, fromRawPos, maxRawEnd) {
-  const capEnd = Math.min(maxRawEnd, fromRawPos + 12000);
+  const capEnd = Math.min(maxRawEnd, fromRawPos + 24000);
   if (capEnd <= fromRawPos) return fromRawPos;
   const slice = stream.rawText.slice(fromRawPos, capEnd);
   // Look for a subsequent provision header starting on a new line
@@ -4683,7 +4800,7 @@ function _findParagraphSpanInWindow(stream, winStart, winEnd, paragraphKey, opts
 
   const patterns = [
     new RegExp(`(?:^|[\\n:;])[ \\t]*(\\(\\s*${escKey}\\s*\\)\\s+)`, 'i'),
-    new RegExp(`(?:^|[\\s:;])(\\(\\s*${escKey}\\s*\\)\\s+)`, 'i'),
+    new RegExp(`(?:^|[\\s:;\\)])(\\(\\s*${escKey}\\s*\\)\\s+)`, 'i'),
     new RegExp(`(?:^|\\n)[ \\t]*((?:${escKey}[\\.\\)]|\\[${escKey}\\])\\s+)`, 'i'),
   ];
 
@@ -4936,8 +5053,27 @@ function _scoreHeaderCandidate(cand, section, stream, ctx) {
     proximityBonus = 10 * Math.max(0, 1 - Math.abs(candPage - curPage) / span);
   }
 
-  const totalScore = bodyScore + tocPenalty + specificityBonus + orderBonus + ruleBonus + proximityBonus + (cand.confidence || 0) * 5;
+  const prosePenalty = cand.isInlineProseRef ? -80 : 0;
+
+  const totalScore = bodyScore + tocPenalty + prosePenalty + specificityBonus + orderBonus + ruleBonus + proximityBonus + (cand.confidence || 0) * 5;
   return { totalScore, bodyScore, tocPenalty };
+}
+
+function _isInlineProseCitation(stream, rawStart, rawEnd) {
+  const lineStart = Math.max(0, stream.rawText.lastIndexOf('\n', rawStart - 1) + 1);
+  const beforeSameLine = stream.rawText.slice(lineStart, rawStart);
+  const afterText = stream.rawText.slice(rawEnd, Math.min(stream.rawText.length, rawEnd + 40));
+
+  if (/(?:in accordance with|under|pursuant to|provided in|contemplated by|refer(?:ring)? to|see|of|in|by)\s*$/i.test(beforeSameLine)) {
+    return true;
+  }
+  if (/[a-z]\s*$/i.test(beforeSameLine) && beforeSameLine.trim().length > 0 && !/^\s*[\.\:\—\–\-]\s*[A-Z]/.test(afterText)) {
+    return true;
+  }
+  if (!/^\s*[\.\:\—\–\-]/.test(afterText) && /^\s*(?:of\s+this|hereof|thereof|above|below|and\b|or\b|provides?|requires?|states?|applies|governs?)/i.test(afterText)) {
+    return true;
+  }
+  return false;
 }
 
 function _collectHeaderCandidatesInStream(section, stream, scopeRawStart, scopeRawEnd) {
@@ -4947,15 +5083,19 @@ function _collectHeaderCandidatesInStream(section, stream, scopeRawStart, scopeR
   const collected = [];
   const addHit = (hit, isNumberOnly, candIdx) => {
     const trimmedEnd = _trimHeaderSpanEnd(stream, hit.rawStart, hit.rawEnd);
-    // Deduplicate hits overlapping within 35 chars, keeping the more specific / higher-confidence hit
+    const isInlineProseRef = Boolean(isNumberOnly && _isInlineProseCitation(stream, hit.rawStart, hit.rawEnd));
+    // Deduplicate hits overlapping within 35 chars, keeping the more specific / higher-confidence / non-inline hit
     const existing = collected.find(c => Math.abs(c.rawStart - hit.rawStart) <= 35);
     if (existing) {
-      if ((existing.isNumberOnly && !isNumberOnly) || (!existing.isNumberOnly && !isNumberOnly && hit.confidence > existing.confidence)) {
+      const replacesInline = existing.isInlineProseRef && !isInlineProseRef;
+      const upgradesSpecificity = (existing.isNumberOnly && !isNumberOnly) || (!existing.isNumberOnly && !isNumberOnly && hit.confidence > existing.confidence);
+      if (replacesInline || (upgradesSpecificity && !isInlineProseRef)) {
         existing.rawStart = hit.rawStart;
         existing.rawEnd = trimmedEnd;
         existing.confidence = hit.confidence;
         existing.status = hit.status;
         existing.isNumberOnly = isNumberOnly;
+        existing.isInlineProseRef = isInlineProseRef;
         existing.candIdx = candIdx;
       }
       return;
@@ -4966,6 +5106,7 @@ function _collectHeaderCandidatesInStream(section, stream, scopeRawStart, scopeR
       confidence: hit.confidence,
       status: hit.status,
       isNumberOnly,
+      isInlineProseRef,
       candIdx,
     });
   };
@@ -5237,6 +5378,8 @@ export function matchCodalSectionsToPdf(parsed, stream, opts = {}) {
       if (bCand && bEval && bEval.tocPenalty <= -50 && bEval.bodyScore < 20 && expectsBody) {
         rejToc = bCand;
         bCand = null;
+      } else if (bCand && bEval && bCand.isInlineProseRef && bEval.bodyScore < 25) {
+        bCand = null;
       }
       return { bestCand: bCand, rejectedToc: rejToc };
     };
@@ -5438,13 +5581,13 @@ export function matchCodalSectionsToPdf(parsed, stream, opts = {}) {
       continue;
     }
 
-    // Determine sectionWindow = [headerMatch.rawEnd, nextSectionStartOrCap] (capped at +12,000 chars and Roman region end)
+    // Determine sectionWindow = [headerMatch.rawEnd, nextSectionStartOrCap] (capped at +24,000 chars and Roman region end)
     let windowStart = romanReg ? romanReg.rawStart : scopeRawStart;
     let windowEnd = romanReg ? romanReg.rawEnd : scopeRawEnd;
     if (hdrHit) {
       windowStart = hdrHit.rawEnd;
       const capEnd = romanReg ? Math.min(romanReg.rawEnd, scopeRawEnd) : scopeRawEnd;
-      let nextStart = Math.min(capEnd, windowStart + 12000);
+      let nextStart = Math.min(capEnd, windowStart + 24000);
       for (let j = sIdx + 1; j < headerRawMatches.length; j++) {
         const nextHit = headerRawMatches[j];
         if (nextHit && nextHit.rawStart > windowStart) {
@@ -5631,7 +5774,9 @@ export function matchCodalSectionsToPdf(parsed, stream, opts = {}) {
 
       let item;
       if (hit) {
-        const geo = _buildRectsForRawSpan(stream, hit.rawStart, hit.rawEnd, measureTextRatio);
+        const geo = _buildRectsForRawSpan(stream, hit.rawStart, hit.rawEnd, measureTextRatio, {
+          skipMarginHeaders: Boolean(hit.bridgedPageBreak),
+        });
         const matchedText = _cleanMatchedSnippet(stream.rawText, hit.rawStart, hit.rawEnd);
         const dup = _detectDuplicate(geo.rects, geo.pages, matchedText, existingAnnotations, {
           sourceFolderId,
@@ -5787,7 +5932,9 @@ export function matchCodalSectionsToPdf(parsed, stream, opts = {}) {
 
       let item;
       if (hit) {
-        const geo = _buildRectsForRawSpan(stream, hit.rawStart, hit.rawEnd, measureTextRatio);
+        const geo = _buildRectsForRawSpan(stream, hit.rawStart, hit.rawEnd, measureTextRatio, {
+          skipMarginHeaders: Boolean(hit.bridgedPageBreak),
+        });
         const matchedText = _cleanMatchedSnippet(stream.rawText, hit.rawStart, hit.rawEnd);
         const dup = _detectDuplicate(geo.rects, geo.pages, matchedText, existingAnnotations, {
           sourceFolderId,
@@ -6002,7 +6149,9 @@ export function rematchSingleTarget(queryText, stream, opts = {}) {
     );
   }
 
-  const geo = _buildRectsForRawSpan(stream, hit.rawStart, hit.rawEnd, measureTextRatio);
+  const geo = _buildRectsForRawSpan(stream, hit.rawStart, hit.rawEnd, measureTextRatio, {
+    skipMarginHeaders: Boolean(hit.bridgedPageBreak),
+  });
   if (!geo.rects.length) {
     return makeUnmatched(
       _buildUnmatchedDiagnostic({

@@ -1,7 +1,7 @@
 {
-    "version": "1.36.0",
-    "build": 112,
-    "updatedAt": "2026-12-14T12:59:15Z",
-    "downloadUrl": "https://github.com/larxe1/Legal-Annotator-App/releases/latest/download/Legal-Annotator.exe",
-    "notes": "Add Folder & Subfolders Auto-Annotate tree mode, persistent page-token caching, Smart Re-Sync status pills and similarity badges, Clear & Paste clipboard workflow, multi-law detection and routing, interactive Pick on PDF fallback, persistent Undo History, renumbered/range/Constitution codal matching, and slash/ellipsis phrase matching."
+    "version":  "1.36.1",
+    "build":  113,
+    "updatedAt":  "2026-12-14T13:47:09Z",
+    "downloadUrl":  "https://github.com/larxe1/Legal-Annotator-App/releases/latest/download/Legal-Annotator.exe",
+    "notes":  "Fix Rule 111 and long-section auto-annotate matching, cross-page provision header detection, and nested (1a)(b) paragraph matcher accuracy."
 }
