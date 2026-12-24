@@ -24,7 +24,9 @@ import {
   openAmendmentEditorModal,
   drawPageAmendments,
 } from './codal-amendments.js';
+import { shouldSuppressTextUpAfterScroll } from './touch-gesture-engine.js';
 
+let _lastCanvasScrollTs = 0;
 let _amendListenerBound = false;
 function _ensureAmendmentsChangedListener() {
   if (_amendListenerBound || typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
@@ -1261,13 +1263,24 @@ export async function openPDFFromLibrary(pdfFile, retries = 5, opts = {}) {
 
   const scroll = document.getElementById('canvas-scroll');
   _ensureCanvasScrollDelegation();
+  if (scroll && scroll.dataset.scrollTsWired !== '1') {
+    scroll.dataset.scrollTsWired = '1';
+    scroll.addEventListener('scroll', () => {
+      _lastCanvasScrollTs = Date.now();
+    }, { passive: true });
+  }
   if (scroll && scroll.dataset.massTagDelegated !== '1') {
     scroll.dataset.massTagDelegated = '1';
     scroll.addEventListener('mouseup', (e) => {
       if (S.mode === 'text') _handleCanvasScrollTextUp(e);
     });
     scroll.addEventListener('touchend', (e) => {
-      if (S.mode === 'text') setTimeout(() => _handleCanvasScrollTextUp(e), 60);
+      if (S.mode !== 'text') return;
+      if (shouldSuppressTextUpAfterScroll(_lastCanvasScrollTs, Date.now())) return;
+      setTimeout(() => {
+        if (shouldSuppressTextUpAfterScroll(_lastCanvasScrollTs, Date.now())) return;
+        _handleCanvasScrollTextUp(e);
+      }, 60);
     });
   }
   scroll.innerHTML = `<div class="spin-w"><div class="spinner"></div>${retries < 5 ? 'Retrying PDF...' : 'Loading PDF…'}</div>`;
@@ -2108,7 +2121,14 @@ function setupAllListeners(pageNum) {
   if (!_textDone.has(pageNum) && pg.txtLayer) {
     _textDone.add(pageNum);
     pg.txtLayer.addEventListener('mouseup', (e) => { if (S.mode === 'text') onTextUp(pageNum, e); });
-    pg.txtLayer.addEventListener('touchend', (e) => { if (S.mode === 'text') setTimeout(() => onTextUp(pageNum, e), 60); });
+    pg.txtLayer.addEventListener('touchend', (e) => {
+      if (S.mode !== 'text') return;
+      if (shouldSuppressTextUpAfterScroll(_lastCanvasScrollTs, Date.now())) return;
+      setTimeout(() => {
+        if (shouldSuppressTextUpAfterScroll(_lastCanvasScrollTs, Date.now())) return;
+        onTextUp(pageNum, e);
+      }, 60);
+    });
   }
   if (!_boxDone.has(pageNum) && pg.wrap) {
     _boxDone.add(pageNum);
@@ -2651,9 +2671,36 @@ function setupBoxDrag(wrap, pageNum) {
     document.addEventListener('mousemove', mm);
     document.addEventListener('mouseup', mu);
   });
-  wrap.addEventListener('touchstart', e => { if (S.mode !== 'box') return; const t = e.touches[0]; onStart(t.clientX, t.clientY); }, { passive: true });
-  wrap.addEventListener('touchmove',  e => { if (S.mode !== 'box') return; e.preventDefault(); const t = e.touches[0]; onMove(t.clientX, t.clientY); }, { passive: false });
-  wrap.addEventListener('touchend',   e => { if (S.mode !== 'box') return; const t = e.changedTouches[0]; onEnd(t.clientX, t.clientY); });
+  const cancelDrag = () => {
+    dragging = false;
+    sx = undefined;
+    if (ghost) ghost.style.display = 'none';
+  };
+  wrap.addEventListener('touchstart', e => {
+    if (S.mode !== 'box') return;
+    if (e.touches.length !== 1) { cancelDrag(); return; }
+    const t = e.touches[0];
+    onStart(t.clientX, t.clientY);
+  }, { passive: true });
+  wrap.addEventListener('touchmove', e => {
+    if (S.mode !== 'box') return;
+    if (e.touches.length !== 1) { cancelDrag(); return; }
+    if (sx === undefined) return;
+    const t = e.touches[0];
+    if (dragging) {
+      if (e.cancelable) e.preventDefault();
+      onMove(t.clientX, t.clientY);
+    } else {
+      onMove(t.clientX, t.clientY);
+      if (dragging && e.cancelable) e.preventDefault();
+    }
+  }, { passive: false });
+  wrap.addEventListener('touchend', e => {
+    if (S.mode !== 'box' || !dragging) { sx = undefined; return; }
+    const t = e.changedTouches[0];
+    if (t) onEnd(t.clientX, t.clientY);
+  });
+  wrap.addEventListener('touchcancel', cancelDrag);
 }
 
 // ── Helper: keep active PDF highlighted in sidebar ──

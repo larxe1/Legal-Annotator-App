@@ -1,7 +1,7 @@
 {
-    "version":  "1.37.0",
-    "build":  114,
-    "updatedAt":  "2026-12-14T23:04:48Z",
+    "version":  "1.37.1",
+    "build":  115,
+    "updatedAt":  "2026-12-24T07:20:21Z",
     "downloadUrl":  "https://github.com/larxe1/Legal-Annotator-App/releases/latest/download/Legal-Annotator.exe",
-    "notes":  "Add Amended Codal Overlay for out-of-date reference PDFs with floating reader card, hover toggle, and auto-annotate overlay reuse; support renumbered (formerly Sec. N) provision headers; speed up Clear and Paste and fuzzy matching."
+    "notes":  "Fix accidental highlighting during iPad finger scrolling with scroll-safe Hold-to-Highlight, automatic Apple Pencil detection, scroll-cooldown guards, and updated offline cache."
 }
