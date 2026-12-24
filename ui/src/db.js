@@ -13,6 +13,14 @@ import { broadcastSync } from './sync.js';
 import { safeDbWrite, enqueueAction } from './outbox.js';
 import { safeStorageSet, safeStorageGet, safeStorageRemove, scheduleDebouncedLocalAnnsSave, isNetworkError } from './storage.js';
 import { logNotepadDiagnostic } from './diag.js';
+import {
+  normalizeCoreCodals,
+  normalizeSemestersState,
+  computeArchivedSubjectIds,
+  planArchiveTermToggle,
+  planSubjectArchiveSync,
+  planSafeDeletionReparents,
+} from './semester-engine.js';
 
 // Inline sync helpers (avoids circular dep with ui.js)
 const _el = id => document.getElementById(id);
@@ -29,9 +37,12 @@ const ARCHIVED_SUBJECTS_SETTING_KEY = 'archived_subjects_v1';
 const GROUP_NOTES_SETTING_KEY = 'subject_group_notes_v1';
 const CODAL_DEFAULT_PDFS_SETTING_KEY = 'codal_default_pdfs_v1';
 const LOCAL_CODAL_DEFAULT_PDFS_KEY = 'local_codal_default_pdfs_v1';
+export const CORE_CODALS_SETTING_KEY = 'core_codals_v1';
+export const SEMESTERS_SETTING_KEY = 'semesters_v1';
 const DEFAULT_PAGE_SYNC_COOLDOWN_MS = 10 * 60 * 1000;
 const FOLDER_META_COLS = 'id, subject_id, name, folder_type, sort_order, created_at, parent_folder_id';
 let _lastDefaultPageSyncAt = 0;
+let _folderIdSeq = 0;
 
 function _stripFolderNotesForSnapshot(folders) {
   return (folders || []).map(f => {
@@ -67,7 +78,7 @@ export function applyArchivedSubjectsList(ids) {
   return S.archivedSubjects;
 }
 
-/** Archive or unarchive a subject non-destructively (persists to app_settings + localStorage + BroadcastChannel). */
+/** Archive or unarchive a subject non-destructively (persists to app_settings + localStorage + BroadcastChannel, synced with semesters_v1). */
 export async function setSubjectArchived(subjId, archived) {
   if (!subjId || typeof subjId !== 'string') return false;
   const cleanId = subjId.trim();
@@ -75,15 +86,23 @@ export async function setSubjectArchived(subjId, archived) {
   if (!(S.archivedSubjects instanceof Set)) {
     S.archivedSubjects = new Set();
   }
-  if (archived) {
-    S.archivedSubjects.add(cleanId);
-  } else {
-    S.archivedSubjects.delete(cleanId);
+  const plan = planSubjectArchiveSync({
+    semestersState: S.semesters,
+    currentArchivedIds: [...S.archivedSubjects],
+    subjectId: cleanId,
+    archived: Boolean(archived),
+  });
+  S.archivedSubjects = new Set(plan.archivedSubjectIds);
+  S.semesters = plan.semestersState;
+  safeStorageSet(ARCHIVED_SUBJECTS_SETTING_KEY, JSON.stringify(plan.archivedSubjectIds));
+  safeStorageSet(SEMESTERS_SETTING_KEY, JSON.stringify(plan.semestersState));
+  await dbSetSetting(ARCHIVED_SUBJECTS_SETTING_KEY, JSON.stringify(plan.archivedSubjectIds));
+  await dbSetSetting(SEMESTERS_SETTING_KEY, JSON.stringify(plan.semestersState));
+  broadcastSync({ type: 'archived_subjects_changed', ids: plan.archivedSubjectIds });
+  broadcastSync({ type: 'semesters_changed', state: plan.semestersState });
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+    window.dispatchEvent(new CustomEvent('la:semesters-changed', { detail: { source: 'local' } }));
   }
-  const ids = [...S.archivedSubjects];
-  safeStorageSet(ARCHIVED_SUBJECTS_SETTING_KEY, JSON.stringify(ids));
-  await dbSetSetting(ARCHIVED_SUBJECTS_SETTING_KEY, JSON.stringify(ids));
-  broadcastSync({ type: 'archived_subjects_changed', ids });
   return true;
 }
 
@@ -216,6 +235,165 @@ export async function dbSaveCodalDefaultPdfs(map, { source = 'local' } = {}) {
   return cleanMap;
 }
 
+// ── Core Codals State (timestamp-wins merge) ──
+function _canonicalPdfIdInDb(pdfOrId) {
+  const startId = typeof pdfOrId === 'string'
+    ? pdfOrId.trim()
+    : (pdfOrId?.linked_pdf_id || pdfOrId?.id || '').trim();
+  if (!startId) return '';
+  const visited = new Set();
+  let currId = startId;
+  while (currId) {
+    if (visited.has(currId)) return currId;
+    visited.add(currId);
+    const pdf = (S.pdfs || []).find(p => p && p.id === currId);
+    if (!pdf || !pdf.linked_pdf_id) return currId;
+    currId = String(pdf.linked_pdf_id).trim();
+  }
+  return startId;
+}
+
+export function applyCoreCodalsState(raw) {
+  const cur = normalizeCoreCodals(S.coreCodals);
+  const incoming = normalizeCoreCodals(raw);
+  if (incoming.updatedAt < cur.updatedAt) {
+    S.coreCodals = cur;
+    return cur;
+  }
+  if (incoming.updatedAt === 0 && cur.updatedAt === 0 && incoming.pdfIds.length === 0 && cur.pdfIds.length > 0) {
+    S.coreCodals = cur;
+    return cur;
+  }
+  S.coreCodals = incoming;
+  safeStorageSet(CORE_CODALS_SETTING_KEY, JSON.stringify(incoming));
+  return incoming;
+}
+
+export async function dbSaveCoreCodals(next, { source = 'local' } = {}) {
+  const prevTs = Number(S.coreCodals?.updatedAt) || 0;
+  let parsed = next;
+  if (typeof next === 'string') {
+    try { parsed = JSON.parse(next); } catch { parsed = null; }
+  }
+  const candidate = (parsed && typeof parsed === 'object' && !Array.isArray(parsed))
+    ? { ...parsed }
+    : { pdfIds: [] };
+  const rawTs = Number(candidate.updatedAt);
+  if (!Number.isFinite(rawTs) || rawTs <= prevTs) {
+    candidate.updatedAt = Math.max(Date.now(), prevTs + 1);
+  }
+  const clean = applyCoreCodalsState(candidate);
+  await dbSetSetting(CORE_CODALS_SETTING_KEY, JSON.stringify(clean));
+  broadcastSync({ type: 'core_codals_changed', state: clean });
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+    window.dispatchEvent(new CustomEvent('la:core-codals-changed', { detail: { source } }));
+  }
+  return clean;
+}
+
+export async function setCoreCodalPinned(pdfId, pinned) {
+  const canonId = _canonicalPdfIdInDb(pdfId);
+  if (!canonId) return normalizeCoreCodals(S.coreCodals);
+  const cur = normalizeCoreCodals(S.coreCodals);
+  const set = new Set(cur.pdfIds);
+  if (pinned) {
+    set.add(canonId);
+  } else {
+    set.delete(canonId);
+  }
+  return dbSaveCoreCodals({ updatedAt: Math.max(Date.now(), cur.updatedAt + 1), pdfIds: [...set] });
+}
+
+// ── Semesters State (timestamp-wins merge) ──
+export function applySemestersState(raw) {
+  const legacyIds = S.archivedSubjects instanceof Set ? [...S.archivedSubjects] : [];
+  const cur = normalizeSemestersState(S.semesters, legacyIds);
+  if (raw === null || raw === undefined) {
+    S.semesters = cur;
+    return cur;
+  }
+  const incoming = normalizeSemestersState(raw, legacyIds);
+  if (incoming.updatedAt < cur.updatedAt) {
+    S.semesters = cur;
+    return cur;
+  }
+  if (
+    incoming.updatedAt === 0 &&
+    cur.updatedAt === 0 &&
+    incoming.terms.length === 0 &&
+    cur.terms.length > 0
+  ) {
+    S.semesters = cur;
+    return cur;
+  }
+  S.semesters = incoming;
+  safeStorageSet(SEMESTERS_SETTING_KEY, JSON.stringify(incoming));
+  return incoming;
+}
+
+export async function dbSaveSemesters(next, { syncArchived = true, archivedSubjectIds = null, source = 'local' } = {}) {
+  const prevTs = Number(S.semesters?.updatedAt) || 0;
+  let parsed = next;
+  if (typeof next === 'string') {
+    try { parsed = JSON.parse(next); } catch { parsed = null; }
+  }
+  const candidate = (parsed && typeof parsed === 'object' && !Array.isArray(parsed))
+    ? { ...parsed }
+    : { terms: [], activeTermId: null, coreCodalSubjectIds: [] };
+  const rawTs = Number(candidate.updatedAt);
+  if (!Number.isFinite(rawTs) || rawTs <= prevTs) {
+    candidate.updatedAt = Math.max(Date.now(), prevTs + 1);
+  }
+  const clean = applySemestersState(candidate);
+  await dbSetSetting(SEMESTERS_SETTING_KEY, JSON.stringify(clean));
+  broadcastSync({ type: 'semesters_changed', state: clean });
+
+  if (syncArchived) {
+    const nextArchIds = Array.isArray(archivedSubjectIds)
+      ? [...new Set(archivedSubjectIds.filter(id => typeof id === 'string' && id.trim()))]
+      : computeArchivedSubjectIds(clean, S.archivedSubjects instanceof Set ? [...S.archivedSubjects] : []);
+    applyArchivedSubjectsList(nextArchIds);
+    await dbSetSetting(ARCHIVED_SUBJECTS_SETTING_KEY, JSON.stringify(nextArchIds));
+    broadcastSync({ type: 'archived_subjects_changed', ids: nextArchIds });
+  }
+
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+    window.dispatchEvent(new CustomEvent('la:semesters-changed', { detail: { source } }));
+  }
+  return clean;
+}
+
+export async function dbApplyStartNewSemester(planResult) {
+  if (!planResult || typeof planResult !== 'object') return null;
+  const saved = await dbSaveSemesters(planResult.semestersState, {
+    syncArchived: true,
+    archivedSubjectIds: Array.isArray(planResult.archivedSubjectIds) ? planResult.archivedSubjectIds : null,
+    source: 'start_new_semester',
+  });
+  return {
+    semestersState: saved,
+    archivedSubjectIds: S.archivedSubjects instanceof Set ? [...S.archivedSubjects] : [],
+  };
+}
+
+export async function dbSetTermArchived(termId, archived) {
+  const plan = planArchiveTermToggle({
+    semestersState: S.semesters,
+    currentArchivedIds: S.archivedSubjects instanceof Set ? [...S.archivedSubjects] : [],
+    termId,
+    archived: Boolean(archived),
+  });
+  const saved = await dbSaveSemesters(plan.semestersState, {
+    syncArchived: true,
+    archivedSubjectIds: plan.archivedSubjectIds,
+    source: 'term_toggle',
+  });
+  return {
+    semestersState: saved,
+    archivedSubjectIds: S.archivedSubjects instanceof Set ? [...S.archivedSubjects] : [],
+  };
+}
+
 // ── Load all library data (with offline local snapshot restore) ──
 export async function dbLoad(retries = 3, opts = {}) {
   const includeFolderNotes = !!opts?.includeFolderNotes;
@@ -223,7 +401,7 @@ export async function dbLoad(retries = 3, opts = {}) {
   try {
     if (typeof navigator !== 'undefined' && navigator.onLine === false) throw new Error('OFFLINE');
     const folderCols = includeFolderNotes ? '*' : FOLDER_META_COLS;
-    const [s, f, p, c, arch, gnotes, codalDefs] = await Promise.all([
+    const [s, f, p, c, arch, gnotes, codalDefs, coreCodalsRes, semestersRes] = await Promise.all([
       dbFetchAll(() => db.from('subjects').select('*').order('created_at').order('id')),
       dbFetchAll(() => db.from('folders').select(folderCols).order('sort_order').order('created_at').order('id')),
       dbFetchAll(() => db.from('pdf_files').select('*').order('created_at').order('id')),
@@ -231,6 +409,8 @@ export async function dbLoad(retries = 3, opts = {}) {
       db.from('app_settings').select('value').eq('key', ARCHIVED_SUBJECTS_SETTING_KEY).maybeSingle().then(r => r, err => ({ error: err })),
       db.from('app_settings').select('value').eq('key', GROUP_NOTES_SETTING_KEY).maybeSingle().then(r => r, err => ({ error: err })),
       db.from('app_settings').select('value').eq('key', CODAL_DEFAULT_PDFS_SETTING_KEY).maybeSingle().then(r => r, err => ({ error: err })),
+      db.from('app_settings').select('value').eq('key', CORE_CODALS_SETTING_KEY).maybeSingle().then(r => r, err => ({ error: err })),
+      db.from('app_settings').select('value').eq('key', SEMESTERS_SETTING_KEY).maybeSingle().then(r => r, err => ({ error: err })),
     ]);
     const firstErr = s.error || f.error || p.error || c.error;
     if (firstErr) {
@@ -293,6 +473,34 @@ export async function dbLoad(retries = 3, opts = {}) {
           typeof CustomEvent === 'function'
         ) {
           window.dispatchEvent(new CustomEvent('la:codal-default-pdfs-changed', { detail: { source: 'sync' } }));
+        }
+      } catch {}
+    }
+    if (coreCodalsRes && !coreCodalsRes.error && coreCodalsRes.data && typeof coreCodalsRes.data.value === 'string') {
+      try {
+        const prevUpdatedAt = Number(S.coreCodals?.updatedAt) || 0;
+        const merged = applyCoreCodalsState(coreCodalsRes.data.value);
+        if (
+          merged.updatedAt > prevUpdatedAt &&
+          typeof window !== 'undefined' &&
+          typeof window.dispatchEvent === 'function' &&
+          typeof CustomEvent === 'function'
+        ) {
+          window.dispatchEvent(new CustomEvent('la:core-codals-changed', { detail: { source: 'sync' } }));
+        }
+      } catch {}
+    }
+    if (semestersRes && !semestersRes.error && semestersRes.data && typeof semestersRes.data.value === 'string') {
+      try {
+        const prevUpdatedAt = Number(S.semesters?.updatedAt) || 0;
+        const merged = applySemestersState(semestersRes.data.value);
+        if (
+          merged.updatedAt > prevUpdatedAt &&
+          typeof window !== 'undefined' &&
+          typeof window.dispatchEvent === 'function' &&
+          typeof CustomEvent === 'function'
+        ) {
+          window.dispatchEvent(new CustomEvent('la:semesters-changed', { detail: { source: 'sync' } }));
         }
       } catch {}
     }
@@ -379,6 +587,10 @@ export async function dbLoad(retries = 3, opts = {}) {
           if (rawGn) applySubjectGroupNotesMap(rawGn);
           const rawCodalDefs = safeStorageGet(LOCAL_CODAL_DEFAULT_PDFS_KEY);
           if (rawCodalDefs) applyCodalDefaultPdfsMap(rawCodalDefs);
+          const rawCoreCodals = safeStorageGet(CORE_CODALS_SETTING_KEY);
+          if (rawCoreCodals) applyCoreCodalsState(rawCoreCodals);
+          const rawSemesters = safeStorageGet(SEMESTERS_SETTING_KEY);
+          if (rawSemesters) applySemestersState(rawSemesters);
         } catch {}
         syncOK(navigator.onLine ? 'Local Cache (DB Sync Error)' : 'Offline Mode (Local Cache)');
         console.log('[DB] Restored library from local offline snapshot');
@@ -521,14 +733,64 @@ export async function purgePdfData(pdfId, driveFileId = null) {
   await safeDbWrite(db, 'drawings', 'delete', null, { pdf_file_id: cleanId });
   await safeDbWrite(db, 'pdf_bookmarks', 'delete', null, { pdf_file_id: cleanId });
   await safeDbWrite(db, 'pdf_notes', 'delete', null, { pdf_id: cleanId });
+  await safeDbWrite(db, 'codal_amendments', 'delete', null, { pdf_file_id: cleanId });
   await safeDbWrite(db, 'pdf_files', 'delete', null, { id: cleanId });
+  await safeDbWrite(db, 'app_settings', 'delete', null, { key: 'pdf_tags_v1_' + cleanId });
 
   // 3. Clear local storage cache keys for this PDF
   safeStorageRemove('local_anns_' + cleanId);
   safeStorageRemove('local_bms_' + cleanId);
+  safeStorageRemove('local_draws_' + cleanId);
   safeStorageRemove('local_drawings_' + cleanId);
   safeStorageRemove('local_notepad_' + cleanId);
   safeStorageRemove('local_digest_' + cleanId);
+  safeStorageRemove('local_amendments_' + cleanId);
+  safeStorageRemove('local_pdf_tags_v1_' + cleanId);
+
+  // 3b. Evict in-memory amendment cache and IndexedDB text index (skip for shortcuts so surviving master cache stays intact)
+  const isShortcut = Boolean((S.pdfs || []).find(p => p && p.id === cleanId)?.linked_pdf_id);
+  if (!isShortcut) {
+    try {
+      await import('./codal-amendments.js').then(m => m.evictCodalAmendmentsCache?.(cleanId)).catch(() => {});
+    } catch {}
+    try {
+      await import('./pdfcache.js').then(m => m.deleteCachedPdfTextIndex?.(cleanId)).catch(() => {});
+    } catch {}
+  }
+
+  // 3c. Prune deleted PDF ID from Core Codals and Default Reference PDFs
+  try {
+    const curCore = normalizeCoreCodals(S.coreCodals);
+    if (curCore.pdfIds.includes(cleanId)) {
+      await dbSaveCoreCodals({
+        updatedAt: Math.max(Date.now(), curCore.updatedAt + 1),
+        pdfIds: curCore.pdfIds.filter(id => id !== cleanId),
+      }, { source: 'purge' });
+    }
+  } catch {}
+  try {
+    const curDefs = _normalizeCodalDefaultPdfsMap(S.codalDefaultPdfs);
+    if (curDefs) {
+      let defsChanged = false;
+      const nextSubjs = {};
+      for (const [k, v] of Object.entries(curDefs.subjects)) {
+        if (v === cleanId) defsChanged = true;
+        else nextSubjs[k] = v;
+      }
+      const nextFolds = {};
+      for (const [k, v] of Object.entries(curDefs.folders)) {
+        if (v === cleanId) defsChanged = true;
+        else nextFolds[k] = v;
+      }
+      if (defsChanged) {
+        await dbSaveCodalDefaultPdfs({
+          updatedAt: Math.max(Date.now(), curDefs.updatedAt + 1),
+          subjects: nextSubjs,
+          folders: nextFolds,
+        }, { source: 'purge' });
+      }
+    }
+  } catch {}
 
   // 4. If Google Drive file ID is provided, clean up Drive & local PDF file cache
   if (driveFileId) {
@@ -540,22 +802,65 @@ export async function purgePdfData(pdfId, driveFileId = null) {
   }
 }
 
+async function _executeSafeDeletionReparents(reparents) {
+  const reparentedShortcutIds = new Set();
+  for (const rep of (reparents || [])) {
+    const master = rep.masterPdf;
+    const survivor = rep.survivorShortcut;
+    if (!master || !survivor) continue;
+    await safeDbWrite(db, 'pdf_files', 'update', {
+      folder_id: rep.newFolderId,
+      sort_order: rep.newSortOrder,
+      name: rep.newName,
+    }, { id: master.id });
+    await safeDbWrite(db, 'pdf_files', 'delete', null, { id: survivor.id });
+    const memMaster = S.pdfs.find(p => p.id === master.id);
+    if (memMaster) {
+      memMaster.folder_id = rep.newFolderId;
+      memMaster.sort_order = rep.newSortOrder;
+      memMaster.name = rep.newName;
+    }
+    if (S.curPDF && S.curPDF.id === survivor.id) {
+      S.curPDF = memMaster || { ...master, folder_id: rep.newFolderId, sort_order: rep.newSortOrder, name: rep.newName };
+    }
+    S.pdfs = S.pdfs.filter(p => p.id !== survivor.id);
+    reparentedShortcutIds.add(survivor.id);
+    driveSyncPdfLocation(memMaster || { ...master, folder_id: rep.newFolderId, sort_order: rep.newSortOrder, name: rep.newName }).catch(() => {});
+  }
+  return reparentedShortcutIds;
+}
+
 export async function dbDelSubject(id) {
   if (!id || typeof id !== 'string') return;
   const cleanId = id.trim();
 
   // Get all folder IDs under this subject
   const fids = S.folders.filter(f => f.subject_id === cleanId).map(f => f.id);
-  // Get all PDF IDs under those folders
+  // Get all PDFs under those folders
   const pdfsToDelete = S.pdfs.filter(p => fids.includes(p.folder_id));
-  const deletingIds = new Set(pdfsToDelete.map(p => p.id));
 
-  // Purge each child PDF modularly (only delete Drive file if not a shortcut to a surviving PDF)
-  for (const pdf of pdfsToDelete) {
-    const stillUsedOutside = pdf.drive_file_id && S.pdfs.some(
-      other => !deletingIds.has(other.id) && other.drive_file_id === pdf.drive_file_id
+  // Reparent masters that still have surviving shortcuts outside this subject
+  const plan = planSafeDeletionReparents({
+    deletingPdfIds: pdfsToDelete.map(p => p.id),
+    allPdfs: S.pdfs,
+  });
+  const reparentedShortcutIds = await _executeSafeDeletionReparents(plan.reparents);
+
+  // Purge non-reparented shortcuts (never touches their master)
+  for (const scId of plan.shortcutIdsToDelete) {
+    if (!reparentedShortcutIds.has(scId)) {
+      await purgePdfData(scId, null);
+    }
+  }
+
+  // Only purge master PDFs with zero surviving shortcuts
+  const allDeletingIds = new Set([...plan.safeToPurgePdfIds, ...plan.shortcutIdsToDelete]);
+  for (const pid of plan.safeToPurgePdfIds) {
+    const pdf = S.pdfs.find(p => p.id === pid);
+    const stillUsedOutside = pdf?.drive_file_id && S.pdfs.some(
+      other => !allDeletingIds.has(other.id) && other.drive_file_id === pdf.drive_file_id
     );
-    await purgePdfData(pdf.id, (!pdf.linked_pdf_id && !stillUsedOutside) ? pdf.drive_file_id : null);
+    await purgePdfData(pid, (!pdf?.linked_pdf_id && pdf?.drive_file_id && !stillUsedOutside) ? pdf.drive_file_id : null);
   }
 
   // Delete child folders and the subject itself
@@ -564,24 +869,81 @@ export async function dbDelSubject(id) {
   }
   await safeDbWrite(db, 'subjects', 'delete', null, { id: cleanId });
 
-  const pids = pdfsToDelete.map(p => p.id);
-  S.pdfs     = S.pdfs.filter(p => !pids.includes(p.id));
+  S.pdfs     = S.pdfs.filter(p => !allDeletingIds.has(p.id));
   S.folders  = S.folders.filter(f => f.subject_id !== cleanId);
   S.subjects = S.subjects.filter(x => x.id !== cleanId);
-  if (S.archivedSubjects instanceof Set && S.archivedSubjects.has(cleanId)) {
-    await setSubjectArchived(cleanId, false);
+  if (S.folderNotesMap) {
+    let mapChanged = false;
+    for (const fid of fids) {
+      if (S.folderNotesMap[fid]) {
+        delete S.folderNotesMap[fid];
+        mapChanged = true;
+      }
+    }
+    if (mapChanged) safeStorageSet('local_folder_notes_map', JSON.stringify(S.folderNotesMap));
   }
+
+  // Prune deleted subject & its folders from S.semesters and S.codalDefaultPdfs
+  try {
+    const curSem = normalizeSemestersState(S.semesters);
+    let semChanged = false;
+    const nextTerms = curSem.terms.map(t => {
+      if (t.subjectIds.includes(cleanId)) {
+        semChanged = true;
+        return { ...t, subjectIds: t.subjectIds.filter(sid => sid !== cleanId) };
+      }
+      return t;
+    });
+    const nextCoreSubjs = curSem.coreCodalSubjectIds.filter(sid => sid !== cleanId);
+    if (nextCoreSubjs.length !== curSem.coreCodalSubjectIds.length) semChanged = true;
+    const wasArchived = S.archivedSubjects instanceof Set && S.archivedSubjects.has(cleanId);
+    if (semChanged || wasArchived) {
+      const nextArch = (S.archivedSubjects instanceof Set ? [...S.archivedSubjects] : []).filter(sid => sid !== cleanId);
+      await dbSaveSemesters({
+        ...curSem,
+        updatedAt: Math.max(Date.now(), curSem.updatedAt + 1),
+        terms: nextTerms,
+        coreCodalSubjectIds: nextCoreSubjs,
+      }, { syncArchived: true, archivedSubjectIds: nextArch, source: 'delete_subject' });
+    }
+  } catch {}
+  try {
+    const curDefs = _normalizeCodalDefaultPdfsMap(S.codalDefaultPdfs);
+    if (curDefs) {
+      let defsChanged = false;
+      const nextSubjs = { ...curDefs.subjects };
+      if (Object.prototype.hasOwnProperty.call(nextSubjs, cleanId)) {
+        delete nextSubjs[cleanId];
+        defsChanged = true;
+      }
+      const nextFolds = { ...curDefs.folders };
+      for (const fid of fids) {
+        if (Object.prototype.hasOwnProperty.call(nextFolds, fid)) {
+          delete nextFolds[fid];
+          defsChanged = true;
+        }
+      }
+      if (defsChanged) {
+        await dbSaveCodalDefaultPdfs({
+          updatedAt: Math.max(Date.now(), curDefs.updatedAt + 1),
+          subjects: nextSubjs,
+          folders: nextFolds,
+        }, { source: 'delete_subject' });
+      }
+    }
+  } catch {}
+
   broadcastSync({ type: 'LIBRARY_CHANGED' });
   scheduleDriveOrganize(600);
 }
 
 // ── Folders ──
-export async function dbCreateFolder(subject_id, name, folder_type = 'custom', parent_folder_id = null) {
+export async function dbCreateFolder(subject_id, name, folder_type = 'custom', parent_folder_id = null, opts = {}) {
   if (!subject_id && parent_folder_id) {
     const par = S.folders.find(f => f.id === parent_folder_id);
     if (par) subject_id = par.subject_id;
   }
-  const id = 'fold_' + Date.now();
+  const id = 'fold_' + Date.now() + '_' + (++_folderIdSeq) + '_' + Math.random().toString(36).slice(2, 6);
   
   const sibFolds = S.folders.filter(f => f.parent_folder_id === parent_folder_id && f.subject_id === subject_id);
   const sibPdfs = parent_folder_id ? S.pdfs.filter(p => p.folder_id === parent_folder_id) : [];
@@ -609,7 +971,9 @@ export async function dbCreateFolder(subject_id, name, folder_type = 'custom', p
   }
 
   broadcastSync({ type: 'LIBRARY_CHANGED' });
-  driveResolveFolderPath(id).catch(() => {});
+  if (!opts?.skipDriveSync) {
+    driveResolveFolderPath(id).catch(() => {});
+  }
   return id;
 }
 
@@ -696,14 +1060,29 @@ export async function dbDelFolder(id) {
   }
   const allFoldIds = collectFolderIds(cleanId);
   const pdfsToDelete = S.pdfs.filter(p => allFoldIds.includes(p.folder_id));
-  const deletingIds = new Set(pdfsToDelete.map(p => p.id));
 
-  // Purge each child PDF modularly
-  for (const pdf of pdfsToDelete) {
-    const stillUsedOutside = pdf.drive_file_id && S.pdfs.some(
-      other => !deletingIds.has(other.id) && other.drive_file_id === pdf.drive_file_id
+  // Reparent masters that still have surviving shortcuts outside this folder subtree
+  const plan = planSafeDeletionReparents({
+    deletingPdfIds: pdfsToDelete.map(p => p.id),
+    allPdfs: S.pdfs,
+  });
+  const reparentedShortcutIds = await _executeSafeDeletionReparents(plan.reparents);
+
+  // Purge non-reparented shortcuts (never touches their master)
+  for (const scId of plan.shortcutIdsToDelete) {
+    if (!reparentedShortcutIds.has(scId)) {
+      await purgePdfData(scId, null);
+    }
+  }
+
+  // Only purge master PDFs with zero surviving shortcuts
+  const allDeletingIds = new Set([...plan.safeToPurgePdfIds, ...plan.shortcutIdsToDelete]);
+  for (const pid of plan.safeToPurgePdfIds) {
+    const pdf = S.pdfs.find(p => p.id === pid);
+    const stillUsedOutside = pdf?.drive_file_id && S.pdfs.some(
+      other => !allDeletingIds.has(other.id) && other.drive_file_id === pdf.drive_file_id
     );
-    await purgePdfData(pdf.id, (!pdf.linked_pdf_id && !stillUsedOutside) ? pdf.drive_file_id : null);
+    await purgePdfData(pid, (!pdf?.linked_pdf_id && pdf?.drive_file_id && !stillUsedOutside) ? pdf.drive_file_id : null);
   }
 
   // Delete all descendant folders (deepest first) + self
@@ -711,7 +1090,7 @@ export async function dbDelFolder(id) {
     await safeDbWrite(db, 'folders', 'delete', null, { id: fid });
   }
 
-  S.pdfs    = S.pdfs.filter(p => !allFoldIds.includes(p.folder_id));
+  S.pdfs    = S.pdfs.filter(p => !allDeletingIds.has(p.id) && !allFoldIds.includes(p.folder_id));
   S.folders = S.folders.filter(f => !allFoldIds.includes(f.id));
   if (S.folderNotesMap) {
     let mapChanged = false;
@@ -725,6 +1104,26 @@ export async function dbDelFolder(id) {
       safeStorageSet('local_folder_notes_map', JSON.stringify(S.folderNotesMap));
     }
   }
+  try {
+    const curDefs = _normalizeCodalDefaultPdfsMap(S.codalDefaultPdfs);
+    if (curDefs) {
+      let defsChanged = false;
+      const nextFolds = { ...curDefs.folders };
+      for (const fid of allFoldIds) {
+        if (Object.prototype.hasOwnProperty.call(nextFolds, fid)) {
+          delete nextFolds[fid];
+          defsChanged = true;
+        }
+      }
+      if (defsChanged) {
+        await dbSaveCodalDefaultPdfs({
+          updatedAt: Math.max(Date.now(), curDefs.updatedAt + 1),
+          subjects: curDefs.subjects,
+          folders: nextFolds,
+        }, { source: 'delete_folder' });
+      }
+    }
+  } catch {}
   broadcastSync({ type: 'LIBRARY_CHANGED' });
   scheduleDriveOrganize(600);
 }

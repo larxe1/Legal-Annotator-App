@@ -10306,4 +10306,847 @@ body.theme-paper #ba-target-pdf-bar {
   background: rgba(219, 139, 85, 0.16);
 }
 
+/* ═══════════════════════════════════════════════════════════════
+   CORE CODALS SHELF, PAST SEMESTERS, BACKLINKS & WIZARDS (v1.38)
+   ═══════════════════════════════════════════════════════════════ */
+
+/* ── Core Codals Pinned Shelf (#core-codals-shelf) ── */
+.core-codals-shelf {
+  margin: 4px 6px 6px;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-m);
+  background: var(--surface-2);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  flex-shrink: 0;
+}
+.core-codals-shelf[hidden] {
+  display: none !important;
+}
+[data-skin="casebook"] .core-codals-shelf {
+  background: rgba(255, 255, 255, 0.025);
+  border-color: var(--cb-rule, var(--border));
+}
+.core-codals-shelf__hd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 1px 4px 3px;
+  font-family: var(--font-ui);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--gold, var(--accent));
+}
+.core-codals-shelf__title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.core-codals-shelf__title .icon {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+}
+.core-codals-shelf__count {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--ink-muted, var(--muted));
+  font-variant-numeric: tabular-nums;
+}
+.core-codals-shelf__list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 148px;
+  overflow-y: auto;
+}
+.core-codal-row,
+.core-codals-shelf__row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  padding: 4px 6px;
+  border-radius: var(--radius-s);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  line-height: 1.25;
+  text-align: left;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+.core-codal-row:hover,
+.core-codals-shelf__row:hover {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 35%, transparent);
+}
+.core-codal-row.active,
+.core-codals-shelf__row.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--ink);
+  font-weight: 600;
+}
+.core-codal-icon,
+.core-codals-shelf__icon {
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+  color: var(--gold, var(--accent));
+}
+.core-codal-name,
+.core-codals-shelf__name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.core-codal-unpin,
+.core-codals-shelf__unpin {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-s);
+  background: transparent;
+  color: var(--ink-subtle, var(--muted));
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0;
+  flex-shrink: 0;
+  transition: opacity 120ms ease, background 120ms ease, color 120ms ease;
+}
+.core-codal-row:hover .core-codal-unpin,
+.core-codal-row:focus-within .core-codal-unpin,
+.core-codals-shelf__row:hover .core-codals-shelf__unpin,
+.core-codals-shelf__row:focus-within .core-codals-shelf__unpin {
+  opacity: 1;
+}
+.core-codal-unpin:hover,
+.core-codals-shelf__unpin:hover {
+  opacity: 1;
+  background: color-mix(in srgb, var(--ink-muted, var(--muted)) 20%, transparent);
+  color: var(--ink);
+}
+@media (hover: none) {
+  .core-codal-unpin,
+  .core-codals-shelf__unpin {
+    opacity: 0.72;
+  }
+}
+
+/* ── Past Semesters Read-Only Browser (Sidebar) ── */
+.past-semesters-section {
+  margin: 10px 2px 4px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border);
+  opacity: 0.88;
+}
+.past-semesters-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+  padding: 5px 6px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-s);
+  background: transparent;
+  color: var(--ink-muted, var(--muted));
+  font-family: var(--font-ui);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  cursor: pointer;
+  text-align: left;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+.past-semesters-toggle:hover {
+  background: var(--surface-2);
+  border-color: var(--border);
+  color: var(--ink);
+}
+.past-semesters-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.past-term-group {
+  margin: 6px 0 4px;
+  padding: 4px 0 4px 6px;
+  border-left: 2px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.past-term-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 3px 6px;
+  border-radius: var(--radius-s);
+  background: color-mix(in srgb, var(--surface-2) 70%, transparent);
+  color: var(--ink-muted, var(--muted));
+  font-family: var(--font-ui);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+.past-term-restore,
+.past-subj-restore {
+  padding: 2px 7px;
+  border-radius: var(--radius-s);
+  border: 1px solid var(--border-strong, var(--border));
+  background: transparent;
+  color: var(--ink-muted, var(--muted));
+  font-family: var(--font-ui);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.3;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: border-color 120ms ease, color 120ms ease, background 120ms ease;
+}
+.past-term-restore:hover:not(:disabled),
+.past-subj-restore:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.past-term-restore:disabled,
+.past-subj-restore:disabled {
+  opacity: 0.5;
+  cursor: wait;
+}
+.past-subj-readonly {
+  opacity: 0.82;
+  border-radius: var(--radius-s);
+  transition: opacity 120ms ease, background 120ms ease;
+}
+.past-subj-readonly:hover {
+  opacity: 0.96;
+}
+.past-subj-readonly .li-subj-hd {
+  color: var(--ink-muted, var(--muted));
+}
+.past-subj-readonly .li-subj-name {
+  font-weight: 500;
+}
+.past-subj-readonly .li-fold-hd,
+.past-subj-readonly .li-pdf {
+  color: var(--ink-muted, var(--muted));
+}
+[data-skin="casebook"] .past-term-hdr {
+  background: rgba(255, 255, 255, 0.03);
+}
+[data-skin="folio"] .past-semesters-section {
+  opacity: 0.9;
+}
+
+/* ── Backlinks Grouped by Semester & Hover Note ── */
+.backlinks-group-hdr {
+  padding: 2px 2px 3px;
+  font-family: var(--font-ui);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--ink-muted, var(--muted));
+}
+.backlinks-past-details {
+  margin-top: 4px;
+  border-top: 1px dashed var(--border);
+  padding-top: 4px;
+}
+.backlinks-past-summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 4px;
+  border-radius: var(--radius-s);
+  font-family: var(--font-ui);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--ink-muted, var(--muted));
+  cursor: pointer;
+  user-select: none;
+  transition: background 120ms ease, color 120ms ease;
+}
+.backlinks-past-summary::-webkit-details-marker {
+  display: none;
+}
+.backlinks-past-summary::before {
+  content: '▸';
+  display: inline-block;
+  font-size: 9px;
+  transition: transform 120ms ease;
+}
+.backlinks-past-details[open] > .backlinks-past-summary::before {
+  transform: rotate(90deg);
+}
+.backlinks-past-summary:hover {
+  background: var(--accent-soft);
+  color: var(--ink);
+}
+.backlinks-term-subhdr {
+  margin: 5px 0 2px;
+  padding: 1px 4px;
+  font-family: var(--font-ui);
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--ink-subtle, var(--muted));
+  letter-spacing: 0.03em;
+}
+.ann-tip-past-note {
+  margin-top: 5px;
+  padding-top: 4px;
+  border-top: 1px dashed var(--border);
+  font-family: var(--font-ui);
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--ink-muted, var(--muted));
+  font-style: italic;
+}
+
+/* ── Reference PDF Picker: Core Codal Badge ── */
+.ref-core-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  margin-left: 6px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--gold, var(--accent)) 55%, var(--border));
+  background: color-mix(in srgb, var(--gold, var(--accent)) 14%, transparent);
+  color: var(--gold, var(--accent));
+  font-family: var(--font-ui);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+[data-skin="casebook"] .ref-core-badge {
+  color: var(--cb-amber-text, var(--gold));
+  border-color: rgba(219, 139, 85, 0.45);
+  background: rgba(219, 139, 85, 0.14);
+}
+[data-skin="folio"] .ref-core-badge {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 40%, var(--border));
+  background: var(--accent-soft);
+}
+
+/* ── Start New Semester Wizard (#mo-start-semester) ── */
+#mo-start-semester .sem-wizard-box,
+.sem-wizard-box {
+  width: min(560px, 94vw);
+  max-height: 88vh;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.sem-wizard-hd {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.sem-wizard-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--ink);
+}
+.sem-wizard-sub {
+  margin: 0;
+  font-family: var(--font-ui);
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ink-muted, var(--muted));
+}
+.sem-wizard-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 10px;
+}
+.sem-wizard-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.sem-wizard-label {
+  font-family: var(--font-ui);
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--ink-muted, var(--muted));
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+}
+.sem-wizard-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 7px 9px;
+  border-radius: var(--radius-s);
+  border: 1px solid var(--border);
+  background: var(--surface-paper, var(--surface-2));
+  color: var(--ink);
+  font-family: var(--font-ui);
+  font-size: 12.5px;
+  outline: none;
+  transition: border-color 120ms ease;
+}
+[data-skin="casebook"] .sem-wizard-input {
+  background: var(--surface-2);
+  border-color: var(--cb-rule-strong, var(--border));
+}
+.sem-wizard-input:focus {
+  border-color: var(--accent);
+}
+.sem-wizard-section-hd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-family: var(--font-ui);
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--ink-muted, var(--muted));
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.sem-wizard-checklist {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 210px;
+  overflow-y: auto;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-s);
+  background: var(--surface-2);
+}
+.sem-wizard-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: var(--radius-s);
+  border: 1px solid var(--border);
+  background: var(--surface-paper, var(--surface));
+  color: var(--ink);
+  font-family: var(--font-ui);
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+[data-skin="casebook"] .sem-wizard-row {
+  background: var(--surface);
+}
+.sem-wizard-row:hover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.sem-wizard-row input[type="checkbox"] {
+  accent-color: var(--accent);
+  flex-shrink: 0;
+  margin: 0;
+}
+.sem-wizard-row-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+.sem-wizard-warn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--gold, #c9a84c) 60%, var(--border));
+  background: color-mix(in srgb, var(--gold, #c9a84c) 16%, transparent);
+  color: var(--gold, var(--accent));
+  font-family: var(--font-ui);
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+[data-skin="casebook"] .sem-wizard-warn {
+  color: var(--cb-amber-text, #db8b55);
+  border-color: rgba(219, 139, 85, 0.48);
+  background: rgba(219, 139, 85, 0.14);
+}
+[data-skin="folio"] .sem-wizard-warn {
+  color: var(--subj-4, #6E4919);
+  border-color: color-mix(in srgb, var(--gilt, #C7A455) 60%, var(--border));
+  background: color-mix(in srgb, var(--gilt-ink, #F6E7B8) 45%, transparent);
+}
+.sem-wizard-options {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: var(--radius-s);
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--surface-2) 70%, transparent);
+}
+.sem-wizard-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-family: var(--font-ui);
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--ink);
+  cursor: pointer;
+}
+.sem-wizard-option input[type="checkbox"] {
+  accent-color: var(--accent);
+  margin-top: 2px;
+  flex-shrink: 0;
+}
+.sem-wizard-option-hint {
+  display: block;
+  font-size: 11px;
+  color: var(--ink-muted, var(--muted));
+}
+.sem-wizard-acts {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+/* ── Syllabus Scaffold Complementary Polish (#mo-syllabus-scaffold) ── */
+.syl-scaffold-tree {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-height: 280px;
+  overflow-y: auto;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-s);
+  background: var(--surface-2);
+}
+.syl-scaffold-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: var(--radius-s);
+  color: var(--ink);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  transition: background 120ms ease;
+}
+.syl-scaffold-row:hover {
+  background: var(--accent-soft);
+}
+.syl-scaffold-row input[type="checkbox"] {
+  accent-color: var(--accent);
+  flex-shrink: 0;
+}
+.syl-scaffold-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong, var(--border));
+  background: var(--surface-paper, var(--surface));
+  color: var(--ink-muted, var(--muted));
+  font-family: var(--font-ui);
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.syl-scaffold-badge--reuse {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  background: var(--accent-soft);
+}
+.syl-scaffold-empty {
+  padding: 16px 12px;
+  text-align: center;
+  font-family: var(--font-ui);
+  font-size: 12px;
+  color: var(--ink-muted, var(--muted));
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-s);
+}
+
+/* ── Clickable Semester Term Labels (Sidebar & Study Desk) ── */
+#sidebar-term-label,
+#desk-term-label {
+  cursor: pointer;
+  border-radius: var(--radius-s);
+  transition: color 120ms ease, background 120ms ease;
+}
+#sidebar-term-label:hover,
+#desk-term-label:hover {
+  color: var(--accent, var(--gold));
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+#sidebar-term-label:focus-visible,
+#desk-term-label:focus-visible {
+  outline: 2px solid var(--accent, var(--gold));
+  outline-offset: 2px;
+}
+
+/* ── Past Semesters Nested Read-Only Tree Rows ── */
+.past-semesters-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 2px 0 4px;
+}
+.past-term-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 2px 0 2px 2px;
+}
+.past-term-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.past-subj-hd {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: var(--radius-s);
+  color: var(--ink-muted, var(--muted));
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  user-select: none;
+  transition: background 120ms ease, color 120ms ease;
+}
+.past-subj-hd:hover {
+  background: var(--surface-2);
+  color: var(--ink);
+}
+.past-subj-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  opacity: 0.85;
+  box-shadow: 0 0 0 1px rgba(128, 128, 128, 0.25);
+}
+.past-subj-ch {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding-bottom: 2px;
+}
+.past-fold {
+  display: flex;
+  flex-direction: column;
+}
+.past-fold-hd {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 6px;
+  border-radius: var(--radius-s);
+  color: var(--ink-muted, var(--muted));
+  font-family: var(--font-ui);
+  font-size: 11.5px;
+  cursor: pointer;
+  user-select: none;
+  transition: background 120ms ease, color 120ms ease;
+}
+.past-fold-hd:hover {
+  background: var(--surface-2);
+  color: var(--ink);
+}
+.past-fold-ch {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.past-pdf {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 6px;
+  border-radius: var(--radius-s);
+  border: 1px solid transparent;
+  color: var(--ink-muted, var(--muted));
+  font-family: var(--font-ui);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+.past-pdf:hover {
+  background: var(--accent-soft);
+  color: var(--ink);
+}
+.past-pdf.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--ink);
+  font-weight: 600;
+}
+.past-pdf-icon {
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+  color: var(--ink-subtle, var(--muted));
+}
+.past-item-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ── Settings: Active Semester Bar, Past Term Blocks & Delete Button ── */
+.semester-settings-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 10px;
+  margin-bottom: 4px;
+  border-radius: var(--radius-s, 6px);
+  border: 1px solid var(--border, var(--rule));
+  background: var(--surface-paper, var(--surface));
+  flex-wrap: wrap;
+}
+[data-skin="casebook"] .semester-settings-bar {
+  background: rgba(255, 255, 255, 0.03);
+  border-color: var(--cb-rule, var(--border));
+}
+.semester-settings-active {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.semester-settings-label {
+  font-family: var(--font-ui);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--ink-muted, var(--muted));
+}
+.semester-settings-name {
+  font-family: var(--font-display);
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.semester-settings-start-btn {
+  padding: 6px 12px;
+  font-size: 11.5px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.settings-past-term {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border-radius: var(--radius-s, 6px);
+  border: 1px solid var(--border, var(--rule));
+  background: color-mix(in srgb, var(--surface-paper, var(--surface)) 55%, transparent);
+}
+[data-skin="casebook"] .settings-past-term {
+  background: rgba(255, 255, 255, 0.02);
+  border-color: var(--cb-rule, var(--border));
+}
+.settings-past-term-hd {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 2px 4px;
+  border-bottom: 1px dashed var(--border, var(--rule));
+}
+.settings-past-term-title {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.settings-past-term-meta {
+  font-family: var(--font-ui);
+  font-size: 10.5px;
+  color: var(--ink-muted, var(--muted));
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.archived-subj-del {
+  padding: 5px 10px;
+  border-radius: var(--radius-s, 6px);
+  border: 1px solid color-mix(in srgb, #dc2626 42%, var(--border, var(--rule)));
+  background: transparent;
+  color: #dc2626;
+  font-family: var(--font-ui);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background var(--dur-fast, 120ms) var(--ease-out, ease), color var(--dur-fast, 120ms) var(--ease-out, ease), border-color var(--dur-fast, 120ms) var(--ease-out, ease);
+}
+[data-skin="casebook"] .archived-subj-del {
+  color: #f87171;
+  border-color: rgba(248, 113, 113, 0.42);
+}
+.archived-subj-del:hover:not(:disabled) {
+  background: rgba(220, 38, 38, 0.14);
+  border-color: #dc2626;
+}
+[data-skin="casebook"] .archived-subj-del:hover:not(:disabled) {
+  background: rgba(248, 113, 113, 0.16);
+  border-color: #f87171;
+}
+.archived-subj-del:disabled {
+  opacity: 0.5;
+  cursor: wait;
+}
+
+
 

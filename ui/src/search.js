@@ -32,7 +32,7 @@ let docScope = 'current';     // 'current' | 'all' (legacy mirror for Highlights
 let annScope = 'all';         // 'all' | 'highlights' | 'notes'
 
 // Multi-scope & drawer state
-let _activeScopeId = 'this_doc'; // 'this_doc' | 'folder:<id>' | 'subject:<id>' | 'all_subjects'
+let _activeScopeId = 'this_doc'; // 'this_doc' | 'folder:<id>' | 'subject:<id>' | 'all_subjects' | 'all_with_archived'
 let _activeSourceFilter = 'all'; // 'all' | 'pdf_text' | 'annotations' | 'notepads' | 'folder_notes' | 'group_docs'
 let _isExpanded = false;
 let _currentScopes = [];
@@ -479,6 +479,7 @@ export function buildScopeHierarchy({
   pdfs = S.pdfs || [],
   archivedSubjects = S.archivedSubjects,
   isFolderDocVisible = null,
+  includeArchivedOption = false,
 } = {}) {
   const scopes = [];
   const safeFolders = Array.isArray(folders) ? folders : [];
@@ -631,6 +632,35 @@ export function buildScopeHierarchy({
     folderIds: allFolderIds,
     pdfIds: allPdfIds,
   });
+
+  // 5. Opt-in All Semesters (incl. Archived) — includes both active and archived subjects
+  if (includeArchivedOption) {
+    const allWithArchFolderIds = [];
+    for (let i = 0; i < safeFolders.length; i++) {
+      const f = safeFolders[i];
+      if (!f || !f.id) continue;
+      allWithArchFolderIds.push(f.id);
+    }
+    const allWithArchPdfIds = [];
+    const seenAllWithArchPdfs = new Set();
+    for (let i = 0; i < safePdfs.length; i++) {
+      const p = safePdfs[i];
+      if (!p) continue;
+      const tid = p.linked_pdf_id || p.id;
+      if (tid && !seenAllWithArchPdfs.has(tid)) {
+        seenAllWithArchPdfs.add(tid);
+        allWithArchPdfIds.push(tid);
+      }
+    }
+    scopes.push({
+      id: 'all_with_archived',
+      label: 'All Semesters (incl. Archived)',
+      kind: 'all_with_archived',
+      subjectId: null,
+      folderIds: allWithArchFolderIds,
+      pdfIds: allWithArchPdfIds,
+    });
+  }
 
   return scopes;
 }
@@ -852,6 +882,11 @@ function _refreshScopeSelector() {
     pdfs: S.pdfs || [],
     archivedSubjects: S.archivedSubjects,
     isFolderDocVisible: !S.curPDF && _isFolderDocViewerVisible(),
+    includeArchivedOption: Boolean(
+      S.archivedSubjects instanceof Set
+        ? S.archivedSubjects.size > 0
+        : (Array.isArray(S.archivedSubjects) && S.archivedSubjects.length > 0)
+    ),
   });
 
   if (!_currentScopes.some((s) => s.id === _activeScopeId)) {
@@ -2317,14 +2352,37 @@ export async function collectMultiScopeMatches({
     normQ &&
     (scope.kind === 'subject' ||
       scope.kind === 'all_subjects' ||
+      scope.kind === 'all_with_archived' ||
       (scope.kind === 'this_doc' && scope.docKind === 'group_doc') ||
       (sourceFilter === 'group_docs' && Boolean(scope.subjectId)));
 
   if (shouldSearchGroupDocs) {
     const provider = groupDocsProvider || await _resolveGroupDocsProvider();
     if (provider && typeof provider.getLinkedGroupDocsForSubject === 'function' && typeof provider.getGroupDocPlainText === 'function') {
-      const subjArg = scope.kind === 'all_subjects' ? null : (scope.subjectId || null);
-      const linkedDocs = provider.getLinkedGroupDocsForSubject(subjArg) || [];
+      let linkedDocs = [];
+      if (scope.kind === 'all_with_archived') {
+        const seenDocIds = new Set();
+        const pushUnique = (docs) => {
+          if (!Array.isArray(docs)) return;
+          for (let k = 0; k < docs.length; k++) {
+            const d = docs[k];
+            if (d && d.id && !seenDocIds.has(d.id)) {
+              seenDocIds.add(d.id);
+              linkedDocs.push(d);
+            }
+          }
+        };
+        for (let sIdx = 0; sIdx < subjects.length; sIdx++) {
+          const subj = subjects[sIdx];
+          if (subj && subj.id) {
+            pushUnique(provider.getLinkedGroupDocsForSubject(subj.id));
+          }
+        }
+        pushUnique(provider.getLinkedGroupDocsForSubject(null));
+      } else {
+        const subjArg = scope.kind === 'all_subjects' ? null : (scope.subjectId || null);
+        linkedDocs = provider.getLinkedGroupDocsForSubject(subjArg) || [];
+      }
 
       for (let i = 0; i < linkedDocs.length; i++) {
         if (isCancelled()) return { matches, stats };

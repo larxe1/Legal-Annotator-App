@@ -1,6 +1,14 @@
 // ═══════════════════════════════════════════════
 // STATE — single source of truth for entire app
 // ═══════════════════════════════════════════════
+import {
+  normalizeCoreCodals,
+  normalizeSemestersState,
+  getActiveTerm as _getActiveTerm,
+  getPastTerms as _getPastTerms,
+  getTermForSubject as _getTermForSubject,
+} from './semester-engine.js';
+
 function _loadInitialArchivedSubjects() {
   try {
     if (typeof localStorage === 'undefined') return new Set();
@@ -48,6 +56,29 @@ function _loadInitialCodalDefaultPdfs() {
   }
 }
 
+function _loadInitialCoreCodals() {
+  try {
+    if (typeof localStorage === 'undefined') return { updatedAt: 0, pdfIds: [] };
+    const raw = localStorage.getItem('core_codals_v1');
+    return normalizeCoreCodals(raw);
+  } catch {
+    return { updatedAt: 0, pdfIds: [] };
+  }
+}
+
+function _loadInitialSemesters(legacyArchivedSet) {
+  try {
+    if (typeof localStorage === 'undefined') return normalizeSemestersState(null, []);
+    const raw = localStorage.getItem('semesters_v1');
+    const legacyIds = legacyArchivedSet instanceof Set ? [...legacyArchivedSet] : [];
+    return normalizeSemestersState(raw, legacyIds);
+  } catch {
+    return normalizeSemestersState(null, []);
+  }
+}
+
+const _initialArchivedSubjects = _loadInitialArchivedSubjects();
+
 export const S = {
   // Library data (from Supabase)
   subjects:    [],
@@ -57,7 +88,13 @@ export const S = {
   colorCats:   [],
 
   // Archived subject IDs (non-destructive visibility filter)
-  archivedSubjects: _loadInitialArchivedSubjects(),
+  archivedSubjects: _initialArchivedSubjects,
+
+  // Pinned Core Codals (always accessible even if host subject is archived)
+  coreCodals: _loadInitialCoreCodals(),
+
+  // Semester / Term metadata synced alongside archived_subjects_v1
+  semesters: _loadInitialSemesters(_initialArchivedSubjects),
 
   // Subject Group Notes (linked Google Docs per subjectId)
   groupNotesBySubject: _loadInitialGroupNotes(),
@@ -190,4 +227,73 @@ export function getVisibleSubjects() {
 
 export function getArchivedSubjects() {
   return (S.subjects || []).filter(s => isSubjectArchived(s.id));
+}
+
+// ── Core Codal & Semester Helpers ──
+function _canonicalPdfId(pdfOrId) {
+  if (!pdfOrId) return '';
+  if (typeof pdfOrId === 'object') {
+    const direct = pdfOrId.linked_pdf_id || pdfOrId.id || '';
+    if (!direct) return '';
+    return _canonicalPdfId(direct);
+  }
+  const clean = typeof pdfOrId === 'string' ? pdfOrId.trim() : '';
+  if (!clean) return '';
+  const visited = new Set();
+  let currId = clean;
+  while (currId) {
+    if (visited.has(currId)) return currId;
+    visited.add(currId);
+    const pdf = (S.pdfs || []).find(p => p && p.id === currId);
+    if (!pdf || !pdf.linked_pdf_id) return currId;
+    currId = String(pdf.linked_pdf_id).trim();
+  }
+  return clean;
+}
+
+export function isCoreCodalPdf(pdfOrId) {
+  const canonId = _canonicalPdfId(pdfOrId);
+  if (!canonId) return false;
+  const ids = Array.isArray(S.coreCodals?.pdfIds) ? S.coreCodals.pdfIds : [];
+  return ids.includes(canonId);
+}
+
+export function getCoreCodalPdfs() {
+  const ids = Array.isArray(S.coreCodals?.pdfIds) ? S.coreCodals.pdfIds : [];
+  if (!ids.length) return [];
+  const pdfs = S.pdfs || [];
+  const seen = new Set();
+  const out = [];
+  for (const rawId of ids) {
+    const canonId = _canonicalPdfId(rawId);
+    if (!canonId || seen.has(canonId)) continue;
+    const master = pdfs.find(p => p && p.id === canonId && !p.linked_pdf_id)
+      || pdfs.find(p => p && p.id === canonId);
+    if (master) {
+      seen.add(canonId);
+      out.push(master);
+    }
+  }
+  return out;
+}
+
+export function getSubjectIdsHoldingCoreCodals() {
+  const out = new Set();
+  for (const pdf of getCoreCodalPdfs()) {
+    const sid = pdf.folder_id ? getSubjectIdForFolder(pdf.folder_id) : (pdf.subject_id || null);
+    if (sid) out.add(sid);
+  }
+  return [...out];
+}
+
+export function getActiveTerm() {
+  return _getActiveTerm(S.semesters);
+}
+
+export function getPastTerms() {
+  return _getPastTerms(S.semesters);
+}
+
+export function getTermForSubject(subjectId) {
+  return _getTermForSubject(S.semesters, subjectId);
 }

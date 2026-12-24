@@ -5,6 +5,7 @@ import { S }                  from './state.js';
 import { db, dbLoad, dbLoadAnnCounts, dbCreateBookmark, dbDelBookmark, dbClearAllBookmarks, dbLoadLinks, dbSaveLinks, dbGetSetting, dbSetSetting } from './db.js';
 import { initDriveBar }       from './drive.js';
 import { renderLibrary, initLibraryModals, initLibrarySelection, initContextMenu, renderArchivedSubjectsSettings } from './library.js';
+import { updateTermLabels } from './semester-ui.js';
 import { renderColorDots, initColors, applySavedColorOrder } from './colors.js';
 import { setMode }            from './viewer.js';
 import { initAnnPanel }       from './annotate.js';
@@ -86,6 +87,7 @@ async function init() {
 
   // 4. Render library (guarded)
   try { renderLibrary(); } catch (e) { console.error('[Init] Library render error:', e); }
+  try { updateTermLabels(); } catch (e) { console.error('[Init] Term labels error:', e); }
 
   // 4b. Automatically organize Google Drive folder structure once in background if not yet migrated
   if (!safeStorageGet('drive_organized_v2')) {
@@ -869,6 +871,7 @@ RULES:
     refreshGeminiKey();
     refreshAutoCloseTabsSetting();
     renderArchivedSubjectsSettings();
+    updateTermLabels();
     import('./smart-copy.js').then(m => m.refreshGeminiDigestSettingsCard?.()).catch(() => {});
   });
 

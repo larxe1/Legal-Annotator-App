@@ -4,7 +4,7 @@
 
 import { db } from './db.js';
 import { S } from './state.js';
-import { safeStorageGet, safeStorageSet } from './storage.js';
+import { safeStorageGet, safeStorageSet, safeStorageRemove } from './storage.js';
 import { canonicalPdfId, parseNoteSourceMeta } from './codal-ref-engine.js';
 import { buildAmendedTextHtmlWithHighlights, findMatchingAmendment } from './bulk-annotate-engine.js';
 import { openModal, closeModal, toast, toastError } from './ui.js';
@@ -1261,7 +1261,16 @@ export function initCodalAmendments() {
   });
 }
 
-// ─── 7. Test Reset Helper ────────────────────────────────────────────────────
+// ─── 7. Cache Eviction & Test Reset Helpers ──────────────────────────────────
+
+export function evictCodalAmendmentsCache(pdfFileId) {
+  const canonId = _resolveTruePdfId(pdfFileId) || String(pdfFileId || '').trim();
+  if (!canonId) return false;
+  _amendCacheByPdf.delete(canonId);
+  _amendInflightByPdf.delete(canonId);
+  safeStorageRemove(LOCAL_AMEND_PREFIX + canonId);
+  return true;
+}
 
 export function _resetCodalAmendmentsForTest() {
   _amendCacheByPdf.clear();

@@ -7,7 +7,7 @@
 
 import { S, isSubjectArchived, isPdfArchived } from './state.js';
 import { toast, openModal, closeModal } from './ui.js';
-import { safeStorageGet, safeStorageSet } from './storage.js';
+import { safeStorageGet, safeStorageSet, safeStorageRemove } from './storage.js';
 import { dbGetSetting, dbSetSetting } from './db.js';
 import { getSubjectBinderColor, getSubjectForPdf } from './goodnotes-ui.js';
 import { openPDFFromLibrary } from './viewer.js';
@@ -122,14 +122,14 @@ function applyLegacyLaborMigration(list, { forceCheck = false } = {}) {
 }
 
 export function loadScheduleData() {
-  if (Array.isArray(_scheduleData) && _scheduleData.length > 0) {
+  if (Array.isArray(_scheduleData)) {
     return _scheduleData;
   }
   const raw = safeStorageGet(SCHEDULE_STORAGE_KEY);
-  if (raw) {
+  if (raw !== null && raw !== undefined && raw !== '') {
     try {
       const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed) && parsed.length > 0) {
+      if (Array.isArray(parsed)) {
         const { list } = applyLegacyLaborMigration(parsed);
         _scheduleData = list;
         return _scheduleData;
@@ -151,6 +151,70 @@ export function saveScheduleData(data) {
     console.warn('[Schedule] Cloud sync save failed:', err);
   });
   renderEditableSchedule();
+}
+
+export function clearSemesterSchedule() {
+  _scheduleData = [];
+  const json = '[]';
+  safeStorageSet(SCHEDULE_STORAGE_KEY, json);
+  dbSetSetting(SCHEDULE_STORAGE_KEY, json).catch(err => {
+    console.warn('[Schedule] Cloud sync clear failed:', err);
+  });
+  renderEditableSchedule();
+  return _scheduleData;
+}
+
+export function clearSemesterSyllabi({ subjectIds = null } = {}) {
+  loadSyllabusMap();
+  const subjects = Array.isArray(S.subjects) ? S.subjects : [];
+  const removedKeys = [];
+
+  if (subjectIds === null) {
+    for (const key of Object.keys(_syllabusMap)) {
+      removedKeys.push(key);
+      delete _syllabusMap[key];
+      safeStorageRemove('subj_syllabus_' + key);
+    }
+    for (const subj of subjects) {
+      if (subj && subj.id) {
+        safeStorageRemove('subj_syllabus_' + subj.id);
+      }
+    }
+  } else if (Array.isArray(subjectIds)) {
+    const targetIds = new Set(subjectIds.filter(id => id !== null && id !== undefined && String(id).trim() !== '').map(String));
+    const remainingNames = new Set(
+      subjects
+        .filter(s => s && s.id && !targetIds.has(String(s.id)) && s.name)
+        .map(s => s.name.trim().toLowerCase())
+    );
+
+    for (const rawId of targetIds) {
+      if (Object.prototype.hasOwnProperty.call(_syllabusMap, rawId)) {
+        removedKeys.push(rawId);
+        delete _syllabusMap[rawId];
+      }
+      safeStorageRemove('subj_syllabus_' + rawId);
+
+      const lowerId = rawId.trim().toLowerCase();
+      if (lowerId !== rawId && Object.prototype.hasOwnProperty.call(_syllabusMap, lowerId) && !remainingNames.has(lowerId)) {
+        removedKeys.push(lowerId);
+        delete _syllabusMap[lowerId];
+      }
+
+      const matchedSubj = subjects.find(s => s && String(s.id) === rawId);
+      if (matchedSubj && matchedSubj.name) {
+        const nameKey = matchedSubj.name.trim().toLowerCase();
+        if (!remainingNames.has(nameKey) && Object.prototype.hasOwnProperty.call(_syllabusMap, nameKey)) {
+          removedKeys.push(nameKey);
+          delete _syllabusMap[nameKey];
+        }
+      }
+    }
+  }
+
+  saveSyllabusMap();
+  renderEditableSchedule();
+  return { removedKeys, syllabusMap: { ..._syllabusMap } };
 }
 
 export function loadSyllabusMap() {
@@ -1697,11 +1761,10 @@ function wireScheduleModals() {
   });
 
   resetDefBtn?.addEventListener('click', () => {
-    if (confirm('Reset your class schedule back to the default 2nd Year, 1st Semester schedule?')) {
-      const pristine = JSON.parse(JSON.stringify(DEFAULT_SCHEDULE));
-      saveScheduleData(pristine);
-      openEditScheduleModal(pristine[0]?.id || null);
-      toast('✓ Class schedule reset to default');
+    if (confirm('Clear your current class schedule for a fresh semester? You can add classes or sync from Google Calendar anytime.')) {
+      clearSemesterSchedule();
+      openEditScheduleModal(null, true);
+      toast('✓ Class schedule cleared');
     }
   });
 
@@ -1900,6 +1963,16 @@ function renderWeeklyDocketView(grid, schedule, activeDays) {
   grid.style.removeProperty('grid-template-columns');
   grid.style.setProperty('--cal-cols', String(activeDays.length));
   grid.innerHTML = '';
+
+  const hasVisibleEntries = Array.isArray(schedule) && schedule.some(x => !isScheduleEntrySubjectArchived(x));
+  if (!hasVisibleEntries) {
+    const emptyState = document.createElement('div');
+    emptyState.className = 'cal-empty-state';
+    emptyState.style.cssText = 'grid-column:1 / -1; text-align:center; font-size:13px; color:var(--ink-muted, var(--muted)); padding:28px 16px; border:1px dashed var(--border, rgba(128,128,128,0.28)); border-radius:10px;';
+    emptyState.textContent = 'No classes scheduled yet — click + Add Class or Sync Google Calendar.';
+    grid.appendChild(emptyState);
+    return;
+  }
 
   activeDays.forEach(day => {
     const col = document.createElement('div');
@@ -2357,10 +2430,10 @@ export async function initEditableSchedule() {
     ]);
     let changed = false;
 
-    if (cloudSched) {
+    if (cloudSched !== null && cloudSched !== undefined && cloudSched !== '') {
       try {
         const parsed = JSON.parse(cloudSched);
-        if (Array.isArray(parsed) && parsed.length > 0) {
+        if (Array.isArray(parsed)) {
           const { list, migrated } = applyLegacyLaborMigration(parsed, {
             forceCheck: cloudMigratedV2 !== '1',
           });

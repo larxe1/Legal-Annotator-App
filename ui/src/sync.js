@@ -2,7 +2,20 @@
 // SYNC — Real-time synchronization across tabs & devices
 // ═══════════════════════════════════════════════
 import { S } from './state.js';
-import { db, dbLoad, dbLoadAnnCounts, dbLoadAnnotations, dbLoadDrawings, dbLoadFolderNotes, applyArchivedSubjectsList, applySubjectGroupNotesMap, dbGetSetting } from './db.js';
+import {
+  db,
+  dbLoad,
+  dbLoadAnnCounts,
+  dbLoadAnnotations,
+  dbLoadDrawings,
+  dbLoadFolderNotes,
+  applyArchivedSubjectsList,
+  applySubjectGroupNotesMap,
+  applyCodalDefaultPdfsMap,
+  applyCoreCodalsState,
+  applySemestersState,
+  dbGetSetting,
+} from './db.js';
 import { safeStorageGet, safeStorageSet } from './storage.js';
 
 const TAB_ID = (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
@@ -301,6 +314,7 @@ function handleArchivedSubjectsRefresh(rawOrIds) {
   import('./viewer.js').then(m => m.renderRecentPDFs?.()).catch(() => {});
   import('./schedule.js').then(m => m.renderEditableSchedule?.()).catch(() => {});
   import('./goodnotes-ui.js').then(m => m.renderStudyDesk?.()).catch(() => {});
+  import('./annotate.js').then(m => { if (S.selAnn) m.renderAnnPanelBacklinks?.(S.selAnn); }).catch(() => {});
   try { window._refreshArchivedSubjectsUI?.(); } catch {}
 }
 
@@ -309,6 +323,41 @@ function handleGroupNotesRefresh(rawOrMap) {
   if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
     window.dispatchEvent(new CustomEvent('la:group-notes-changed', { detail: { source: 'sync' } }));
   }
+}
+
+function handleCodalDefaultPdfsRefresh(rawOrMap) {
+  if (!rawOrMap) return;
+  applyCodalDefaultPdfsMap(rawOrMap);
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+    window.dispatchEvent(new CustomEvent('la:codal-default-pdfs-changed', { detail: { source: 'sync' } }));
+  }
+  import('./library.js').then(m => m.renderLibrary?.()).catch(() => {});
+  try { window._refreshSemesterUI?.(); } catch {}
+}
+
+function handleCoreCodalsRefresh(rawOrState) {
+  if (!rawOrState) return;
+  applyCoreCodalsState(rawOrState);
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+    window.dispatchEvent(new CustomEvent('la:core-codals-changed', { detail: { source: 'sync' } }));
+  }
+  import('./library.js').then(m => m.renderLibrary?.()).catch(() => {});
+  import('./goodnotes-ui.js').then(m => m.renderStudyDesk?.()).catch(() => {});
+  try { window._refreshSemesterUI?.(); } catch {}
+  try { window._refreshArchivedSubjectsUI?.(); } catch {}
+}
+
+function handleSemestersRefresh(rawOrState) {
+  if (!rawOrState) return;
+  applySemestersState(rawOrState);
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+    window.dispatchEvent(new CustomEvent('la:semesters-changed', { detail: { source: 'sync' } }));
+  }
+  import('./library.js').then(m => m.renderLibrary?.()).catch(() => {});
+  import('./goodnotes-ui.js').then(m => m.renderStudyDesk?.()).catch(() => {});
+  import('./annotate.js').then(m => { if (S.selAnn) m.renderAnnPanelBacklinks?.(S.selAnn); }).catch(() => {});
+  try { window._refreshSemesterUI?.(); } catch {}
+  try { window._refreshArchivedSubjectsUI?.(); } catch {}
 }
 
 export function initRealtimeSync() {
@@ -328,6 +377,12 @@ export function initRealtimeSync() {
         handleArchivedSubjectsRefresh(Array.isArray(data.ids) ? data.ids : []);
       } else if (data.type === 'GROUP_NOTES_CHANGED') {
         handleGroupNotesRefresh(data.map || {});
+      } else if (data.type === 'CODAL_DEFAULT_PDFS_CHANGED') {
+        handleCodalDefaultPdfsRefresh(data.map || null);
+      } else if (data.type === 'core_codals_changed') {
+        handleCoreCodalsRefresh(data.state || null);
+      } else if (data.type === 'semesters_changed') {
+        handleSemestersRefresh(data.state || null);
       } else if (data.type === 'ANNOTATIONS_CHANGED') {
         handleAnnotationsRefresh(data.pdfId);
       } else if (data.type === 'NOTEPAD_CHANGED') {
@@ -388,6 +443,33 @@ export function initRealtimeSync() {
               handleGroupNotesRefresh(payload.new.value ?? '{}');
             } else {
               dbGetSetting('subject_group_notes_v1').then(v => handleGroupNotesRefresh(v ?? '{}')).catch(() => {});
+            }
+            return;
+          }
+          if (key === 'codal_default_pdfs_v1') {
+            if (payload.eventType === 'DELETE') return;
+            if (payload.new?.value !== undefined) {
+              handleCodalDefaultPdfsRefresh(payload.new.value);
+            } else {
+              dbGetSetting('codal_default_pdfs_v1').then(v => { if (v) handleCodalDefaultPdfsRefresh(v); }).catch(() => {});
+            }
+            return;
+          }
+          if (key === 'core_codals_v1') {
+            if (payload.eventType === 'DELETE') return;
+            if (payload.new?.value !== undefined) {
+              handleCoreCodalsRefresh(payload.new.value);
+            } else {
+              dbGetSetting('core_codals_v1').then(v => { if (v) handleCoreCodalsRefresh(v); }).catch(() => {});
+            }
+            return;
+          }
+          if (key === 'semesters_v1') {
+            if (payload.eventType === 'DELETE') return;
+            if (payload.new?.value !== undefined) {
+              handleSemestersRefresh(payload.new.value);
+            } else {
+              dbGetSetting('semesters_v1').then(v => { if (v) handleSemestersRefresh(v); }).catch(() => {});
             }
             return;
           }

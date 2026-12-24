@@ -1,7 +1,7 @@
 {
-    "version":  "1.37.1",
-    "build":  115,
-    "updatedAt":  "2026-12-24T07:20:21Z",
+    "version":  "1.38.0",
+    "build":  116,
+    "updatedAt":  "2026-12-24T07:58:37Z",
     "downloadUrl":  "https://github.com/larxe1/Legal-Annotator-App/releases/latest/download/Legal-Annotator.exe",
-    "notes":  "Fix accidental highlighting during iPad finger scrolling with scroll-safe Hold-to-Highlight, automatic Apple Pencil detection, scroll-cooldown guards, and updated offline cache."
+    "notes":  "Add Core Codals pinned shelf, safe deletion preserving shared codals, amended codal backups, Semesters workspace with Start New Semester wizard, read-only Past Semesters browser, cross-semester codal backlinks, Syllabus-to-Folder scaffolding, empty-schedule persistence, and All Semesters search scope."
 }

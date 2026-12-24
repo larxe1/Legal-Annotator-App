@@ -297,7 +297,7 @@
           </div>
           <div class="rail__brand-text">
             <span id="app-title" class="rail__title">Legal Annotator</span>
-            <span class="rail__sub">Juris Doctor · Sem II</span>
+            <span id="sidebar-term-label" class="rail__sub">Juris Doctor</span>
           </div>
         </div>
         <div class="rail__brand-acts" style="display:flex;align-items:center;gap:6px;">
@@ -333,6 +333,7 @@
       <button id="refresh-btn" title="Sync Library (Shift+Click or Long-Press to Hard Reload)" aria-label="Refresh and sync library"><span class="refresh-icon"><svg class="icon" aria-hidden="true"><use href="#i-sync"/></svg></span></button>
     </div>
     <div class="tree__hint">Right-click any folder or case</div>
+    <div id="core-codals-shelf" class="core-codals-shelf" hidden></div>
     <div id="lib-tree"><div class="lib-empty">Loading…</div></div>
     <footer class="rail__footer">
       <button type="button" class="skin-switch" id="skin-switch-rail" title="Switch Day Folio / Night Casebook skin" aria-label="Toggle Day Folio or Night Casebook skin">
@@ -593,7 +594,7 @@
           <div id="welcome-calendar">
             <div class="cal-header">
               <h2>Class Schedule</h2>
-              <p>2nd Year, 1st Semester</p>
+              <p id="desk-term-label">Active Semester</p>
             </div>
             <div class="cal-grid">
               <div class="cal-day">
@@ -1150,7 +1151,7 @@
       <div style="font-size:11px; font-weight:700; color:var(--muted); text-transform:uppercase; letter-spacing:0.5px;">Scheduled Classes (<span id="sched-count">0</span>)</div>
       <div style="display:flex; gap:6px;">
         <button type="button" id="sched-btn-new-class" class="btn-sec" style="font-size:11px; padding:3px 8px; color:var(--gold);"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg><span>New Class</span></button>
-        <button type="button" id="sched-btn-reset-default" class="btn-sec" style="font-size:11px; padding:3px 8px; color:var(--muted);" title="Reset schedule back to semester default">Reset to Default</button>
+        <button type="button" id="sched-btn-reset-default" class="btn-sec" style="font-size:11px; padding:3px 8px; color:var(--muted);" title="Clear current class schedule for a fresh semester">Clear Schedule</button>
       </div>
     </div>
 
@@ -1775,8 +1776,8 @@
 
       <!-- Archived Subjects -->
       <div class="settings-card" id="settings-archived-subjects-card" style="background:var(--surface-2); border:1px solid var(--border, var(--rule)); border-radius:6px; padding:12px;">
-        <div style="font-size:13px; font-weight:600; color:var(--ink); margin-bottom:4px; display:inline-flex; align-items:center; gap:6px;"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="20" height="5" rx="1"/><path d="M4 9v9a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9"/><path d="M10 13h4"/></svg><span>Archived Subjects</span></div>
-        <div style="font-size:11px; color:var(--ink-muted, var(--muted)); margin-bottom:10px;">Subjects you archive are hidden from the left sidebar and Study Desk, while all folders, PDFs, highlights, and notes remain safely preserved.</div>
+        <div style="font-size:13px; font-weight:600; color:var(--ink); margin-bottom:4px; display:inline-flex; align-items:center; gap:6px;"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="20" height="5" rx="1"/><path d="M4 9v9a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9"/><path d="M10 13h4"/></svg><span>Semesters &amp; Archived Subjects</span></div>
+        <div style="font-size:11px; color:var(--ink-muted, var(--muted)); margin-bottom:10px;">Manage active and past semesters or restore archived subjects. Archived items stay hidden from the active sidebar and Study Desk while folders, PDFs, highlights, and notes remain safely preserved.</div>
         <div id="settings-archived-subjects-list"></div>
       </div>
 
@@ -2135,12 +2136,14 @@
   <div class="ctx-item" id="lib-ctx-open"><svg class="icon" aria-hidden="true"><use href="#i-book"/></svg><span>Open</span></div>
   <div class="ctx-item" id="lib-ctx-reference"><svg class="icon" aria-hidden="true"><use href="#i-dual"/></svg><span>Open as Reference</span></div>
   <div class="ctx-item" id="lib-ctx-set-page"><svg class="icon" aria-hidden="true"><use href="#i-bookmark"/></svg><span>Set Default Opening Page…</span></div>
+  <div class="ctx-item" id="lib-ctx-pin-codal" style="display:none"><svg class="icon" aria-hidden="true"><use href="#i-pin"/></svg><span>Pin to Core Codals</span></div>
   <div class="ctx-item" id="ctx-set-syllabus" style="display:none"><svg class="icon" aria-hidden="true"><use href="#i-pin"/></svg><span>Set as Subject Syllabus</span></div>
   <div class="ctx-item" id="ctx-move-folder"><svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg><span>Move to Folder…</span></div>
   <div class="ctx-item" id="lib-ctx-link"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg><span>Create Shortcut…</span></div>
   <div class="ctx-item" id="lib-ctx-offline"><svg class="icon" aria-hidden="true"><use href="#i-save"/></svg><span>Save for Offline</span></div>
   <div class="ctx-item" id="lib-ctx-download"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg><span>Download to PC</span></div>
   <div class="ctx-item" id="lib-ctx-syllabus" style="display:none"><svg class="icon" aria-hidden="true"><use href="#i-list"/></svg><span>Import / Order from Syllabus…</span></div>
+  <div class="ctx-item" id="lib-ctx-scaffold-syllabus" style="display:none"><svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg><span>Scaffold Subfolders from Syllabus…</span></div>
   <div class="ctx-item" id="lib-ctx-export-pdf" style="display:none"><svg class="icon" aria-hidden="true"><use href="#i-note"/></svg><span>Export Notes to PDF</span></div>
   <div class="ctx-item ctx-item--accent" id="lib-ctx-export-tables-pdf" style="display:none"><svg class="icon" aria-hidden="true"><use href="#i-table"/></svg><span>Export Summary Tables Only</span></div>
   <div class="ctx-item ctx-item--accent" id="lib-ctx-open-print-studio" style="display:none"><svg class="icon" aria-hidden="true"><use href="#i-printer"/></svg><span>Open in Print Studio…</span></div>
@@ -2155,6 +2158,7 @@
   <div class="ctx-sep"></div>
   <div class="ctx-item" id="subj-ctx-group-notes"><svg class="icon" aria-hidden="true"><use href="#i-book"/></svg><span>Group Notes (Google Docs)</span></div>
   <div class="ctx-item" id="subj-ctx-ref-pdf"><svg class="icon" aria-hidden="true"><use href="#i-book"/></svg><span>Set Default Reference PDF…</span></div>
+  <div class="ctx-item" id="subj-ctx-scaffold-syllabus"><svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg><span>Scaffold Folders from Syllabus…</span></div>
   <div class="ctx-item" id="subj-ctx-add-fold"><svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg><span>New Folder</span></div>
   <div class="ctx-item" id="subj-ctx-rename"><svg class="icon" aria-hidden="true"><use href="#i-pen"/></svg><span>Rename Subject</span></div>
   <div class="ctx-sep"></div>

@@ -1,7 +1,7 @@
 // ═══════════════════════════════════════════════
 // ANNOTATE — highlights, annotation panel, notes
 // ═══════════════════════════════════════════════
-import { S } from './state.js';
+import { S, isFolderArchived } from './state.js';
 import { toast, autosave, openModal, closeModal, closeOtherPanels, jumpToPage } from './ui.js';
 import { normalizeHexColor, getColorCategoryForHex } from './colors.js';
 import {
@@ -22,6 +22,7 @@ import {
   getBacklinksForHighlight,
   ensurePdfBacklinksIndex,
   getCachedProvisionTextPages,
+  resolveDefaultRefPdfForFolder,
 } from './codal-ref.js';
 import {
   parseNoteSourceMeta,
@@ -1216,9 +1217,14 @@ function _getAnnTooltipSig(ann, backlinksData) {
   const bl = backlinksData !== undefined
     ? backlinksData
     : getBacklinksForHighlight(ann, _getHighlightTruePdfId(ann));
-  const mentions = Array.isArray(bl?.mentions) ? bl.mentions : [];
-  const blSig = mentions.length
-    ? `${bl.provisionKey || ''}:${mentions.length}:${mentions.map(m => `${m.folderId || ''}:${m.blockIndex ?? ''}:${m.snippet || ''}`).join('\x1e')}`
+  const activeMentions = Array.isArray(bl?.activeMentions)
+    ? bl.activeMentions
+    : (Array.isArray(bl?.mentions) ? bl.mentions : []);
+  const archivedCount = Number.isFinite(bl?.archivedCount)
+    ? bl.archivedCount
+    : (Array.isArray(bl?.archivedMentions) ? bl.archivedMentions.length : 0);
+  const blSig = (activeMentions.length || archivedCount)
+    ? `${bl?.provisionKey || ''}:${activeMentions.length}:${archivedCount}:${activeMentions.map(m => `${m.folderId || ''}:${m.blockIndex ?? ''}:${m.snippet || ''}`).join('\x1e')}`
     : '0';
   return [
     ann?.hex_color ?? ann?.color ?? '',
@@ -1228,6 +1234,8 @@ function _getAnnTooltipSig(ann, backlinksData) {
     notesSig,
     tags,
     blSig,
+    S.semesters?.updatedAt || 0,
+    S.archivedSubjects?.size || 0,
   ].join('\x1f');
 }
 
@@ -1235,7 +1243,12 @@ function _buildAnnTooltipHtml(ann, opts = {}) {
   const trueId = opts?.truePdfId || _getHighlightTruePdfId(ann);
   const getBacklinks = typeof opts?.getBacklinks === 'function' ? opts.getBacklinks : getBacklinksForHighlight;
   const backlinks = ann ? getBacklinks(ann, trueId) : null;
-  const mentions = Array.isArray(backlinks?.mentions) ? backlinks.mentions : [];
+  const activeMentions = Array.isArray(backlinks?.activeMentions)
+    ? backlinks.activeMentions
+    : (Array.isArray(backlinks?.mentions) ? backlinks.mentions : []);
+  const archivedCount = Number.isFinite(backlinks?.archivedCount)
+    ? backlinks.archivedCount
+    : (Array.isArray(backlinks?.archivedMentions) ? backlinks.archivedMentions.length : 0);
 
   const cacheKey = ann?.id != null ? String(ann.id) : null;
   const sig = cacheKey ? _getAnnTooltipSig(ann, backlinks) : null;
@@ -1247,7 +1260,7 @@ function _buildAnnTooltipHtml(ann, opts = {}) {
   const notes = Array.isArray(ann?.notes) ? ann.notes : [];
   const genNotes = notes.filter(n => getNoteType(n) === 'general');
   const caseCount = notes.filter(n => getNoteType(n) === 'case').length;
-  if (!genNotes.length && !caseCount && !mentions.length) {
+  if (!genNotes.length && !caseCount && !activeMentions.length && !archivedCount) {
     if (cacheKey) _tooltipHtmlCache.set(cacheKey, { sig, html: '' });
     return '';
   }
@@ -1258,7 +1271,7 @@ function _buildAnnTooltipHtml(ann, opts = {}) {
   html += `<div style="display:inline-flex; align-items:center; gap:6px; font-size:11px; font-weight:600; color:var(--ink-muted, var(--muted, #b0aaa0)); margin-bottom:6px;"><span style="width:9px; height:9px; border-radius:50%; background:${_escHtml(dotColor)}; display:inline-block; flex-shrink:0;"></span><span>${_escHtml(catInfo.name)}</span></div>`;
   if (caseCount > 0) {
     const caseLabel = caseCount === 1 ? 'case' : 'cases';
-    html += `<div style="display:flex; align-items:center; gap:6px; font-size:0.9em; font-weight:600; color:var(--accent, #c9a84c); background:var(--accent-soft, rgba(201,168,76,0.12)); border:1px solid var(--border-strong, rgba(201,168,76,0.35)); border-radius:6px; padding:4px 10px; margin-bottom:${(genNotes.length || mentions.length) ? '8px' : '0'};"><svg class="icon" style="width:14px;height:14px;flex-shrink:0" aria-hidden="true"><use href="#i-scale"/></svg> (${caseCount}) ${caseLabel}</div>`;
+    html += `<div style="display:flex; align-items:center; gap:6px; font-size:0.9em; font-weight:600; color:var(--accent, #c9a84c); background:var(--accent-soft, rgba(201,168,76,0.12)); border:1px solid var(--border-strong, rgba(201,168,76,0.35)); border-radius:6px; padding:4px 10px; margin-bottom:${(genNotes.length || activeMentions.length || archivedCount) ? '8px' : '0'};"><svg class="icon" style="width:14px;height:14px;flex-shrink:0" aria-hidden="true"><use href="#i-scale"/></svg> (${caseCount}) ${caseLabel}</div>`;
   }
 
   const toShow = Math.min(genNotes.length, 3);
@@ -1273,27 +1286,32 @@ function _buildAnnTooltipHtml(ann, opts = {}) {
     html += `<div style="border-top: 1px solid var(--border, rgba(255,255,255,0.15)); margin: 6px 0; padding-top: 6px; font-size: 0.9em; color: var(--ink-muted, var(--muted, #b0aaa0)); text-align: center; font-style: italic;">(click to manage notes)</div>`;
   }
 
-  if (mentions.length > 0) {
+  if (activeMentions.length > 0 || archivedCount > 0) {
     const hasNotesAbove = genNotes.length > 0 || caseCount > 0;
     html += `<div class="ann-tooltip-backlinks" style="${hasNotesAbove ? 'border-top: 1px solid var(--border, rgba(255,255,255,0.15)); margin-top: 8px; padding-top: 8px;' : ''}">`;
-    html += `<div style="font-size:10.5px; font-weight:700; text-transform:uppercase; letter-spacing:0.04em; color:var(--accent, #c9a84c); margin-bottom:5px;">Mentioned in Folder Notes (${mentions.length})</div>`;
-    const topMentions = mentions.slice(0, 3);
-    for (let i = 0; i < topMentions.length; i++) {
-      const m = topMentions[i];
-      const folderLabel = m.parentName
-        ? `${m.parentName} › ${m.folderName || 'Untitled'}`
-        : (m.folderName || 'Folder Notes');
-      const rawSnip = String(m.snippet || '').replace(/\s+/g, ' ').trim();
-      const shortSnip = rawSnip.length > 110 ? rawSnip.slice(0, 107).trimEnd() + '…' : rawSnip;
-      html += `<div style="margin-bottom:${i < topMentions.length - 1 ? '5px' : '0'}; font-size:0.9em; line-height:1.35;">`;
-      html += `<div style="font-weight:600; color:var(--ink, #ece6da);">${_escHtml(folderLabel)}</div>`;
-      if (shortSnip) {
-        html += `<div style="color:var(--ink-muted, var(--muted, #b0aaa0));">${_escHtml(shortSnip)}</div>`;
+    if (activeMentions.length > 0) {
+      html += `<div style="font-size:10.5px; font-weight:700; text-transform:uppercase; letter-spacing:0.04em; color:var(--accent, #c9a84c); margin-bottom:5px;">Mentioned in Folder Notes (${activeMentions.length})</div>`;
+      const topMentions = activeMentions.slice(0, 3);
+      for (let i = 0; i < topMentions.length; i++) {
+        const m = topMentions[i];
+        const folderLabel = m.parentName
+          ? `${m.parentName} › ${m.folderName || 'Untitled'}`
+          : (m.folderName || 'Folder Notes');
+        const rawSnip = String(m.snippet || '').replace(/\s+/g, ' ').trim();
+        const shortSnip = rawSnip.length > 110 ? rawSnip.slice(0, 107).trimEnd() + '…' : rawSnip;
+        html += `<div style="margin-bottom:${i < topMentions.length - 1 ? '5px' : '0'}; font-size:0.9em; line-height:1.35;">`;
+        html += `<div style="font-weight:600; color:var(--ink, #ece6da);">${_escHtml(folderLabel)}</div>`;
+        if (shortSnip) {
+          html += `<div style="color:var(--ink-muted, var(--muted, #b0aaa0));">${_escHtml(shortSnip)}</div>`;
+        }
+        html += `</div>`;
       }
-      html += `</div>`;
+      if (activeMentions.length > 3) {
+        html += `<div style="margin-top:5px; font-size:0.85em; color:var(--ink-muted, var(--muted, #b0aaa0)); font-style:italic;">+ ${activeMentions.length - 3} more (click highlight to view &amp; jump)</div>`;
+      }
     }
-    if (mentions.length > 3) {
-      html += `<div style="margin-top:5px; font-size:0.85em; color:var(--ink-muted, var(--muted, #b0aaa0)); font-style:italic;">+ ${mentions.length - 3} more (click highlight to view &amp; jump)</div>`;
+    if (archivedCount > 0) {
+      html += `<div class="ann-tip-past-note">+ ${archivedCount} mention${archivedCount === 1 ? '' : 's'} from past semesters</div>`;
     }
     html += `</div>`;
   }
@@ -1762,7 +1780,44 @@ export async function navigateAnnPanel(delta) {
 
 let _backlinksExpanded = true;
 let _backlinksIncludeArchived = false;
+let _backlinksPastOpen = false;
 let _backlinksRefreshing = false;
+const _archivedScannedPdfs = new Set();
+
+function _createBacklinkItemEl(m, { isArchived = false } = {}) {
+  const item = document.createElement('button');
+  item.type = 'button';
+  item.className = isArchived ? 'ann-backlink-item is-archived' : 'ann-backlink-item';
+
+  const folderEl = document.createElement('span');
+  folderEl.className = 'ann-backlink-folder';
+  const baseFolder = m.parentName
+    ? `${m.parentName} › ${m.folderName || 'Untitled'}`
+    : (m.folderName || 'Folder Notes');
+  folderEl.textContent = (isArchived && m.subjectName)
+    ? `${m.subjectName} · ${baseFolder}`
+    : baseFolder;
+
+  const snippetEl = document.createElement('span');
+  snippetEl.className = 'ann-backlink-snippet';
+  const rawSnip = String(m.snippet || '').replace(/\s+/g, ' ').trim();
+  snippetEl.textContent = rawSnip.length > 140 ? rawSnip.slice(0, 137).trimEnd() + '…' : rawSnip;
+
+  item.appendChild(folderEl);
+  if (rawSnip) item.appendChild(snippetEl);
+
+  item.addEventListener('click', () => {
+    const folder = (S.folders || []).find(f => f && f.id === m.folderId) || {
+      id: m.folderId,
+      name: m.folderName || 'Folder Notes',
+    };
+    import('./viewer.js').then(mod => {
+      mod.openFolderDocAtSnippet(folder, m.snippet, m.blockIndex);
+    }).catch(err => console.error(err));
+  });
+
+  return item;
+}
 
 export function renderAnnPanelBacklinks(ann) {
   const sec = document.getElementById('ann-backlinks-section');
@@ -1774,13 +1829,27 @@ export function renderAnnPanelBacklinks(ann) {
   }
 
   const trueId = _getHighlightTruePdfId(ann);
-  const bl = getBacklinksForHighlight(ann, trueId);
-  const mentions = Array.isArray(bl?.mentions) ? bl.mentions : [];
-  const isEligible = mentions.length > 0 || Boolean(
+  const bl = getBacklinksForHighlight(ann, trueId, { includeArchived: true });
+  const activeMentions = Array.isArray(bl?.activeMentions)
+    ? bl.activeMentions
+    : (Array.isArray(bl?.mentions) ? bl.mentions : []);
+  const archivedMentions = Array.isArray(bl?.archivedMentions) ? bl.archivedMentions : [];
+  const archivedByTerm = Array.isArray(bl?.archivedByTerm) ? bl.archivedByTerm : [];
+  const archivedCount = Number.isFinite(bl?.archivedCount) ? bl.archivedCount : archivedMentions.length;
+  const totalCount = activeMentions.length + archivedCount;
+  const hasArchivedLinkedFolders = Boolean(
+    trueId && (S.folders || []).some(f => {
+      if (!f || !f.id || !isFolderArchived(f.id)) return false;
+      const res = resolveDefaultRefPdfForFolder(f.id);
+      return Boolean(res && res.truePdfId === trueId);
+    })
+  );
+
+  const isEligible = totalCount > 0 || Boolean(
     trueId && resolveHighlightProvisionKey(ann, getCachedProvisionTextPages(trueId))
   );
 
-  if (!isEligible || (!mentions.length && !_backlinksIncludeArchived)) {
+  if (!isEligible || (!totalCount && !_backlinksIncludeArchived && !hasArchivedLinkedFolders)) {
     sec.hidden = true;
     sec.innerHTML = '';
     return;
@@ -1792,12 +1861,13 @@ export function renderAnnPanelBacklinks(ann) {
   const hd = document.createElement('div');
   hd.className = 'ann-backlinks__hd';
 
+  const headerCount = (_backlinksIncludeArchived || _backlinksPastOpen) ? totalCount : activeMentions.length;
   const toggleBtn = document.createElement('button');
   toggleBtn.type = 'button';
   toggleBtn.className = 'ann-backlinks__toggle';
   toggleBtn.setAttribute('aria-expanded', String(_backlinksExpanded));
   toggleBtn.style.cssText = 'background:none;border:0;padding:0;color:inherit;font:inherit;letter-spacing:inherit;text-transform:inherit;cursor:pointer;display:inline-flex;align-items:center;gap:4px;';
-  toggleBtn.textContent = `${_backlinksExpanded ? '▾' : '▸'} Mentioned in Folder Notes (${mentions.length})`;
+  toggleBtn.textContent = `${_backlinksExpanded ? '▾' : '▸'} Mentioned in Folder Notes (${headerCount})`;
 
   const controls = document.createElement('div');
   controls.className = 'ann-backlinks__controls';
@@ -1830,63 +1900,36 @@ export function renderAnnPanelBacklinks(ann) {
   listEl.className = 'ann-backlinks__list';
   listEl.hidden = !_backlinksExpanded;
 
-  if (!mentions.length) {
+  // Current Semester section (expanded)
+  const currentGroup = document.createElement('div');
+  currentGroup.className = 'ann-backlinks__group ann-backlinks__group--current';
+  const currentTitle = document.createElement('div');
+  currentTitle.className = 'backlinks-group-hdr';
+  currentTitle.textContent = `Current Semester (${activeMentions.length})`;
+  currentGroup.appendChild(currentTitle);
+
+  if (!activeMentions.length) {
     const emptyEl = document.createElement('div');
     emptyEl.className = 'ann-backlink-snippet';
-    emptyEl.textContent = 'No mentions found in folder notes.';
-    listEl.appendChild(emptyEl);
+    emptyEl.textContent = 'No mentions in current semester notes.';
+    currentGroup.appendChild(emptyEl);
   } else {
-    for (const m of mentions) {
-      const item = document.createElement('button');
-      item.type = 'button';
-      item.className = 'ann-backlink-item';
-
-      const folderEl = document.createElement('span');
-      folderEl.className = 'ann-backlink-folder';
-      folderEl.textContent = m.parentName
-        ? `${m.parentName} › ${m.folderName || 'Untitled'}`
-        : (m.folderName || 'Folder Notes');
-
-      const snippetEl = document.createElement('span');
-      snippetEl.className = 'ann-backlink-snippet';
-      const rawSnip = String(m.snippet || '').replace(/\s+/g, ' ').trim();
-      snippetEl.textContent = rawSnip.length > 140 ? rawSnip.slice(0, 137).trimEnd() + '…' : rawSnip;
-
-      item.appendChild(folderEl);
-      if (rawSnip) item.appendChild(snippetEl);
-
-      item.addEventListener('click', () => {
-        const folder = (S.folders || []).find(f => f && f.id === m.folderId) || {
-          id: m.folderId,
-          name: m.folderName || 'Folder Notes',
-        };
-        import('./viewer.js').then(mod => {
-          mod.openFolderDocAtSnippet(folder, m.snippet, m.blockIndex);
-        }).catch(err => console.error(err));
-      });
-
-      listEl.appendChild(item);
+    for (const m of activeMentions) {
+      currentGroup.appendChild(_createBacklinkItemEl(m, { isArchived: false }));
     }
   }
+  listEl.appendChild(currentGroup);
 
-  sec.appendChild(listEl);
-
-  toggleBtn.addEventListener('click', () => {
-    _backlinksExpanded = !_backlinksExpanded;
-    toggleBtn.setAttribute('aria-expanded', String(_backlinksExpanded));
-    toggleBtn.textContent = `${_backlinksExpanded ? '▾' : '▸'} Mentioned in Folder Notes (${mentions.length})`;
-    listEl.hidden = !_backlinksExpanded;
-  });
-
-  const triggerRefresh = async () => {
+  const triggerRefresh = async ({ forceRefresh = true, includeArchived = _backlinksIncludeArchived } = {}) => {
     if (!trueId || _backlinksRefreshing) return;
     _backlinksRefreshing = true;
     refreshBtn.disabled = true;
     refreshBtn.textContent = 'Refreshing…';
+    if (includeArchived) _archivedScannedPdfs.add(trueId);
     try {
       await ensurePdfBacklinksIndex(trueId, {
-        forceRefresh: true,
-        includeArchived: _backlinksIncludeArchived,
+        forceRefresh,
+        includeArchived,
       });
     } catch (e) {
       console.error(e);
@@ -1898,10 +1941,87 @@ export function renderAnnPanelBacklinks(ann) {
     }
   };
 
-  refreshBtn.addEventListener('click', triggerRefresh);
+  // Collapsible Past Semesters section (sub-grouped by term)
+  if (archivedCount > 0 || _backlinksIncludeArchived || hasArchivedLinkedFolders) {
+    const pastDetails = document.createElement('details');
+    pastDetails.className = 'backlinks-past-details';
+    pastDetails.open = Boolean(_backlinksPastOpen || _backlinksIncludeArchived);
+
+    const pastSummary = document.createElement('summary');
+    pastSummary.className = 'backlinks-past-summary';
+    pastSummary.textContent = `Past Semesters (${archivedCount})`;
+    pastDetails.appendChild(pastSummary);
+
+    if (archivedCount > 0) {
+      const termGroups = archivedByTerm.length > 0
+        ? archivedByTerm
+        : [{ termId: '__legacy__', termName: 'Archived Subjects', mentions: archivedMentions }];
+      for (const tg of termGroups) {
+        const tgEl = document.createElement('div');
+        tgEl.className = 'ann-backlinks__term-group';
+
+        const tgTitle = document.createElement('div');
+        tgTitle.className = 'backlinks-term-subhdr';
+        tgTitle.textContent = `${tg.termName || 'Past Semester'} (${tg.mentions.length})`;
+        tgEl.appendChild(tgTitle);
+
+        for (const m of tg.mentions) {
+          tgEl.appendChild(_createBacklinkItemEl(m, { isArchived: true }));
+        }
+        pastDetails.appendChild(tgEl);
+      }
+    } else {
+      const emptyPast = document.createElement('div');
+      emptyPast.className = 'ann-backlink-snippet';
+      emptyPast.textContent = _backlinksRefreshing
+        ? 'Loading mentions from past semesters…'
+        : 'No mentions found in past semesters.';
+      pastDetails.appendChild(emptyPast);
+    }
+
+    pastDetails.addEventListener('toggle', () => {
+      const isOpen = Boolean(pastDetails.open);
+      const wasOpen = _backlinksPastOpen;
+      _backlinksPastOpen = isOpen;
+      if (isOpen && !wasOpen) {
+        _backlinksIncludeArchived = true;
+        archChk.checked = true;
+        toggleBtn.textContent = `${_backlinksExpanded ? '▾' : '▸'} Mentioned in Folder Notes (${totalCount})`;
+        if (trueId && !_archivedScannedPdfs.has(trueId)) {
+          triggerRefresh({ forceRefresh: false, includeArchived: true });
+        }
+      } else if (!isOpen && wasOpen) {
+        _backlinksIncludeArchived = false;
+        archChk.checked = false;
+        toggleBtn.textContent = `${_backlinksExpanded ? '▾' : '▸'} Mentioned in Folder Notes (${activeMentions.length})`;
+      }
+    });
+
+    listEl.appendChild(pastDetails);
+  }
+
+  sec.appendChild(listEl);
+
+  toggleBtn.addEventListener('click', () => {
+    _backlinksExpanded = !_backlinksExpanded;
+    const liveCount = (_backlinksIncludeArchived || _backlinksPastOpen) ? totalCount : activeMentions.length;
+    toggleBtn.setAttribute('aria-expanded', String(_backlinksExpanded));
+    toggleBtn.textContent = `${_backlinksExpanded ? '▾' : '▸'} Mentioned in Folder Notes (${liveCount})`;
+    listEl.hidden = !_backlinksExpanded;
+  });
+
+  refreshBtn.addEventListener('click', () => {
+    if (trueId && _backlinksIncludeArchived) _archivedScannedPdfs.delete(trueId);
+    triggerRefresh({ forceRefresh: true, includeArchived: _backlinksIncludeArchived });
+  });
   archChk.addEventListener('change', () => {
     _backlinksIncludeArchived = Boolean(archChk.checked);
-    triggerRefresh();
+    _backlinksPastOpen = _backlinksIncludeArchived;
+    if (_backlinksIncludeArchived) {
+      triggerRefresh({ forceRefresh: false, includeArchived: true });
+    } else if (S.selAnn && String(S.selAnn.id) === String(ann.id)) {
+      renderAnnPanelBacklinks(S.selAnn);
+    }
   });
 }
 

@@ -5,15 +5,26 @@
 //   - Drag-to-reorder folders
 //   - Recent PDFs
 // ═══════════════════════════════════════════════
-import { S, isSubjectArchived, getVisibleSubjects, getArchivedSubjects } from './state.js';
+import {
+  S,
+  isSubjectArchived,
+  getVisibleSubjects,
+  getArchivedSubjects,
+  isCoreCodalPdf,
+  getCoreCodalPdfs,
+  getActiveTerm,
+  getPastTerms,
+} from './state.js';
 import { toast, openModal, closeModal, syncSpin, syncOK, syncErr } from './ui.js';
 import {
   dbLoad,
   dbCreateSubject, dbRenameSubject, dbDelSubject, setSubjectArchived,
   dbCreateFolder,  dbRenameFolder,  dbDelFolder, dbReorderFolder, dbMoveFolder,
   dbRegisterPDF,   dbRenamePDF,     dbDelPDF,    dbMovePDF, dbReorderPDF,
-  dbLoadAnnCounts, dbUpdateFolderNotes, dbSetSetting, dbGetSetting
+  dbLoadAnnCounts, dbUpdateFolderNotes, dbSetSetting, dbGetSetting,
+  setCoreCodalPinned, dbSetTermArchived,
 } from './db.js';
+import { updateTermLabels, openStartNewSemesterModal } from './semester-ui.js';
 import { safeStorageGet, safeStorageSet, safeStorageRemove } from './storage.js';
 import { isFolderOfflineReady, makeFolderAvailableOffline, removeFolderOfflineCache } from './offline.js';
 import { driveUploadPDF, driveDeleteFile, driveEnsureSubFolder, driveResolveFolderPath, scheduleDriveOrganize } from './drive.js';
@@ -275,6 +286,47 @@ function ensureLibCtxMenuItems() {
       await makeFolderAvailableOffline(folderTarget);
     });
   }
+  if (!document.getElementById('lib-ctx-pin-codal')) {
+    const pinCodalItem = document.createElement('div');
+    pinCodalItem.className = 'ctx-item';
+    pinCodalItem.id = 'lib-ctx-pin-codal';
+    setCtxItemLabel(pinCodalItem, 'i-pin', 'Pin to Core Codals');
+    const anchor = document.getElementById('lib-ctx-set-page') || document.getElementById('lib-ctx-link');
+    if (anchor && anchor.nextSibling) {
+      menu.insertBefore(pinCodalItem, anchor.nextSibling);
+    } else {
+      menu.appendChild(pinCodalItem);
+    }
+  }
+  if (!document.getElementById('lib-ctx-scaffold-syllabus')) {
+    const scaffoldItem = document.createElement('div');
+    scaffoldItem.className = 'ctx-item';
+    scaffoldItem.id = 'lib-ctx-scaffold-syllabus';
+    setCtxItemLabel(scaffoldItem, 'i-folder', 'Scaffold Subfolders from Syllabus…');
+    const sylBtn = document.getElementById('lib-ctx-syllabus');
+    if (sylBtn && sylBtn.nextSibling) {
+      menu.insertBefore(scaffoldItem, sylBtn.nextSibling);
+    } else if (sylBtn) {
+      menu.appendChild(scaffoldItem);
+    } else {
+      const exportBtn = document.getElementById('lib-ctx-export-pdf');
+      if (exportBtn) menu.insertBefore(scaffoldItem, exportBtn);
+      else menu.appendChild(scaffoldItem);
+    }
+  }
+  const subjMenuEl = document.getElementById('subj-ctx-menu');
+  if (subjMenuEl && !document.getElementById('subj-ctx-scaffold-syllabus')) {
+    const subjScaffoldItem = document.createElement('div');
+    subjScaffoldItem.className = 'ctx-item';
+    subjScaffoldItem.id = 'subj-ctx-scaffold-syllabus';
+    setCtxItemLabel(subjScaffoldItem, 'i-list', 'Scaffold Folders from Syllabus…');
+    const refAnchor = document.getElementById('subj-ctx-ref-pdf');
+    if (refAnchor && refAnchor.nextSibling) {
+      subjMenuEl.insertBefore(subjScaffoldItem, refAnchor.nextSibling);
+    } else {
+      subjMenuEl.appendChild(subjScaffoldItem);
+    }
+  }
   if (!document.getElementById('lib-ctx-ref-pdf')) {
     const refPdfItem = document.createElement('div');
     refPdfItem.className = 'ctx-item';
@@ -438,6 +490,17 @@ export function showLibCtxMenu(item, x, y, isFolder = false) {
   document.getElementById('lib-ctx-reference').style.display = hideSinglePdfItems ? 'none' : 'flex';
   const setPageBtn = document.getElementById('lib-ctx-set-page');
   if (setPageBtn) setPageBtn.style.display = hideSinglePdfItems ? 'none' : 'flex';
+  const pinCodalBtn = document.getElementById('lib-ctx-pin-codal');
+  if (pinCodalBtn) {
+    pinCodalBtn.style.display = hideSinglePdfItems ? 'none' : 'flex';
+    if (!hideSinglePdfItems && item) {
+      setCtxItemLabel(
+        pinCodalBtn,
+        'i-pin',
+        isCoreCodalPdf(item) ? 'Unpin from Core Codals' : 'Pin to Core Codals'
+      );
+    }
+  }
   document.getElementById('lib-ctx-link').style.display = hideSinglePdfItems ? 'none' : 'flex';
   const moveFolderBtn = document.getElementById('ctx-move-folder');
   if (moveFolderBtn) moveFolderBtn.style.display = (isMultiFolder || isMultiPdf) ? 'none' : 'flex';
@@ -509,6 +572,8 @@ export function showLibCtxMenu(item, x, y, isFolder = false) {
   document.getElementById('lib-ctx-gdrive').style.display = hideSinglePdfItems ? 'none' : 'flex';
   const sylBtn = document.getElementById('lib-ctx-syllabus');
   if (sylBtn) sylBtn.style.display = (isFolder && !isMultiFolder) ? 'flex' : 'none';
+  const scaffoldFoldBtn = document.getElementById('lib-ctx-scaffold-syllabus');
+  if (scaffoldFoldBtn) scaffoldFoldBtn.style.display = (isFolder && !isMultiFolder) ? 'flex' : 'none';
   const refPdfBtn = document.getElementById('lib-ctx-ref-pdf');
   if (refPdfBtn) refPdfBtn.style.display = (isFolder && !isMultiFolder) ? 'flex' : 'none';
   const autoAnnBtn = document.getElementById('lib-ctx-auto-annotate');
@@ -971,6 +1036,39 @@ export function initContextMenu() {
     openSyllabusModal(folder.id);
   });
 
+  // "Pin / Unpin Core Codal"
+  const pinCodalClickEl = document.getElementById('lib-ctx-pin-codal');
+  if (pinCodalClickEl && !pinCodalClickEl.dataset.laBound) {
+    pinCodalClickEl.dataset.laBound = '1';
+    pinCodalClickEl.addEventListener('click', async () => {
+      if (!_ctxTarget || _ctxIsFolder || Array.isArray(_ctxTarget)) return;
+      const pdf = _ctxTarget;
+      const trueId = pdf.linked_pdf_id || pdf.id;
+      const nextPinned = !isCoreCodalPdf(pdf);
+      hideLibCtxMenu();
+      try {
+        await setCoreCodalPinned(trueId, nextPinned);
+        renderLibrary();
+        toast(nextPinned ? `Pinned "${pdf.name}" to Core Codals` : `Removed "${pdf.name}" from Core Codals`);
+      } catch (err) {
+        toast(`Could not update Core Codals: ${err?.message || 'Unknown error'}`);
+      }
+    });
+  }
+
+  // "Scaffold Subfolders from Syllabus…"
+  const foldScaffoldClickEl = document.getElementById('lib-ctx-scaffold-syllabus');
+  if (foldScaffoldClickEl && !foldScaffoldClickEl.dataset.laBound) {
+    foldScaffoldClickEl.dataset.laBound = '1';
+    foldScaffoldClickEl.addEventListener('click', async () => {
+      if (!_ctxTarget || !_ctxIsFolder || Array.isArray(_ctxTarget)) return;
+      const folder = _ctxTarget;
+      hideLibCtxMenu();
+      const { openSyllabusScaffoldModal } = await import('./syllabus-scaffold.js');
+      openSyllabusScaffoldModal({ subjectId: folder.subject_id, parentFolderId: folder.id });
+    });
+  }
+
   // "Export Notes to PDF"
   document.getElementById('lib-ctx-export-pdf')?.addEventListener('click', () => {
     if (!_ctxTarget) return;
@@ -1052,6 +1150,18 @@ export function initContextMenu() {
     if (!subj) return;
     import('./codal-ref.js').then(m => m.openRefPdfPickerModal?.({ mode: 'subject', subjectId: subj.id })).catch(() => {});
   });
+
+  const subjScaffoldClickEl = document.getElementById('subj-ctx-scaffold-syllabus');
+  if (subjScaffoldClickEl && !subjScaffoldClickEl.dataset.laBound) {
+    subjScaffoldClickEl.dataset.laBound = '1';
+    subjScaffoldClickEl.addEventListener('click', async () => {
+      const subj = _ctxSubj;
+      hideLibCtxMenu();
+      if (!subj) return;
+      const { openSyllabusScaffoldModal } = await import('./syllabus-scaffold.js');
+      openSyllabusScaffoldModal({ subjectId: subj.id });
+    });
+  }
 
   document.getElementById('subj-ctx-add-fold')?.addEventListener('click', () => {
     const subj = _ctxSubj;
@@ -1555,7 +1665,364 @@ async function handleMoveInto(targetFolderId, draggedIds) {
 }
 
 
+let _pastSemestersOpen = false;
+const _expandedPastTerms = new Set();
+const _expandedPastSubjs = new Set();
+const _expandedPastFolds = new Set();
+
+function _collectFolderSubtreeIds(rootFolderId) {
+  const ids = new Set([rootFolderId]);
+  const stack = [rootFolderId];
+  while (stack.length) {
+    const cur = stack.pop();
+    for (const f of (S.folders || [])) {
+      if (f && f.parent_folder_id === cur && !ids.has(f.id)) {
+        ids.add(f.id);
+        stack.push(f.id);
+      }
+    }
+  }
+  return ids;
+}
+
+function _getDeletionSafetyNote(deletingPdfIds) {
+  const delSet = new Set(deletingPdfIds);
+  if (!delSet.size) return '';
+  let hasSurvivingShortcuts = false;
+  let deletesCoreCodal = false;
+  for (const p of (S.pdfs || [])) {
+    if (!p || !delSet.has(p.id)) continue;
+    if (isCoreCodalPdf(p)) deletesCoreCodal = true;
+    if (!p.linked_pdf_id) {
+      if ((S.pdfs || []).some(other => other && other.linked_pdf_id === p.id && !delSet.has(other.id))) {
+        hasSurvivingShortcuts = true;
+      }
+    }
+  }
+  let note = '';
+  if (hasSurvivingShortcuts) {
+    note += '\n\nShared codals linked in other subjects will be preserved automatically.';
+  }
+  if (deletesCoreCodal) {
+    note += '\n\nNote: This includes a pinned Core Codal.';
+  }
+  return note;
+}
+
+function renderCoreCodalsShelf() {
+  const shelf = document.getElementById('core-codals-shelf');
+  if (!shelf) return;
+  const codals = getCoreCodalPdfs();
+  if (!codals.length) {
+    shelf.hidden = true;
+    shelf.innerHTML = '';
+    return;
+  }
+  shelf.hidden = false;
+  shelf.innerHTML = '';
+
+  const header = document.createElement('div');
+  header.className = 'core-codals-shelf__hd';
+  header.innerHTML = `<span class="core-codals-shelf__title">${svgIcon('i-book')}<span>Core Codals &amp; Statutes</span></span><span class="core-codals-shelf__count">${codals.length}</span>`;
+  shelf.appendChild(header);
+
+  const list = document.createElement('div');
+  list.className = 'core-codals-shelf__list';
+
+  codals.forEach(pdf => {
+    const row = document.createElement('div');
+    row.className = 'core-codal-row' + (S.curPDF?.id === pdf.id ? ' active' : '');
+    row.dataset.id = pdf.id;
+    row.title = pdf.name || 'Core Codal';
+
+    const iconWrap = document.createElement('span');
+    iconWrap.className = 'core-codal-icon';
+    iconWrap.innerHTML = svgIcon('i-book');
+
+    const nameEl = document.createElement('span');
+    nameEl.className = 'core-codal-name';
+    nameEl.textContent = pdf.name || 'Untitled PDF';
+
+    const unpinBtn = document.createElement('button');
+    unpinBtn.type = 'button';
+    unpinBtn.className = 'core-codal-unpin';
+    unpinBtn.title = 'Unpin from Core Codals';
+    unpinBtn.setAttribute('aria-label', `Unpin ${pdf.name || 'PDF'} from Core Codals`);
+    unpinBtn.textContent = '×';
+    unpinBtn.addEventListener('click', async e => {
+      e.stopPropagation();
+      unpinBtn.disabled = true;
+      try {
+        await setCoreCodalPinned(pdf.id, false);
+        renderLibrary();
+        toast(`Removed "${pdf.name}" from Core Codals`);
+      } finally {
+        if (unpinBtn.isConnected) unpinBtn.disabled = false;
+      }
+    });
+
+    row.addEventListener('click', () => {
+      openPDFFromLibrary(pdf);
+      closeSidebar();
+    });
+    row.addEventListener('contextmenu', e => {
+      e.preventDefault();
+      e.stopPropagation();
+      showLibCtxMenu(pdf, e.clientX, e.clientY);
+    });
+
+    row.appendChild(iconWrap);
+    row.appendChild(nameEl);
+    row.appendChild(unpinBtn);
+    list.appendChild(row);
+  });
+
+  shelf.appendChild(list);
+}
+
+function _buildReadOnlyPastFolderEl(fold, depth = 0) {
+  const wrap = document.createElement('div');
+  wrap.className = 'past-fold';
+  wrap.dataset.id = fold.id;
+  const exp = _expandedPastFolds.has(fold.id);
+
+  const hd = document.createElement('div');
+  hd.className = 'past-fold-hd';
+  hd.style.paddingLeft = `${18 + depth * 12}px`;
+  hd.innerHTML = `
+    <span class="li-chev tree__chevron ${exp ? 'open' : 'closed'}" aria-hidden="true">${svgIcon('i-chevron')}</span>
+    <span class="li-fold-icon" style="display:inline-flex;align-items:center;">${svgIcon('i-folder')}</span>
+    <span class="past-item-name" title="${escLibHtml(fold.name || 'Folder')}">${escLibHtml(fold.name || 'Untitled Folder')}</span>
+  `;
+
+  const ch = document.createElement('div');
+  ch.className = 'past-fold-ch';
+  ch.style.display = exp ? 'flex' : 'none';
+  ch.style.flexDirection = 'column';
+
+  hd.addEventListener('click', e => {
+    if (e.target.closest('.li-chev')) {
+      const next = !_expandedPastFolds.has(fold.id);
+      if (next) _expandedPastFolds.add(fold.id);
+      else _expandedPastFolds.delete(fold.id);
+      const chev = hd.querySelector('.li-chev');
+      chev?.classList.toggle('open', next);
+      chev?.classList.toggle('closed', !next);
+      ch.style.display = next ? 'flex' : 'none';
+    } else {
+      S.activeFolderId = fold.id;
+      openFolderDoc(fold);
+      closeSidebar();
+    }
+  });
+
+  const childFolds = (S.folders || [])
+    .filter(f => f && f.parent_folder_id === fold.id)
+    .sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0));
+  const childPdfs = (S.pdfs || [])
+    .filter(p => p && p.folder_id === fold.id)
+    .sort((a, b) => ((a.sort_order ?? 0) - (b.sort_order ?? 0)) || String(a.name || '').localeCompare(String(b.name || '')));
+
+  childFolds.forEach(cf => ch.appendChild(_buildReadOnlyPastFolderEl(cf, depth + 1)));
+  childPdfs.forEach(pdf => {
+    const pRow = document.createElement('div');
+    pRow.className = 'past-pdf' + (S.curPDF?.id === pdf.id ? ' active' : '');
+    pRow.dataset.id = pdf.id;
+    pRow.style.paddingLeft = `${32 + depth * 12}px`;
+    pRow.title = pdf.name || 'PDF';
+    pRow.innerHTML = `
+      <span class="past-pdf-icon" style="display:inline-flex;align-items:center;">${svgIcon('i-note')}</span>
+      <span class="past-item-name">${pdf.linked_pdf_id ? `<span style="color:var(--gold);margin-right:3px;display:inline-flex;vertical-align:middle;" title="Shortcut">${svgIcon('i-link')}</span>` : ''}${escLibHtml(pdf.name || 'Untitled PDF')}</span>
+    `;
+    pRow.addEventListener('click', () => {
+      openPDFFromLibrary(pdf);
+      closeSidebar();
+    });
+    ch.appendChild(pRow);
+  });
+
+  wrap.appendChild(hd);
+  wrap.appendChild(ch);
+  return wrap;
+}
+
+function buildPastSemestersSection() {
+  const archivedSubjects = getArchivedSubjects();
+  if (!archivedSubjects.length) return null;
+
+  const archivedById = new Map(archivedSubjects.map(s => [s.id, s]));
+  const assignedIds = new Set();
+  const groups = [];
+
+  for (const term of getPastTerms()) {
+    const termSubjects = (term.subjectIds || [])
+      .map(id => archivedById.get(id))
+      .filter(Boolean);
+    if (!termSubjects.length) continue;
+    termSubjects.forEach(s => assignedIds.add(s.id));
+    groups.push({ id: `term:${term.id}`, termId: term.id, name: term.name || 'Past Semester', subjects: termSubjects, isLegacy: false });
+  }
+
+  const legacySubjects = archivedSubjects.filter(s => !assignedIds.has(s.id));
+  if (legacySubjects.length) {
+    groups.push({ id: 'legacy:archived', termId: null, name: 'Archived Subjects', subjects: legacySubjects, isLegacy: true });
+  }
+  if (!groups.length) return null;
+
+  const section = document.createElement('div');
+  section.className = 'past-semesters-section';
+
+  const hd = document.createElement('div');
+  hd.className = 'past-semesters-toggle';
+  hd.innerHTML = `
+    <span class="li-chev tree__chevron ${_pastSemestersOpen ? 'open' : 'closed'}" aria-hidden="true">${svgIcon('i-chevron')}</span>
+    <span class="past-semesters-title">Past Semesters (${archivedSubjects.length})</span>
+  `;
+
+  const body = document.createElement('div');
+  body.className = 'past-semesters-body';
+  body.style.display = _pastSemestersOpen ? 'flex' : 'none';
+  body.style.flexDirection = 'column';
+
+  hd.addEventListener('click', () => {
+    _pastSemestersOpen = !_pastSemestersOpen;
+    const chev = hd.querySelector('.li-chev');
+    chev?.classList.toggle('open', _pastSemestersOpen);
+    chev?.classList.toggle('closed', !_pastSemestersOpen);
+    body.style.display = _pastSemestersOpen ? 'flex' : 'none';
+  });
+
+  groups.forEach(group => {
+    const termWrap = document.createElement('div');
+    termWrap.className = 'past-term-group';
+
+    const termExp = _expandedPastTerms.has(group.id);
+    const termHd = document.createElement('div');
+    termHd.className = 'past-term-hdr';
+
+    const termChev = document.createElement('span');
+    termChev.className = `li-chev tree__chevron ${termExp ? 'open' : 'closed'}`;
+    termChev.setAttribute('aria-hidden', 'true');
+    termChev.innerHTML = svgIcon('i-chevron');
+
+    const termName = document.createElement('span');
+    termName.className = 'past-term-name';
+    termName.textContent = group.name;
+    termName.title = `${group.name} (${group.subjects.length} subject${group.subjects.length === 1 ? '' : 's'})`;
+
+    termHd.appendChild(termChev);
+    termHd.appendChild(termName);
+
+    if (!group.isLegacy && group.termId) {
+      const restoreTermBtn = document.createElement('button');
+      restoreTermBtn.type = 'button';
+      restoreTermBtn.className = 'past-term-restore';
+      restoreTermBtn.textContent = 'Restore Term';
+      restoreTermBtn.addEventListener('click', async e => {
+        e.stopPropagation();
+        restoreTermBtn.disabled = true;
+        try {
+          await dbSetTermArchived(group.termId, false);
+          refreshArchivedSubjectDependents();
+          toast(`Restored semester "${group.name}"`);
+        } finally {
+          if (restoreTermBtn.isConnected) restoreTermBtn.disabled = false;
+        }
+      });
+      termHd.appendChild(restoreTermBtn);
+    }
+
+    const termBody = document.createElement('div');
+    termBody.className = 'past-term-body';
+    termBody.style.display = termExp ? 'flex' : 'none';
+    termBody.style.flexDirection = 'column';
+
+    termHd.addEventListener('click', () => {
+      const next = !_expandedPastTerms.has(group.id);
+      if (next) _expandedPastTerms.add(group.id);
+      else _expandedPastTerms.delete(group.id);
+      termChev.classList.toggle('open', next);
+      termChev.classList.toggle('closed', !next);
+      termBody.style.display = next ? 'flex' : 'none';
+    });
+
+    group.subjects.forEach((subj, idx) => {
+      const subjWrap = document.createElement('div');
+      subjWrap.className = 'past-subj-readonly';
+      const subjExp = _expandedPastSubjs.has(subj.id);
+
+      const subjHd = document.createElement('div');
+      subjHd.className = 'past-subj-hd';
+
+      const subjChev = document.createElement('span');
+      subjChev.className = `li-chev tree__chevron ${subjExp ? 'open' : 'closed'}`;
+      subjChev.setAttribute('aria-hidden', 'true');
+      subjChev.innerHTML = svgIcon('i-chevron');
+
+      const dot = document.createElement('span');
+      dot.className = 'past-subj-dot';
+      dot.style.background = getSubjectBinderColor(subj, idx);
+
+      const sName = document.createElement('span');
+      sName.className = 'past-item-name';
+      sName.textContent = subj.name || 'Untitled Subject';
+      sName.title = subj.name || '';
+
+      const restoreSubjBtn = document.createElement('button');
+      restoreSubjBtn.type = 'button';
+      restoreSubjBtn.className = 'past-subj-restore';
+      restoreSubjBtn.textContent = 'Restore';
+      restoreSubjBtn.addEventListener('click', async e => {
+        e.stopPropagation();
+        restoreSubjBtn.disabled = true;
+        try {
+          await setSubjectArchiveState(subj, false);
+        } finally {
+          if (restoreSubjBtn.isConnected) restoreSubjBtn.disabled = false;
+        }
+      });
+
+      subjHd.appendChild(subjChev);
+      subjHd.appendChild(dot);
+      subjHd.appendChild(sName);
+      subjHd.appendChild(restoreSubjBtn);
+
+      const subjBody = document.createElement('div');
+      subjBody.className = 'past-subj-ch';
+      subjBody.style.display = subjExp ? 'flex' : 'none';
+      subjBody.style.flexDirection = 'column';
+
+      subjHd.addEventListener('click', () => {
+        const next = !_expandedPastSubjs.has(subj.id);
+        if (next) _expandedPastSubjs.add(subj.id);
+        else _expandedPastSubjs.delete(subj.id);
+        subjChev.classList.toggle('open', next);
+        subjChev.classList.toggle('closed', !next);
+        subjBody.style.display = next ? 'flex' : 'none';
+      });
+
+      const rootFolds = (S.folders || [])
+        .filter(f => f && f.subject_id === subj.id && !f.parent_folder_id)
+        .sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0));
+      rootFolds.forEach(f => subjBody.appendChild(_buildReadOnlyPastFolderEl(f, 0)));
+
+      subjWrap.appendChild(subjHd);
+      subjWrap.appendChild(subjBody);
+      termBody.appendChild(subjWrap);
+    });
+
+    termWrap.appendChild(termHd);
+    termWrap.appendChild(termBody);
+    body.appendChild(termWrap);
+  });
+
+  section.appendChild(hd);
+  section.appendChild(body);
+  return section;
+}
+
 function refreshArchivedSubjectDependents() {
+  updateTermLabels();
   renderLibrary();
   renderRecentPDFs?.();
   renderEditableSchedule?.();
@@ -1567,7 +2034,7 @@ async function setSubjectArchiveState(subj, archived) {
   await setSubjectArchived(subj.id, archived);
   refreshArchivedSubjectDependents();
   if (archived) {
-    toast(`Archived "${subj.name}" — preserved in Settings → Archived Subjects`);
+    toast(`Archived "${subj.name}" — preserved in Past Semesters`);
   } else {
     toast(`Restored "${subj.name}"`);
   }
@@ -1590,91 +2057,206 @@ function renameSubjectRow(subj, subjEl) {
 
 function deleteSubjectWithConfirm(subj) {
   if (!subj?.id) return;
-  if (!confirm(`Delete subject "${subj.name}" and all its content?`)) return;
+  const subjFolderIds = new Set(S.folders.filter(f => f.subject_id === subj.id).map(f => f.id));
+  const deletingPdfIds = S.pdfs.filter(p => subjFolderIds.has(p.folder_id)).map(p => p.id);
+  const safetyNote = _getDeletionSafetyNote(deletingPdfIds);
+  if (!confirm(`Delete subject "${subj.name}" and all its content?${safetyNote}`)) return;
   dbDelSubject(subj.id).then(() => {
     refreshArchivedSubjectDependents();
     toast('Deleted');
   });
 }
 
+function _buildSettingsArchivedSubjectRow(subj, idx) {
+  const subjFolderIds = new Set(S.folders.filter(f => f.subject_id === subj.id).map(f => f.id));
+  const folderCount = subjFolderIds.size;
+  const pdfCount = S.pdfs.filter(p => subjFolderIds.has(p.folder_id)).length;
+
+  const row = document.createElement('div');
+  row.className = 'archived-subj-row';
+
+  const dot = document.createElement('span');
+  dot.className = 'archived-subj-dot';
+  dot.style.background = getSubjectBinderColor(subj, idx);
+
+  const info = document.createElement('div');
+  info.className = 'archived-subj-info';
+
+  const nameEl = document.createElement('div');
+  nameEl.className = 'archived-subj-name';
+  nameEl.textContent = subj.name || 'Untitled Subject';
+  nameEl.title = subj.name || '';
+
+  const metaEl = document.createElement('div');
+  metaEl.className = 'archived-subj-meta';
+  metaEl.textContent = `${folderCount} folder${folderCount === 1 ? '' : 's'} · ${pdfCount} PDF${pdfCount === 1 ? '' : 's'}`;
+
+  info.appendChild(nameEl);
+  info.appendChild(metaEl);
+
+  const restoreBtn = document.createElement('button');
+  restoreBtn.type = 'button';
+  restoreBtn.className = 'archived-subj-restore';
+  restoreBtn.textContent = 'Restore';
+  restoreBtn.addEventListener('click', async () => {
+    restoreBtn.disabled = true;
+    try {
+      await setSubjectArchiveState(subj, false);
+    } finally {
+      if (restoreBtn.isConnected) restoreBtn.disabled = false;
+    }
+  });
+
+  const delBtn = document.createElement('button');
+  delBtn.type = 'button';
+  delBtn.className = 'archived-subj-del';
+  delBtn.textContent = 'Delete';
+  delBtn.addEventListener('click', () => deleteSubjectWithConfirm(subj));
+
+  row.appendChild(dot);
+  row.appendChild(info);
+  row.appendChild(restoreBtn);
+  row.appendChild(delBtn);
+  return row;
+}
+
 export function renderArchivedSubjectsSettings() {
   const listEl = document.getElementById('settings-archived-subjects-list');
   if (!listEl) return;
   const archived = getArchivedSubjects();
+  const pastTerms = getPastTerms();
+  const activeTerm = getActiveTerm();
   listEl.textContent = '';
 
-  if (!archived.length) {
+  const topBar = document.createElement('div');
+  topBar.className = 'semester-settings-bar';
+
+  const termInfo = document.createElement('div');
+  termInfo.className = 'semester-settings-active';
+  const termLabel = document.createElement('span');
+  termLabel.className = 'semester-settings-label';
+  termLabel.textContent = 'Active Semester';
+  const termVal = document.createElement('strong');
+  termVal.className = 'semester-settings-name';
+  termVal.textContent = activeTerm?.name || 'Not set';
+  termInfo.appendChild(termLabel);
+  termInfo.appendChild(termVal);
+
+  const startBtn = document.createElement('button');
+  startBtn.type = 'button';
+  startBtn.className = 'btn-gold semester-settings-start-btn';
+  startBtn.textContent = 'Start New Semester…';
+  startBtn.addEventListener('click', () => openStartNewSemesterModal());
+
+  topBar.appendChild(termInfo);
+  topBar.appendChild(startBtn);
+  listEl.appendChild(topBar);
+
+  if (!archived.length && !pastTerms.length) {
     const empty = document.createElement('div');
     empty.className = 'archived-subj-empty';
-    empty.textContent = 'No archived subjects. Right-click any subject in the sidebar to archive it safely.';
+    empty.textContent = 'No archived subjects. Use "Start New Semester…" above or right-click any subject in the sidebar to archive it safely.';
     listEl.appendChild(empty);
     return;
   }
 
-  archived.forEach((subj, idx) => {
-    const subjFolderIds = new Set(S.folders.filter(f => f.subject_id === subj.id).map(f => f.id));
-    const folderCount = subjFolderIds.size;
-    const pdfCount = S.pdfs.filter(p => subjFolderIds.has(p.folder_id)).length;
+  const archivedById = new Map(archived.map(s => [s.id, s]));
+  const assignedIds = new Set();
 
-    const row = document.createElement('div');
-    row.className = 'archived-subj-row';
+  pastTerms.forEach(term => {
+    const termSubjects = (term.subjectIds || [])
+      .map(id => archivedById.get(id))
+      .filter(Boolean);
+    termSubjects.forEach(s => assignedIds.add(s.id));
 
-    const dot = document.createElement('span');
-    dot.className = 'archived-subj-dot';
-    dot.style.background = getSubjectBinderColor(subj, idx);
+    const termBlock = document.createElement('div');
+    termBlock.className = 'settings-past-term';
 
-    const info = document.createElement('div');
-    info.className = 'archived-subj-info';
+    const termHd = document.createElement('div');
+    termHd.className = 'settings-past-term-hd';
 
-    const nameEl = document.createElement('div');
-    nameEl.className = 'archived-subj-name';
-    nameEl.textContent = subj.name || 'Untitled Subject';
-    nameEl.title = subj.name || '';
+    const tTitle = document.createElement('div');
+    tTitle.className = 'settings-past-term-title';
+    tTitle.textContent = term.name || 'Past Semester';
 
-    const metaEl = document.createElement('div');
-    metaEl.className = 'archived-subj-meta';
-    metaEl.textContent = `${folderCount} folder${folderCount === 1 ? '' : 's'} · ${pdfCount} PDF${pdfCount === 1 ? '' : 's'}`;
+    const tMeta = document.createElement('span');
+    tMeta.className = 'settings-past-term-meta';
+    tMeta.textContent = `${termSubjects.length} subject${termSubjects.length === 1 ? '' : 's'}`;
 
-    info.appendChild(nameEl);
-    info.appendChild(metaEl);
-
-    const restoreBtn = document.createElement('button');
-    restoreBtn.type = 'button';
-    restoreBtn.className = 'archived-subj-restore';
-    restoreBtn.textContent = 'Restore';
-    restoreBtn.addEventListener('click', async () => {
-      restoreBtn.disabled = true;
+    const restoreTermBtn = document.createElement('button');
+    restoreTermBtn.type = 'button';
+    restoreTermBtn.className = 'archived-subj-restore';
+    restoreTermBtn.textContent = 'Restore Term';
+    restoreTermBtn.addEventListener('click', async () => {
+      restoreTermBtn.disabled = true;
       try {
-        await setSubjectArchiveState(subj, false);
+        await dbSetTermArchived(term.id, false);
+        refreshArchivedSubjectDependents();
+        toast(`Restored semester "${term.name}"`);
       } finally {
-        if (restoreBtn.isConnected) restoreBtn.disabled = false;
+        if (restoreTermBtn.isConnected) restoreTermBtn.disabled = false;
       }
     });
 
-    row.appendChild(dot);
-    row.appendChild(info);
-    row.appendChild(restoreBtn);
-    listEl.appendChild(row);
+    termHd.appendChild(tTitle);
+    termHd.appendChild(tMeta);
+    termHd.appendChild(restoreTermBtn);
+    termBlock.appendChild(termHd);
+
+    termSubjects.forEach((subj, idx) => {
+      termBlock.appendChild(_buildSettingsArchivedSubjectRow(subj, idx));
+    });
+    listEl.appendChild(termBlock);
   });
+
+  const legacySubjects = archived.filter(s => !assignedIds.has(s.id));
+  if (legacySubjects.length) {
+    const legacyBlock = document.createElement('div');
+    legacyBlock.className = 'settings-past-term';
+
+    if (pastTerms.length) {
+      const legacyHd = document.createElement('div');
+      legacyHd.className = 'settings-past-term-hd';
+      const lTitle = document.createElement('div');
+      lTitle.className = 'settings-past-term-title';
+      lTitle.textContent = 'Archived Subjects';
+      const lMeta = document.createElement('span');
+      lMeta.className = 'settings-past-term-meta';
+      lMeta.textContent = `${legacySubjects.length} subject${legacySubjects.length === 1 ? '' : 's'}`;
+      legacyHd.appendChild(lTitle);
+      legacyHd.appendChild(lMeta);
+      legacyBlock.appendChild(legacyHd);
+    }
+
+    legacySubjects.forEach((subj, idx) => {
+      legacyBlock.appendChild(_buildSettingsArchivedSubjectRow(subj, idx));
+    });
+    listEl.appendChild(legacyBlock);
+  }
 }
 
 window._refreshArchivedSubjectsUI = renderArchivedSubjectsSettings;
 
 // ── Render full library tree ──
 export function renderLibrary() {
+  renderCoreCodalsShelf();
   const tree = document.getElementById('lib-tree');
   const visibleSubjects = getVisibleSubjects();
   if (!visibleSubjects.length) {
     const hasArchived = getArchivedSubjects().length > 0;
     tree.innerHTML = hasArchived
-      ? '<div class="lib-empty">All subjects are archived.<br>Restore one in Settings → Archived Subjects or click "+ New Subject".</div>'
+      ? '<div class="lib-empty">All subjects are archived.<br>Browse them under Past Semesters below, restore one in Settings, or click "+ New Subject".</div>'
       : '<div class="lib-empty">No subjects yet.<br>Click "+ New Subject" to start.</div>';
+    const pastSection = buildPastSemestersSection();
+    if (pastSection) tree.appendChild(pastSection);
     renderStudyDesk();
     renderDocTabs();
     return;
   }
   tree.innerHTML = '';
   visibleSubjects.forEach((subj, idx) => tree.appendChild(buildSubjectEl(subj, idx)));
+  const pastSection = buildPastSemestersSection();
+  if (pastSection) tree.appendChild(pastSection);
   updateSelectionUI();
   renderStudyDesk();
   renderDocTabs();
@@ -1907,7 +2489,10 @@ function buildFolderEl(fold) {
 
   w.querySelector('[data-act="del"]').addEventListener('click', e => {
     e.stopPropagation();
-    if (!confirm(`Delete folder "${fold.name}" and all its PDFs?`)) return;
+    const subtreeFolderIds = _collectFolderSubtreeIds(fold.id);
+    const deletingPdfIds = (S.pdfs || []).filter(p => p && subtreeFolderIds.has(p.folder_id)).map(p => p.id);
+    const safetyNote = _getDeletionSafetyNote(deletingPdfIds);
+    if (!confirm(`Delete folder "${fold.name}" and all its PDFs?${safetyNote}`)) return;
     dbDelFolder(fold.id).then(() => { renderLibrary(); toast('Deleted'); });
   });
 
@@ -2248,18 +2833,20 @@ function buildPdfEl(pdf) {
 
   el.querySelector('[data-act="del"]').addEventListener('click', e => {
     e.stopPropagation();
-    
-    const isMaster = S.pdfs.some(p => p.linked_pdf_id === pdf.id);
+
+    const isMaster = !pdf.linked_pdf_id && S.pdfs.some(p => p.linked_pdf_id === pdf.id);
+    const pinnedCore = isCoreCodalPdf(pdf);
     let msg = `Delete "${pdf.name}"?`;
     if (isMaster) {
       msg = `WARNING: "${pdf.name}" has shortcuts linked to it! Deleting this Master PDF will also delete ALL its shortcuts across other folders. Proceed?`;
     }
-    
+    if (pinnedCore) {
+      msg += '\n\nNote: This PDF is pinned as a Core Codal.';
+    }
+
     if (!confirm(msg)) return;
-    
-    dbDelPDF(pdf.id).then(async () => {
-      // Also remove from Drive (only if this is the master PDF, not a shortcut)
-      if (pdf.drive_file_id && !pdf.linked_pdf_id) await driveDeleteFile(pdf.drive_file_id);
+
+    dbDelPDF(pdf.id).then(() => {
       renderLibrary();
       if (S.curPDF?.id === pdf.id || S.curPDF?.linked_pdf_id === pdf.id) {
         S.curPDF = null;

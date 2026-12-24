@@ -2,7 +2,7 @@
 // Codal Reference PDF Inheritance, Provision Indexer & Backlink Cache
 // ═══════════════════════════════════════════════════════════════════════════
 
-import { S, isFolderArchived } from './state.js';
+import { S, isFolderArchived, getCoreCodalPdfs, isCoreCodalPdf } from './state.js';
 import { dbSaveCodalDefaultPdfs, dbLoadFolderNotes } from './db.js';
 import {
   getCodalRefCache,
@@ -20,6 +20,7 @@ import {
   extractMentionsFromFolderHtml,
   resolveHighlightProvisionKey,
 } from './codal-ref-engine.js';
+import { groupBacklinksBySemester } from './semester-engine.js';
 
 const WARM_SCAN_BATCH_SIZE = 8;
 
@@ -227,24 +228,39 @@ function _renderRefPdfPickerList() {
   const showAll = Boolean(scopeToggle?.checked);
   const query = String(searchEl?.value || '').trim().toLowerCase();
   const pdfs = S.pdfs || [];
+  const corePdfs = getCoreCodalPdfs();
 
-  // Deduplicate by canonical truePdfId, preferring entries inside the target subject
+  // Deduplicate by canonical truePdfId; always include pinned Core Codals first even when showAll is false
   const byCanon = new Map();
+  for (const pdf of corePdfs) {
+    if (!pdf || !pdf.id) continue;
+    const canonId = canonicalPdfId(pdf, pdfs);
+    if (!canonId) continue;
+    const pdfSubjId = _getSubjectIdOfPdf(pdf);
+    const inTargetSubj = Boolean(subjectId && pdfSubjId === subjectId);
+    if (!byCanon.has(canonId)) {
+      byCanon.set(canonId, { pdf, canonId, pdfSubjId, inTargetSubj, isCore: true });
+    }
+  }
+
   for (const pdf of pdfs) {
     if (!pdf || !pdf.id) continue;
     const canonId = canonicalPdfId(pdf, pdfs);
     if (!canonId) continue;
     const pdfSubjId = _getSubjectIdOfPdf(pdf);
     const inTargetSubj = Boolean(subjectId && pdfSubjId === subjectId);
-    if (!showAll && subjectId && !inTargetSubj) continue;
+    const isCore = isCoreCodalPdf(canonId) || byCanon.has(canonId);
+    if (!showAll && subjectId && !inTargetSubj && !isCore) continue;
 
     const existing = byCanon.get(canonId);
     if (!existing) {
-      byCanon.set(canonId, { pdf, canonId, pdfSubjId, inTargetSubj });
-    } else if (inTargetSubj && !existing.inTargetSubj) {
-      byCanon.set(canonId, { pdf, canonId, pdfSubjId, inTargetSubj });
+      byCanon.set(canonId, { pdf, canonId, pdfSubjId, inTargetSubj, isCore });
+    } else if (isCore && !existing.isCore) {
+      byCanon.set(canonId, { pdf, canonId, pdfSubjId, inTargetSubj, isCore: true });
+    } else if (inTargetSubj && !existing.inTargetSubj && !existing.isCore) {
+      byCanon.set(canonId, { pdf, canonId, pdfSubjId, inTargetSubj, isCore });
     } else if (!pdf.linked_pdf_id && existing.pdf.linked_pdf_id && existing.inTargetSubj === inTargetSubj) {
-      byCanon.set(canonId, { pdf, canonId, pdfSubjId, inTargetSubj });
+      byCanon.set(canonId, { pdf, canonId, pdfSubjId, inTargetSubj, isCore: existing.isCore || isCore });
     }
   }
 
@@ -253,13 +269,14 @@ function _renderRefPdfPickerList() {
     items = items.filter(it => {
       const name = String(it.pdf.name || '').toLowerCase();
       const subjName = _getSubjectName(it.pdfSubjId).toLowerCase();
-      return name.includes(query) || subjName.includes(query);
+      return name.includes(query) || subjName.includes(query) || (it.isCore && 'core codal'.includes(query));
     });
   }
 
   items.sort((a, b) => {
     if (a.canonId === currentTruePdfId && b.canonId !== currentTruePdfId) return -1;
     if (b.canonId === currentTruePdfId && a.canonId !== currentTruePdfId) return 1;
+    if (a.isCore !== b.isCore) return a.isCore ? -1 : 1;
     if (a.inTargetSubj !== b.inTargetSubj) return a.inTargetSubj ? -1 : 1;
     return String(a.pdf.name || '').localeCompare(String(b.pdf.name || ''));
   });
@@ -281,10 +298,22 @@ function _renderRefPdfPickerList() {
     btn.type = 'button';
     btn.className = 'ref-pdf-item' + (item.canonId === currentTruePdfId ? ' is-selected' : '');
 
+    const leftWrap = document.createElement('span');
+    leftWrap.style.cssText = 'display:inline-flex;align-items:center;gap:6px;min-width:0;overflow:hidden;';
+
     const nameSpan = document.createElement('span');
     nameSpan.textContent = item.pdf.name || 'Untitled PDF';
     nameSpan.style.cssText = 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
-    btn.appendChild(nameSpan);
+    leftWrap.appendChild(nameSpan);
+
+    if (item.isCore) {
+      const badge = document.createElement('span');
+      badge.className = 'ref-core-badge';
+      badge.textContent = 'Core Codal';
+      leftWrap.appendChild(badge);
+    }
+
+    btn.appendChild(leftWrap);
 
     const metaSpan = document.createElement('span');
     metaSpan.style.cssText = 'font-size:11px;color:var(--ink-muted);flex-shrink:0;';
@@ -737,29 +766,31 @@ export async function ensurePdfBacklinksIndex(
       const folderHashes = { ...(cached?.folderHashes || {}) };
       const mentionsByKey = _cloneMentionsByKey(cached?.mentionsByKey);
 
+      const allLinkedFolders = _getLinkedFoldersForPdf(canonId, { includeArchived: true });
+      const allLinkedFolderIds = new Set(allLinkedFolders.map(f => f.id));
       const linkedFolders = _getLinkedFoldersForPdf(canonId, { includeArchived });
-      const linkedFolderIds = new Set(linkedFolders.map(f => f.id));
-
-      // Remove mentions for folders that are no longer linked to this PDF (or archived when excluded)
-      for (const fid of Object.keys(folderHashes)) {
-        if (!linkedFolderIds.has(fid)) {
-          _removeFolderMentions(mentionsByKey, fid);
-          if (!includeArchived && isFolderArchived(fid)) {
-            // Keep archived hash untouched in cache if we only excluded it? No, prune active view cleanly
-            delete folderHashes[fid];
-          } else if (!linkedFolderIds.has(fid)) {
-            delete folderHashes[fid];
-          }
-        }
-      }
-      // Also strip any stray mentions for folders not in linkedFolderIds
-      for (const key of Object.keys(mentionsByKey)) {
-        const kept = mentionsByKey[key].filter(m => m && linkedFolderIds.has(m.folderId));
-        if (kept.length > 0) mentionsByKey[key] = kept;
-        else delete mentionsByKey[key];
-      }
 
       let dirty = false;
+
+      // Only prune folders genuinely no longer linked to this PDF across ALL folders
+      // (preserves cached archived folder hashes & mentions when includeArchived === false)
+      for (const fid of Object.keys(folderHashes)) {
+        if (!allLinkedFolderIds.has(fid)) {
+          _removeFolderMentions(mentionsByKey, fid);
+          delete folderHashes[fid];
+          dirty = true;
+        }
+      }
+      // Also strip any stray mentions for folders no longer linked anywhere
+      for (const key of Object.keys(mentionsByKey)) {
+        const kept = mentionsByKey[key].filter(m => m && allLinkedFolderIds.has(m.folderId));
+        if (kept.length > 0) mentionsByKey[key] = kept;
+        else {
+          delete mentionsByKey[key];
+          dirty = true;
+        }
+      }
+
       const toWarmFetch = [];
 
       // Pass A: Index locally available folder HTML immediately
@@ -899,7 +930,7 @@ export async function updateFolderBacklinksForFolder(folderId, html, { deps = {}
   _dispatchWindowEvent('la:codal-backlinks-updated', { pdfId: canonId, folderId });
 }
 
-export function getBacklinksForHighlight(ann, truePdfId) {
+export function getBacklinksForHighlight(ann, truePdfId, { includeArchived = false } = {}) {
   if (!ann) return null;
   const canonId = canonicalPdfId(truePdfId || ann.pdf_file_id || S.curPDF, S.pdfs || []);
   if (!canonId) return null;
@@ -915,7 +946,7 @@ export function getBacklinksForHighlight(ann, truePdfId) {
   if (!Array.isArray(rawMentions) || rawMentions.length === 0) return null;
 
   const targetPar = prov.par ? String(prov.par).toLowerCase() : null;
-  const mentions = rawMentions.map((m, idx) => ({
+  const baseMentions = rawMentions.map((m, idx) => ({
     folderId: m.folderId,
     folderName: m.folderName,
     parentName: m.parentName || '',
@@ -926,15 +957,27 @@ export function getBacklinksForHighlight(ann, truePdfId) {
     _idx: idx,
   }));
 
-  mentions.sort((a, b) => {
+  baseMentions.sort((a, b) => {
     if (a.exactPar !== b.exactPar) return a.exactPar ? -1 : 1;
     return a._idx - b._idx;
+  });
+
+  const sortedMentions = baseMentions.map(({ _idx, ...rest }) => rest);
+  const grouped = groupBacklinksBySemester(sortedMentions, {
+    semestersState: S.semesters,
+    subjects: S.subjects || [],
+    folders: S.folders || [],
+    archivedSet: S.archivedSubjects || new Set(),
   });
 
   return {
     provisionKey: prov.key,
     par: targetPar,
-    mentions: mentions.map(({ _idx, ...rest }) => rest),
+    mentions: includeArchived ? [...grouped.active, ...grouped.archived] : grouped.active,
+    activeMentions: grouped.active,
+    archivedMentions: grouped.archived,
+    archivedByTerm: grouped.archivedByTerm,
+    archivedCount: grouped.archived.length,
   };
 }
 

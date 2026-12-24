@@ -92,6 +92,7 @@ async function _collectData() {
     { data: bookmarks },
     { data: pdfNotes },
     { data: dictionary },
+    codalAmendmentsRes,
     appSettingsRes,
   ] = await Promise.all([
     _fetchAllRows(() => _db.from('subjects').select('*').order('created_at').order('id')),
@@ -104,9 +105,11 @@ async function _collectData() {
     _fetchAllRows(() => _db.from('pdf_bookmarks').select('*').order('page').order('id')),
     _fetchAllRows(() => _db.from('pdf_notes').select('*').order('pdf_id')),
     _fetchAllRows(() => _db.from('dictionary').select('*').order('word')),
+    _fetchAllRows(() => _db.from('codal_amendments').select('*').order('created_at').order('id')).then(r => r, () => ({ data: [] })),
     _fetchAllRows(() => _db.from('app_settings').select('*').not('key', 'like', 'ocr_cache_%').neq('key', BACKUP_META_KEY).order('key')).then(r => r, () => ({ data: [] })),
   ]);
 
+  const codalAmendments = Array.isArray(codalAmendmentsRes?.data) ? codalAmendmentsRes.data : [];
   const appSettings = Array.isArray(appSettingsRes?.data) ? [...appSettingsRes.data] : [];
   try {
     const localTheme = localStorage.getItem('app_ui_theme');
@@ -128,6 +131,7 @@ async function _collectData() {
     pdf_bookmarks:    bookmarks        || [],
     pdf_notes:        pdfNotes         || [],
     dictionary:       dictionary       || [],
+    codal_amendments: codalAmendments  || [],
     app_settings:     appSettings,
   };
 }
@@ -162,6 +166,7 @@ export async function restoreBackupData(rawBackup) {
   await upsertTable('pdf_bookmarks', data.pdf_bookmarks);
   await upsertTable('pdf_notes', data.pdf_notes, { onConflict: 'pdf_id' });
   await upsertTable('dictionary', data.dictionary, { onConflict: 'word' });
+  await upsertTable('codal_amendments', data.codal_amendments, { onConflict: 'id' });
 
   if (Array.isArray(data.app_settings) && data.app_settings.length > 0) {
     const validSettings = data.app_settings.filter(r => r && typeof r.key === 'string');
