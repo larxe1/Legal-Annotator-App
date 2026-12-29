@@ -1387,9 +1387,34 @@ function injectDesktopUI() {
 }
 
 const EXTERNAL_RELEASES_URL = 'https://github.com/larxe1/Legal-Annotator-App/releases/latest';
+const DRIVE_RELEASES_FOLDER_URL = 'https://drive.google.com/drive/folders/17OED0x8a5nmOBfgkW7gQklIR8xoZno6J';
 let _updateInfo = null;
 let _isUpdating = false;
 let _lastCheckTime = 0;
+
+function formatUpdateSource(source) {
+  if (source === 'gdrive') return 'Google Drive';
+  if (source === 'github') return 'GitHub';
+  return 'Google Drive / GitHub';
+}
+
+function formatUpdateSizeMb(info) {
+  const bytes = Number(info?.expectedSizeBytes);
+  if (Number.isFinite(bytes) && bytes > 0) {
+    return `~${Math.max(1, Math.round(bytes / 1048576))} MB`;
+  }
+  return '~32 MB';
+}
+
+function buildApplyUpdateArgs(info) {
+  return {
+    downloadUrl: info?.downloadUrl || null,
+    fallbackDownloadUrl: info?.fallbackDownloadUrl || null,
+    expectedBuild: info?.remoteBuild ?? null,
+    expectedSha256: info?.expectedSha256 || null,
+    expectedSizeBytes: info?.expectedSizeBytes || null,
+  };
+}
 
 function escapeHtml(str) {
   return String(str ?? '').replace(/[&<>"']/g, ch => ({
@@ -1454,17 +1479,19 @@ async function performAutoUpdate(info) {
   if (_isUpdating || !info?.hasUpdate || !invoke) return;
   _isUpdating = true;
   const pill = getUpdatePill();
+  const sourceLabel = formatUpdateSource(info.source);
+  const sizeLabel = formatUpdateSizeMb(info);
   pill.onclick = null;
   pill.style.display = 'flex';
   pill.style.cursor = 'wait';
   pill.dataset.tone = 'ok';
-  pill.innerHTML = `<span class="desktop-inline-row">${desktopSvgIcon('sync', 14)}<span>Auto-updating to Build #${info.remoteBuild}… Downloading in background (~32 MB)</span></span>`;
+  pill.innerHTML = `<span class="desktop-inline-row">${desktopSvgIcon('sync', 14)}<span>Auto-updating to Build #${info.remoteBuild} from ${sourceLabel}… Downloading in background (${sizeLabel})</span></span>`;
 
   try {
     await flushBeforeUpdate();
 
-    pill.innerHTML = `<span class="desktop-inline-row">${desktopSvgIcon('clock', 14)}<span>Downloading update from GitHub (~32 MB)… Please wait</span></span>`;
-    await invoke('desktop_apply_github_update', { downloadUrl: info.downloadUrl || null, expectedBuild: info.remoteBuild ?? null });
+    pill.innerHTML = `<span class="desktop-inline-row">${desktopSvgIcon('clock', 14)}<span>Downloading update from ${sourceLabel} (${sizeLabel}; GitHub fallback ready)… Please wait</span></span>`;
+    await invoke('desktop_apply_github_update', buildApplyUpdateArgs(info));
     pill.innerHTML = `<span class="desktop-inline-row">${desktopSvgIcon('check', 14)}<span>Update installed! Restarting Legal Annotator…</span></span>`;
   } catch (err) {
     _isUpdating = false;
@@ -1475,7 +1502,8 @@ async function performAutoUpdate(info) {
       <span class="desktop-inline-row dup-err-msg">${desktopSvgIcon('alert', 14)}<span>Auto-update failed: ${safeErr}</span></span>
       <span class="dup-actions">
         <button id="desktop-update-retry" class="dup-btn dup-btn--primary" type="button">Retry</button>
-        <button id="desktop-update-manual" class="dup-btn" type="button">Download manually</button>
+        <button id="desktop-update-manual-drive" class="dup-btn" type="button">Google Drive</button>
+        <button id="desktop-update-manual-github" class="dup-btn" type="button">GitHub</button>
         <button id="desktop-update-dismiss" title="Dismiss" aria-label="Dismiss update error" type="button">${desktopSvgIcon('close', 13)}</button>
       </span>
     `;
@@ -1483,7 +1511,11 @@ async function performAutoUpdate(info) {
       e.stopPropagation();
       performAutoUpdate(info);
     });
-    pill.querySelector('#desktop-update-manual')?.addEventListener('click', (e) => {
+    pill.querySelector('#desktop-update-manual-drive')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openExternalUrl(DRIVE_RELEASES_FOLDER_URL);
+    });
+    pill.querySelector('#desktop-update-manual-github')?.addEventListener('click', (e) => {
       e.stopPropagation();
       openExternalUrl(EXTERNAL_RELEASES_URL);
     });
@@ -1496,13 +1528,14 @@ async function performAutoUpdate(info) {
 
 function showUpdateBanner(info) {
   _updateInfo = info;
+  const sourceLabel = formatUpdateSource(info.source);
   const pill = getUpdatePill();
   pill.style.display = 'flex';
   pill.style.cursor = 'pointer';
   pill.dataset.tone = 'ok';
-  pill.title = info.notes || 'Click to download latest Legal Annotator.exe from GitHub and restart';
+  pill.title = info.notes || 'Click to download latest Legal Annotator.exe from Google Drive (GitHub fallback) and restart';
   pill.innerHTML = `
-    <span class="desktop-inline-row">${desktopSvgIcon('sync', 14)}<span>Update Available (Build #${info.remoteBuild}) — <u>Click to Update &amp; Restart</u></span></span>
+    <span class="desktop-inline-row">${desktopSvgIcon('sync', 14)}<span>Update Available (Build #${info.remoteBuild} · ${sourceLabel}) — <u>Click to Update &amp; Restart</u></span></span>
     <button id="desktop-update-dismiss" title="Dismiss" aria-label="Dismiss update notification">${desktopSvgIcon('close', 13)}</button>
   `;
   pill.querySelector('#desktop-update-dismiss')?.addEventListener('click', (e) => {
@@ -1549,7 +1582,12 @@ async function showDesktopStatusModal() {
     document.body.appendChild(modal);
   }
   modal.style.display = 'flex';
-  const buildLbl = _updateInfo?.localBuild ? `v${_updateInfo.localVersion || '1.1.0'} (Build #${_updateInfo.localBuild})` : 'v1.1.0';
+  const buildLbl = _updateInfo?.localBuild != null
+    ? `v${escapeHtml(_updateInfo.localVersion || 'Unknown')} (Build #${_updateInfo.localBuild})`
+    : 'Unknown';
+  const statusHtml = _updateInfo?.hasUpdate
+    ? `<span class="dsm-warn-val desktop-inline-row">${desktopSvgIcon('sync', 13)}<strong>New Update Available (${formatUpdateSource(_updateInfo.source)}): Build #${_updateInfo.remoteBuild}</strong></span>`
+    : `<span class="dsm-ok-val desktop-inline-row">${desktopSvgIcon('check', 13)}<span>Auto-Updater active (Google Drive first, GitHub fallback)</span></span>`;
   modal.innerHTML = `
     <div class="dsm-card">
       <div class="dsm-head">
@@ -1565,7 +1603,7 @@ async function showDesktopStatusModal() {
         <div class="dsm-row"><strong>Permanent Page Vault:</strong> <span class="desktop-inline-row">${desktopSvgIcon('check', 13)}<span>Rendered pages &amp; text layers stay permanently vaulted</span></span></div>
         <div class="dsm-row"><strong>Local SQLite Mirror:</strong> <span class="desktop-inline-row">${desktopSvgIcon('check', 13)}<span><strong>${_engineInfo.sqliteNotes ?? 0}</strong> PDF notes/digests &amp; <strong>${_engineInfo.sqliteAnnNotes ?? 0}</strong> annotation notes mirrored</span></span></div>
         <div id="dsm-update-status">
-          ${_updateInfo?.hasUpdate ? `<span class="dsm-warn-val desktop-inline-row">${desktopSvgIcon('sync', 13)}<strong>New GitHub Update Available: Build #${_updateInfo.remoteBuild}</strong></span>` : `<span class="dsm-ok-val desktop-inline-row">${desktopSvgIcon('check', 13)}<span>GitHub Auto-Updater active (checks on startup)</span></span>`}
+          ${statusHtml}
         </div>
       </div>
       <div class="dsm-actions">
@@ -1591,9 +1629,10 @@ async function showDesktopStatusModal() {
       return;
     }
     btn.disabled = true;
-    btn.innerHTML = `${desktopSvgIcon('clock', 13)}<span>Checking GitHub…</span>`;
+    btn.innerHTML = `${desktopSvgIcon('clock', 13)}<span>Checking for updates…</span>`;
     const info = await checkAndNotifyGitHubUpdate(true);
     if (info?.hasUpdate) {
+      const sourceLabel = formatUpdateSource(info.source);
       if (_isUpdating) {
         btn.disabled = false;
         btn.innerHTML = `${desktopSvgIcon('sync', 13)}<span>Check for Updates</span>`;
@@ -1604,23 +1643,49 @@ async function showDesktopStatusModal() {
       }
       _isUpdating = true;
       if (statusEl) {
-        statusEl.innerHTML = `<span class="dsm-accent-val desktop-inline-row">${desktopSvgIcon('sync', 13)}<strong>Update Found (Build #${info.remoteBuild})!</strong> Downloading &amp; restarting…</span>`;
+        statusEl.innerHTML = `<span class="dsm-accent-val desktop-inline-row">${desktopSvgIcon('sync', 13)}<strong>Update Found (Build #${info.remoteBuild} · ${sourceLabel})!</strong> Downloading &amp; restarting…</span>`;
       }
       btn.innerHTML = `${desktopSvgIcon('download', 13)}<span>Installing Update…</span>`;
       try {
         await flushBeforeUpdate();
-        await invoke('desktop_apply_github_update', { downloadUrl: info.downloadUrl || null, expectedBuild: info.remoteBuild ?? null });
+        await invoke('desktop_apply_github_update', buildApplyUpdateArgs(info));
       } catch (err) {
         _isUpdating = false;
         btn.disabled = false;
         btn.innerHTML = `${desktopSvgIcon('sync', 13)}<span>Retry Update</span>`;
-        if (statusEl) statusEl.innerHTML = `<span class="dsm-err-val desktop-inline-row">${desktopSvgIcon('alert', 13)}<span>Update failed: ${escapeHtml(err?.message || err)}</span></span>`;
+        if (statusEl) {
+          statusEl.innerHTML = `
+            <span class="dsm-err-val desktop-inline-row">${desktopSvgIcon('alert', 13)}<span>Update failed: ${escapeHtml(err?.message || err)}</span></span>
+            <span class="dup-actions">
+              <button id="dsm-manual-drive" class="dup-btn" type="button">Google Drive</button>
+              <button id="dsm-manual-github" class="dup-btn" type="button">GitHub</button>
+            </span>
+          `;
+          statusEl.querySelector('#dsm-manual-drive')?.addEventListener('click', () => openExternalUrl(DRIVE_RELEASES_FOLDER_URL));
+          statusEl.querySelector('#dsm-manual-github')?.addEventListener('click', () => openExternalUrl(EXTERNAL_RELEASES_URL));
+        }
+      }
+    } else if (!info || info.error) {
+      btn.disabled = false;
+      btn.innerHTML = `${desktopSvgIcon('sync', 13)}<span>Retry Check</span>`;
+      if (statusEl) {
+        const reason = escapeHtml(info?.error || 'no response');
+        statusEl.innerHTML = `
+          <span class="dsm-warn-val desktop-inline-row">${desktopSvgIcon('alert', 13)}<span>Could not check Google Drive or GitHub: ${reason}</span></span>
+          <span class="dup-actions">
+            <button id="dsm-manual-drive" class="dup-btn" type="button">Google Drive</button>
+            <button id="dsm-manual-github" class="dup-btn" type="button">GitHub</button>
+          </span>
+        `;
+        statusEl.querySelector('#dsm-manual-drive')?.addEventListener('click', () => openExternalUrl(DRIVE_RELEASES_FOLDER_URL));
+        statusEl.querySelector('#dsm-manual-github')?.addEventListener('click', () => openExternalUrl(EXTERNAL_RELEASES_URL));
       }
     } else {
       btn.disabled = false;
       btn.innerHTML = `${desktopSvgIcon('check', 13)}<span>Up to Date</span>`;
       if (statusEl) {
-        statusEl.innerHTML = `<span class="dsm-ok-val desktop-inline-row">${desktopSvgIcon('check', 13)}<span>You are on the latest build (Build #${info?.localBuild ?? 2}).</span></span>`;
+        const localBuildText = info.localBuild != null ? `Build #${info.localBuild}` : '—';
+        statusEl.innerHTML = `<span class="dsm-ok-val desktop-inline-row">${desktopSvgIcon('check', 13)}<span>You are on the latest build (${localBuildText}) via ${formatUpdateSource(info.source)}.</span></span>`;
       }
     }
   });
@@ -1630,7 +1695,7 @@ window.openDesktopEngineStatus = showDesktopStatusModal;
 
 // ── Settings → "App Version & Updates" card ──
 // Shows this device's installed version/build next to the latest build published
-// on GitHub, so it is obvious whether the laptop and this PC run the same version.
+// on Google Drive (primary) with automatic GitHub Releases fallback.
 function injectSettingsVersionCard() {
   ensureDesktopBridgeStyles();
   const modal = document.getElementById('mo-settings');
@@ -1646,6 +1711,7 @@ function injectSettingsVersionCard() {
     </div>
     <div>This device: <strong id="svc-local" class="svc-val">checking…</strong></div>
     <div>Latest published: <strong id="svc-remote" class="svc-val">checking…</strong></div>
+    <div id="svc-source" style="font-size:11px;color:var(--ink-muted,#8a8073);margin-top:2px;"></div>
     <div id="svc-status" style="margin-top:4px;"></div>
     <div class="svc-foot">
       <span>Automatic updates:</span>
@@ -1688,24 +1754,40 @@ async function refreshSettingsVersionCard(manual) {
   btn.innerHTML = `${desktopSvgIcon('clock', 12)}<span>Checking…</span>`;
   try {
     const info = await checkAndNotifyGitHubUpdate(manual);
+    const sourceEl = $('#svc-source');
     if (!info) {
-      $('#svc-local').textContent = 'unknown';
-      $('#svc-remote').textContent = 'unknown';
+      $('#svc-local').textContent = 'Unknown';
+      $('#svc-remote').textContent = '—';
+      if (sourceEl) sourceEl.textContent = '';
       $('#svc-status').innerHTML = `<span class="dsm-err-val svc-status-line">${desktopSvgIcon('alert', 12)}<span>Could not run the update check.</span></span>`;
       return;
     }
-    $('#svc-local').textContent = `v${info.localVersion} (Build #${info.localBuild})`;
+    $('#svc-local').textContent = info.localBuild != null
+      ? `v${info.localVersion || 'Unknown'} (Build #${info.localBuild})`
+      : 'Unknown';
     if (info.error || info.remoteBuild === undefined) {
-      $('#svc-remote').textContent = 'unavailable';
+      $('#svc-remote').textContent = 'Unavailable';
+      if (sourceEl) sourceEl.textContent = 'Source: Google Drive (primary) / GitHub (fallback)';
       const reason = escapeHtml(info.error || 'no response');
-      $('#svc-status').innerHTML = `<span class="dsm-warn-val svc-status-line">${desktopSvgIcon('alert', 12)}<span>Couldn't reach GitHub: ${reason}</span></span>`;
+      $('#svc-status').innerHTML = `
+        <span class="dsm-warn-val svc-status-line">${desktopSvgIcon('alert', 12)}<span>Couldn't reach Google Drive or GitHub: ${reason}</span></span>
+        <div style="display:flex;gap:6px;margin-top:6px;flex-wrap:wrap;">
+          <button id="svc-manual-drive" class="dup-btn" type="button">Open Google Drive</button>
+          <button id="svc-manual-github" class="dup-btn" type="button">GitHub Releases</button>
+        </div>
+      `;
+      $('#svc-manual-drive')?.addEventListener('click', () => openExternalUrl(DRIVE_RELEASES_FOLDER_URL));
+      $('#svc-manual-github')?.addEventListener('click', () => openExternalUrl(EXTERNAL_RELEASES_URL));
       return;
     }
+    const sourceLabel = formatUpdateSource(info.source);
+    const fallbackLabel = info.source === 'gdrive' ? 'GitHub Releases' : 'Google Drive';
     const when = info.updatedAt ? new Date(info.updatedAt).toLocaleString() : '';
     $('#svc-remote').textContent = `v${info.remoteVersion} (Build #${info.remoteBuild})${when ? ' — ' + when : ''}`;
+    if (sourceEl) sourceEl.textContent = `Source: ${sourceLabel} (fallback: ${fallbackLabel})`;
     const status = $('#svc-status');
     if (info.remoteBuild > info.localBuild) {
-      status.innerHTML = `<span class="dsm-warn-val svc-status-line">${desktopSvgIcon('sync', 12)}<span>Update available.</span></span> <button id="svc-install" class="btn-gold desktop-inline-row" style="padding:3px 10px;font-size:11px;margin-left:6px;">${desktopSvgIcon('download', 12)}<span>Install &amp; restart</span></button>`;
+      status.innerHTML = `<span class="dsm-warn-val svc-status-line">${desktopSvgIcon('sync', 12)}<span>Update available via ${sourceLabel}.</span></span> <button id="svc-install" class="btn-gold desktop-inline-row" style="padding:3px 10px;font-size:11px;margin-left:6px;">${desktopSvgIcon('download', 12)}<span>Install &amp; restart</span></button>`;
       status.querySelector('#svc-install').addEventListener('click', async e => {
         if (_isUpdating) {
           status.innerHTML = `<span class="dsm-accent-val svc-status-line">${desktopSvgIcon('clock', 12)}<span>Update is already downloading…</span></span>`;
@@ -1716,16 +1798,24 @@ async function refreshSettingsVersionCard(manual) {
         e.currentTarget.innerHTML = `${desktopSvgIcon('clock', 12)}<span>Downloading…</span>`;
         try {
           await flushBeforeUpdate();
-          await invoke('desktop_apply_github_update', { downloadUrl: info.downloadUrl || null, expectedBuild: info.remoteBuild ?? null });
+          await invoke('desktop_apply_github_update', buildApplyUpdateArgs(info));
         } catch (err) {
           _isUpdating = false;
-          status.innerHTML = `<span class="dsm-err-val svc-status-line">${desktopSvgIcon('alert', 12)}<span>Update failed: ${escapeHtml(err?.message || err)}</span></span>`;
+          status.innerHTML = `
+            <span class="dsm-err-val svc-status-line">${desktopSvgIcon('alert', 12)}<span>Update failed: ${escapeHtml(err?.message || err)}</span></span>
+            <div style="display:flex;gap:6px;margin-top:6px;flex-wrap:wrap;">
+              <button id="svc-manual-drive" class="dup-btn" type="button">Open Google Drive</button>
+              <button id="svc-manual-github" class="dup-btn" type="button">GitHub Releases</button>
+            </div>
+          `;
+          status.querySelector('#svc-manual-drive')?.addEventListener('click', () => openExternalUrl(DRIVE_RELEASES_FOLDER_URL));
+          status.querySelector('#svc-manual-github')?.addEventListener('click', () => openExternalUrl(EXTERNAL_RELEASES_URL));
         }
       });
     } else if (info.remoteBuild === info.localBuild) {
       status.innerHTML = `<span class="dsm-ok-val svc-status-line">${desktopSvgIcon('check', 12)}<span>Up to date — this device has the latest published version.</span></span>`;
     } else {
-      status.innerHTML = `<span class="dsm-warn-val svc-status-line">${desktopSvgIcon('info', 12)}<span>This copy is newer than the version on GitHub. If an update was just published, GitHub may need a few minutes to catch up — press "Check now" again shortly.</span></span>`;
+      status.innerHTML = `<span class="dsm-warn-val svc-status-line">${desktopSvgIcon('info', 12)}<span>This copy is newer than the version on ${sourceLabel}. If an update was just published, it may take a few minutes to appear — press "Check now" again shortly.</span></span>`;
     }
   } finally {
     btn.disabled = false;
@@ -1764,7 +1854,7 @@ async function initDesktopBridge() {
     } catch (e) {
       console.warn('[Desktop Bridge] status error:', e);
     }
-    // Automatically check GitHub for updates 2.5s after launch
+    // Automatically check Google Drive (with GitHub fallback) for updates 2.5s after launch
     setTimeout(() => {
       checkAndNotifyGitHubUpdate(false);
     }, 2500);

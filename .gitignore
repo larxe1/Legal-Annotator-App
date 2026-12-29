@@ -27,6 +27,20 @@ src-tauri/target/
 src-tauri/gen/
 Legal Annotator.exe
 
+# Android build output, local config, and signing keys
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/keystore.properties
+*.jks
+*.keystore
+*.apk
+
+# Local agent research / handoff sidecars
+.agent-research/
+AGENT-HANDOFF*.txt
+
 # OS / editor
 .DS_Store
 Thumbs.db

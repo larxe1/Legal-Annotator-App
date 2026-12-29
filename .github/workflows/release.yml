@@ -1,4 +1,4 @@
-name: Release Windows Desktop App
+name: Release Desktop & Android Apps
 
 on:
   push:
@@ -7,21 +7,21 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  build-and-release:
-    name: Build and Publish Windows Release
+  build-windows:
+    name: Build Windows Executable
     runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Read release metadata
+      - name: Read and validate release metadata
         id: meta
         shell: pwsh
         run: |
@@ -37,8 +37,6 @@ jobs:
           }
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           "build=$build" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          $notes = if ($meta.notes) { "$($meta.notes)" } else { "Legal Annotator v$version (build $build)" }
-          [IO.File]::WriteAllText((Join-Path (Get-Location) 'release-notes.md'), $notes, (New-Object System.Text.UTF8Encoding $false))
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -48,22 +46,26 @@ jobs:
         with:
           workspaces: "src-tauri -> target"
 
-      - name: Build release binary
+      - name: Run Rust unit tests
+        shell: pwsh
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+
+      - name: Build Windows release binary
         shell: pwsh
         run: cargo build --release --locked --manifest-path src-tauri/Cargo.toml
 
-      - name: Stage and verify release assets
+      - name: Stage and verify Windows executable
         shell: pwsh
         env:
+          VERSION: ${{ steps.meta.outputs.version }}
           BUILD: ${{ steps.meta.outputs.build }}
         run: |
           $ErrorActionPreference = 'Stop'
-          New-Item -ItemType Directory -Force -Path 'release-assets' | Out-Null
-          Copy-Item -Force -Path 'src-tauri/target/release/legal-annotator-desktop.exe' -Destination 'release-assets/Legal-Annotator.exe'
-          Copy-Item -Force -Path 'version.json' -Destination 'release-assets/version.json'
+          New-Item -ItemType Directory -Force -Path 'windows-dist' | Out-Null
+          $exePath = Join-Path (Get-Location) 'windows-dist/Legal-Annotator.exe'
+          Copy-Item -Force -Path 'src-tauri/target/release/legal-annotator-desktop.exe' -Destination $exePath
 
-          $exePath = Join-Path (Get-Location) 'release-assets/Legal-Annotator.exe'
-          $size = (Get-Item -Path $exePath).Length
+          $size = (Get-Item -LiteralPath $exePath).Length
           if ($size -lt 10485760) {
             throw "Built executable is too small: $size bytes (expected at least 10485760 bytes)"
           }
@@ -74,6 +76,259 @@ jobs:
             throw "Embedded version.json build number $($env:BUILD) not found in Legal-Annotator.exe"
           }
 
+          $sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $exePath).Hash.ToLowerInvariant()
+          $winMeta = [ordered]@{
+            version = $env:VERSION
+            build = [int64]$env:BUILD
+            windowsAssetName = 'Legal-Annotator.exe'
+            windowsSizeBytes = [int64]$size
+            windowsSha256 = $sha256
+          } | ConvertTo-Json
+          [IO.File]::WriteAllText(
+            (Join-Path (Get-Location) 'windows-dist/windows-meta.json'),
+            $winMeta,
+            (New-Object System.Text.UTF8Encoding $false)
+          )
+          Write-Host "Verified Legal-Annotator.exe: size=$size sha256=$sha256"
+
+      - name: Upload Windows release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release-assets
+          path: windows-dist/
+          if-no-files-found: error
+
+  build-android:
+    name: Build Signed Android APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate Android signing secrets upfront
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          missing=0
+          for var in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [ -z "${!var}" ]; then
+              echo "::error::Missing required GitHub Actions secret: $var. Release signing refuses to fall back to assembleDebug."
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            exit 1
+          fi
+
+      - name: Verify version lockstep across version.json, Android Gradle, and git tag
+        run: |
+          python3 - <<'PY'
+          import json, os, re, sys
+          with open('version.json', 'r', encoding='utf-8-sig') as f:
+              meta = json.load(f)
+          version = str(meta.get('version', '')).strip()
+          build = int(meta.get('build', 0))
+          if not version or build <= 0:
+              print('::error::version.json is missing valid version or build', file=sys.stderr)
+              sys.exit(1)
+
+          ref_type = os.environ.get('GITHUB_REF_TYPE', '')
+          ref_name = os.environ.get('GITHUB_REF_NAME', '')
+          if ref_type == 'tag' and ref_name != f'v{version}':
+              print(f"::error::Tag '{ref_name}' does not match version.json version 'v{version}'", file=sys.stderr)
+              sys.exit(1)
+
+          gradle_path = 'android/app/build.gradle.kts'
+          with open(gradle_path, 'r', encoding='utf-8') as f:
+              gradle = f.read()
+
+          code_match = re.search(r'val\s+appVersionCode\s*=.*?\?:\s*(\d+)', gradle)
+          name_match = re.search(r'val\s+appVersionName\s*=.*?\?:\s*"([^"]+)"', gradle)
+          if not code_match or not name_match:
+              print(f'::error::Could not parse appVersionCode/appVersionName defaults in {gradle_path}', file=sys.stderr)
+              sys.exit(1)
+
+          gradle_code = int(code_match.group(1))
+          gradle_name = name_match.group(1).strip()
+          if gradle_code != build or gradle_name != version:
+              print(f"::error::Version lockstep mismatch: version.json=({version}, {build}) vs {gradle_path}=({gradle_name}, {gradle_code})", file=sys.stderr)
+              sys.exit(1)
+
+          print(f'Lockstep verified: v{version} (build/versionCode {build})')
+          PY
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Decode persistent release keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KS_PATH="${GITHUB_WORKSPACE}/android/release.keystore"
+          PROPS_PATH="${GITHUB_WORKSPACE}/android/keystore.properties"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > "$KS_PATH"
+          if [ ! -s "$KS_PATH" ]; then
+            echo "::error::Decoded release keystore is empty."
+            exit 1
+          fi
+          {
+            printf 'storeFile=%s\n' "$KS_PATH"
+            printf 'storePassword=%s\n' "$ANDROID_KEYSTORE_PASSWORD"
+            printf 'keyAlias=%s\n' "$ANDROID_KEY_ALIAS"
+            printf 'keyPassword=%s\n' "$ANDROID_KEY_PASSWORD"
+          } > "$PROPS_PATH"
+
+      - name: Run Android unit tests and build signed release APK
+        working-directory: android
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          ./gradlew testDebugUnitTest assembleRelease --no-daemon
+
+      - name: Verify APK signature and stage metadata
+        run: |
+          set -euo pipefail
+          APK_CANDIDATES=$(find android/app/build/outputs/apk/release -maxdepth 2 -type f -name '*release*.apk' ! -name '*unsigned*' | sort)
+          APK_PATH=$(printf '%s\n' "$APK_CANDIDATES" | head -n 1)
+          if [ -z "$APK_PATH" ] || [ ! -f "$APK_PATH" ]; then
+            echo "::error::Signed release APK not found under android/app/build/outputs/apk/release"
+            exit 1
+          fi
+
+          APKSIGNER=$(find "${ANDROID_HOME}/build-tools" -type f -name 'apksigner' | sort -V | tail -n 1)
+          if [ -z "$APKSIGNER" ] || [ ! -x "$APKSIGNER" ]; then
+            echo "::error::apksigner not found under ${ANDROID_HOME}/build-tools"
+            exit 1
+          fi
+
+          CERT_INFO=$("$APKSIGNER" verify --verbose --print-certs "$APK_PATH")
+          printf '%s\n' "$CERT_INFO"
+          if printf '%s\n' "$CERT_INFO" | grep -qi 'CN=Android Debug'; then
+            echo "::error::Release APK is signed with a debug certificate (CN=Android Debug). Aborting release."
+            exit 1
+          fi
+
+          mkdir -p android-dist
+          OUT_APK="android-dist/Legal-Annotator-arm64-v8a.apk"
+          cp -f "$APK_PATH" "$OUT_APK"
+
+          python3 - <<'PY'
+          import hashlib, json, os
+          with open('version.json', 'r', encoding='utf-8-sig') as f:
+              meta = json.load(f)
+          apk_path = 'android-dist/Legal-Annotator-arm64-v8a.apk'
+          size = os.path.getsize(apk_path)
+          h = hashlib.sha256()
+          with open(apk_path, 'rb') as f:
+              for chunk in iter(lambda: f.read(65536), b''):
+                  h.update(chunk)
+          sha = h.hexdigest().lower()
+          out = {
+              'version': str(meta['version']).strip(),
+              'build': int(meta['build']),
+              'apkAssetName': 'Legal-Annotator-arm64-v8a.apk',
+              'apkSizeBytes': int(size),
+              'sha256': sha,
+          }
+          with open('android-dist/android-meta.json', 'w', encoding='utf-8') as f:
+              json.dump(out, f, indent=2)
+          print(f'Verified Legal-Annotator-arm64-v8a.apk: size={size} sha256={sha}')
+          PY
+
+      - name: Cleanup temporary signing files
+        if: always()
+        run: rm -f "${GITHUB_WORKSPACE}/android/release.keystore" "${GITHUB_WORKSPACE}/android/keystore.properties"
+
+      - name: Upload Android release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-release-assets
+          path: android-dist/
+          if-no-files-found: error
+
+  publish:
+    name: Publish Multi-Platform GitHub Release
+    needs: [build-windows, build-android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download Windows release artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-release-assets
+          path: windows-dist
+
+      - name: Download Android release artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: android-release-assets
+          path: android-dist
+
+      - name: Merge enriched version.json and stage release assets
+        id: meta
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          cp -f windows-dist/Legal-Annotator.exe release-assets/Legal-Annotator.exe
+          cp -f android-dist/Legal-Annotator-arm64-v8a.apk release-assets/Legal-Annotator-arm64-v8a.apk
+
+          python3 - <<'PY'
+          import json, os
+          with open('version.json', 'r', encoding='utf-8-sig') as f:
+              base = json.load(f)
+          with open('windows-dist/windows-meta.json', 'r', encoding='utf-8') as f:
+              win = json.load(f)
+          with open('android-dist/android-meta.json', 'r', encoding='utf-8') as f:
+              apk = json.load(f)
+
+          version = str(base['version']).strip()
+          build = int(base['build'])
+          if win['version'] != version or int(win['build']) != build:
+              raise SystemExit('Windows metadata version/build mismatch')
+          if apk['version'] != version or int(apk['build']) != build:
+              raise SystemExit('Android metadata version/build mismatch')
+
+          notes = str(base.get('notes') or base.get('releaseNotes') or f'Legal Annotator v{version} (build {build})').strip()
+          merged = dict(base)
+          merged['version'] = version
+          merged['build'] = build
+          merged['notes'] = notes
+          merged['releaseNotes'] = notes
+          merged['windowsAssetName'] = win['windowsAssetName']
+          merged['windowsSizeBytes'] = int(win['windowsSizeBytes'])
+          merged['windowsSha256'] = str(win['windowsSha256']).lower()
+          merged['apkAssetName'] = apk['apkAssetName']
+          merged['apkSizeBytes'] = int(apk['apkSizeBytes'])
+          merged['sha256'] = str(apk['sha256']).lower()
+
+          with open('release-assets/version.json', 'w', encoding='utf-8') as f:
+              json.dump(merged, f, indent=2)
+              f.write('\n')
+          with open('release-notes.md', 'w', encoding='utf-8') as f:
+              f.write(notes + '\n')
+
+          gh_out = os.environ.get('GITHUB_OUTPUT')
+          if gh_out:
+              with open(gh_out, 'a', encoding='utf-8') as out:
+                  out.write(f'version={version}\n')
+                  out.write(f'build={build}\n')
+          print('Merged version.json successfully.')
+          PY
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -82,5 +337,6 @@ jobs:
           body_path: release-notes.md
           files: |
             release-assets/Legal-Annotator.exe
+            release-assets/Legal-Annotator-arm64-v8a.apk
             release-assets/version.json
           make_latest: true

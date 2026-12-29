@@ -4923,6 +4923,8 @@ const EMBEDDED_VERSION_JSON: &str = include_str!("../../version.json");
 const UPDATE_REPO: &str = "larxe1/Legal-Annotator-App";
 const RELEASE_ASSET_EXE: &str = "Legal-Annotator.exe";
 const UPDATE_USER_AGENT: &str = "LegalAnnotatorDesktop-Updater";
+const DRIVE_VERSION_JSON_FILE_ID: &str = "1BE7ORkKD7RwbSp6u95JtR5HYNhpV5HU8";
+const DRIVE_WINDOWS_FILE_ID: &str = "1IKtthfdq_s2-I3-6PR60msAre1oVko70";
 static UPDATE_IN_PROGRESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 struct UpdateLockGuard;
@@ -5032,6 +5034,122 @@ fn parse_version_json(s: &str) -> Option<serde_json::Value> {
     serde_json::from_str(s.trim_start_matches('\u{feff}')).ok()
 }
 
+fn is_valid_drive_file_id(file_id: &str) -> bool {
+    !file_id.is_empty()
+        && file_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn drive_direct_download_url(file_id: &str, cache_bust_ms: Option<u64>) -> Option<String> {
+    let id = file_id.trim();
+    if !is_valid_drive_file_id(id) {
+        return None;
+    }
+    let mut url = format!(
+        "https://drive.usercontent.google.com/download?id={id}&export=download&confirm=t"
+    );
+    if let Some(ts) = cache_bust_ms {
+        url.push_str(&format!("&t={ts}"));
+    }
+    Some(url)
+}
+
+fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_allowed_https_url(url: &str) -> bool {
+    let t = url.trim();
+    t.starts_with("https://") && !t.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+fn is_allowed_github_release_url(url: &str) -> bool {
+    let t = url.trim();
+    is_allowed_https_url(t)
+        && (t.starts_with("https://github.com/")
+            || t.starts_with("https://objects.githubusercontent.com/")
+            || t.starts_with("https://release-assets.githubusercontent.com/"))
+}
+
+fn sha256_bytes_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
+}
+
+fn sha256_file_hex(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    let mut file = fs::File::open(path).map_err(|e| format!("Failed to open file for SHA-256: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("Failed reading file for SHA-256: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn parse_remote_version_json(raw: &str) -> Option<serde_json::Value> {
+    let cleaned = raw.trim_start_matches('\u{feff}').trim();
+    if cleaned.is_empty() || cleaned.starts_with('<') {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_str(cleaned).ok()?;
+    if !val.is_object() {
+        return None;
+    }
+    let build = val.get("build").and_then(|v| v.as_u64()).unwrap_or(0);
+    let version = val
+        .get("version")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if build == 0 || version.is_empty() {
+        return None;
+    }
+    Some(val)
+}
+
+fn build_update_candidate_urls(primary: Option<&str>, fallback: Option<&str>) -> Vec<String> {
+    let default_drive = drive_direct_download_url(DRIVE_WINDOWS_FILE_ID, None);
+    let default_github = format!(
+        "https://github.com/{UPDATE_REPO}/releases/latest/download/{RELEASE_ASSET_EXE}"
+    );
+    let raw_candidates = [
+        primary,
+        fallback,
+        default_drive.as_deref(),
+        Some(default_github.as_str()),
+    ];
+    let mut out = Vec::new();
+    for cand in raw_candidates.into_iter().flatten() {
+        let trimmed = cand.trim();
+        if !is_allowed_https_url(trimmed) {
+            continue;
+        }
+        if !out.iter().any(|existing: &String| existing == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+fn file_starts_with_mz(path: &Path) -> Result<bool, String> {
+    use std::io::Read;
+    let mut file = fs::File::open(path).map_err(|e| format!("Missing downloaded file: {e}"))?;
+    let mut magic = [0u8; 2];
+    let n = file
+        .read(&mut magic)
+        .map_err(|e| format!("Could not read downloaded file header: {e}"))?;
+    Ok(n == 2 && &magic == b"MZ")
+}
+
 /// All numbers N found as `"build": N` inside a binary (the exe embeds its version.json).
 fn embedded_build_numbers(bytes: &[u8]) -> Vec<u64> {
     let needle: &[u8] = b"\"build\"";
@@ -5107,32 +5225,85 @@ async fn desktop_check_github_update() -> Result<serde_json::Value, String> {
             .and_then(|v| v.as_str())
             .unwrap_or("1.0.0")
             .to_string();
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+        let log = |msg: &str| {
+            if let Some(ref dir) = exe_dir {
+                append_updater_log(dir, msg);
+            }
+        };
+
+        let fetch_manifest = |label: &str, url: &str| -> Result<serde_json::Value, String> {
+            let out = run_curl(&[
+                "-fsSL",
+                "--max-time",
+                "20",
+                "--retry",
+                "2",
+                "--retry-delay",
+                "2",
+                "-H",
+                "Cache-Control: no-cache",
+                "-H",
+                "Pragma: no-cache",
+                url,
+            ])?;
+            if !out.status.success() {
+                return Err(format!("{label} curl failed: {}", curl_err(&out)));
+            }
+            let body = std::str::from_utf8(&out.stdout)
+                .map_err(|_| format!("{label} returned non-UTF-8 version manifest"))?;
+            let trimmed = body.trim_start_matches('\u{feff}').trim();
+            if trimmed.starts_with('<') {
+                return Err(format!("{label} returned HTML instead of version JSON"));
+            }
+            parse_remote_version_json(body)
+                .ok_or_else(|| format!("{label} returned an unreadable or incomplete version.json"))
+        };
 
         let mut remote: Option<serde_json::Value> = None;
+        let mut winning_source = "";
         let mut last_err = String::new();
 
-        let url = format!("https://github.com/{UPDATE_REPO}/releases/latest/download/version.json");
-        match run_curl(&[
-            "-fsSL",
-            "--max-time",
-            "20",
-            "--retry",
-            "2",
-            "--retry-delay",
-            "2",
-            &url,
-        ]) {
-            Ok(out) if out.status.success() => {
-                match std::str::from_utf8(&out.stdout)
-                    .ok()
-                    .and_then(parse_version_json)
-                {
-                    Some(v) => remote = Some(v),
-                    None => last_err = "GitHub returned an unreadable version.json".to_string(),
+        // 1. Try Google Drive manifest first (primary source).
+        if let Some(gdrive_url) =
+            drive_direct_download_url(DRIVE_VERSION_JSON_FILE_ID, Some(now_ms()))
+        {
+            match fetch_manifest("Google Drive", &gdrive_url) {
+                Ok(v) => {
+                    remote = Some(v);
+                    winning_source = "gdrive";
+                }
+                Err(e) => {
+                    log(&format!("Update check primary source failed ({e}); falling back to GitHub"));
+                    last_err = e;
                 }
             }
-            Ok(out) => last_err = curl_err(&out),
-            Err(e) => last_err = e,
+        } else {
+            log("Update check: DRIVE_VERSION_JSON_FILE_ID is invalid; falling back to GitHub");
+        }
+
+        // 2. Fallback to GitHub Releases CDN manifest.
+        if remote.is_none() {
+            let github_url = format!(
+                "https://github.com/{UPDATE_REPO}/releases/latest/download/version.json?t={}",
+                now_ms()
+            );
+            match fetch_manifest("GitHub", &github_url) {
+                Ok(v) => {
+                    remote = Some(v);
+                    winning_source = "github";
+                }
+                Err(e) => {
+                    log(&format!("Update check fallback source failed ({e})"));
+                    last_err = if last_err.is_empty() {
+                        e
+                    } else {
+                        format!("{last_err}; {e}")
+                    };
+                }
+            }
         }
 
         let Some(remote_val) = remote else {
@@ -5140,7 +5311,11 @@ async fn desktop_check_github_update() -> Result<serde_json::Value, String> {
                 "hasUpdate": false,
                 "localBuild": local_build,
                 "localVersion": local_version,
-                "error": if last_err.is_empty() { "Could not reach GitHub".to_string() } else { last_err }
+                "error": if last_err.is_empty() {
+                    "Could not reach Google Drive or GitHub".to_string()
+                } else {
+                    last_err
+                }
             }));
         };
 
@@ -5148,11 +5323,22 @@ async fn desktop_check_github_update() -> Result<serde_json::Value, String> {
         let remote_version = remote_val
             .get("version")
             .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .unwrap_or("1.0.0")
             .to_string();
         let notes = remote_val
             .get("notes")
             .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                remote_val
+                    .get("releaseNotes")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
             .unwrap_or("")
             .to_string();
         let updated_at = remote_val
@@ -5160,9 +5346,41 @@ async fn desktop_check_github_update() -> Result<serde_json::Value, String> {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        let download_url = format!(
+
+        let drive_win_id = remote_val
+            .get("driveWindowsFileId")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|id| is_valid_drive_file_id(id))
+            .unwrap_or(DRIVE_WINDOWS_FILE_ID);
+        let drive_exe_url = drive_direct_download_url(drive_win_id, None).unwrap_or_default();
+
+        let default_github_exe_url = format!(
             "https://github.com/{UPDATE_REPO}/releases/download/v{remote_version}/{RELEASE_ASSET_EXE}"
         );
+        let github_exe_url = remote_val
+            .get("downloadUrl")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|u| is_allowed_github_release_url(u))
+            .map(str::to_string)
+            .unwrap_or(default_github_exe_url);
+
+        let (download_url, fallback_download_url) = if winning_source == "gdrive" {
+            (drive_exe_url, github_exe_url)
+        } else {
+            (github_exe_url, drive_exe_url)
+        };
+
+        let expected_sha256: Option<String> = remote_val
+            .get("windowsSha256")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| is_valid_sha256_hex(s));
+        let expected_size_bytes: Option<u64> = remote_val
+            .get("windowsSizeBytes")
+            .and_then(|v| v.as_u64())
+            .filter(|&n| n > 0);
 
         Ok(serde_json::json!({
             "hasUpdate": remote_build > local_build,
@@ -5172,7 +5390,11 @@ async fn desktop_check_github_update() -> Result<serde_json::Value, String> {
             "remoteVersion": remote_version,
             "notes": notes,
             "updatedAt": updated_at,
-            "downloadUrl": download_url
+            "source": winning_source,
+            "downloadUrl": download_url,
+            "fallbackDownloadUrl": fallback_download_url,
+            "expectedSha256": expected_sha256,
+            "expectedSizeBytes": expected_size_bytes
         }))
     })
     .await
@@ -5182,7 +5404,10 @@ async fn desktop_check_github_update() -> Result<serde_json::Value, String> {
 #[tauri::command]
 async fn desktop_apply_github_update(
     download_url: Option<String>,
+    fallback_download_url: Option<String>,
     expected_build: Option<u64>,
+    expected_sha256: Option<String>,
+    expected_size_bytes: Option<u64>,
 ) -> Result<String, String> {
     if UPDATE_IN_PROGRESS
         .compare_exchange(
@@ -5199,13 +5424,29 @@ async fn desktop_apply_github_update(
 
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = guard;
-        let fallback_url = format!(
-            "https://github.com/{UPDATE_REPO}/releases/latest/download/{RELEASE_ASSET_EXE}"
+
+        let normalized_expected_sha256 = match expected_sha256 {
+            Some(s) => {
+                let lower = s.trim().to_ascii_lowercase();
+                if lower.is_empty() {
+                    None
+                } else if is_valid_sha256_hex(&lower) {
+                    Some(lower)
+                } else {
+                    return Err("Invalid expected SHA-256 hash format; aborting update for safety.".to_string());
+                }
+            }
+            None => None,
+        };
+        let normalized_expected_size = expected_size_bytes.filter(|&n| n > 0);
+
+        let candidates = build_update_candidate_urls(
+            download_url.as_deref(),
+            fallback_download_url.as_deref(),
         );
-        let url = download_url
-            .map(|u| u.trim().to_string())
-            .filter(|u| !u.is_empty())
-            .unwrap_or_else(|| fallback_url.clone());
+        if candidates.is_empty() {
+            return Err("No valid HTTPS update download URLs available.".to_string());
+        }
 
         let current_exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let exe_dir = current_exe
@@ -5213,10 +5454,25 @@ async fn desktop_apply_github_update(
             .map(|p| p.to_path_buf())
             .ok_or_else(|| "Could not find the app's folder.".to_string())?;
 
+        if let Some(ref raw_url) = download_url {
+            let trimmed = raw_url.trim();
+            if !trimmed.is_empty() && !is_allowed_https_url(trimmed) {
+                append_updater_log(&exe_dir, &format!("Rejected non-HTTPS primary URL: {trimmed}"));
+            }
+        }
+        if let Some(ref raw_url) = fallback_download_url {
+            let trimmed = raw_url.trim();
+            if !trimmed.is_empty() && !is_allowed_https_url(trimmed) {
+                append_updater_log(&exe_dir, &format!("Rejected non-HTTPS fallback URL: {trimmed}"));
+            }
+        }
+
         append_updater_log(
             &exe_dir,
             &format!(
-                "Starting update: expected_build={expected_build:?}, url={url}, exe={}",
+                "Starting update: expected_build={expected_build:?}, expected_size={normalized_expected_size:?}, expected_sha256={}, candidates={}, exe={}",
+                normalized_expected_sha256.as_deref().unwrap_or("none"),
+                candidates.len(),
                 current_exe.display()
             ),
         );
@@ -5239,78 +5495,143 @@ async fn desktop_apply_github_update(
         let _ = fs::remove_file(&probe);
 
         let tmp_download_str = tmp_download.to_string_lossy().to_string();
-        if let Err(primary_err) = download_update_asset(&url, &tmp_download_str) {
+        let mut verified_url: Option<String> = None;
+        let mut last_err = String::new();
+
+        for (idx, url) in candidates.iter().enumerate() {
+            let _ = fs::remove_file(&tmp_download);
             append_updater_log(
                 &exe_dir,
-                &format!("Primary download failed ({url}): {primary_err}"),
+                &format!("Candidate {}/{}: downloading {url}", idx + 1, candidates.len()),
             );
-            let _ = fs::remove_file(&tmp_download);
-            if url != fallback_url {
-                append_updater_log(
-                    &exe_dir,
-                    &format!("Retrying download via fallback URL: {fallback_url}"),
-                );
-                if let Err(fallback_err) = download_update_asset(&fallback_url, &tmp_download_str) {
-                    let _ = fs::remove_file(&tmp_download);
-                    append_updater_log(
-                        &exe_dir,
-                        &format!("Fallback download failed ({fallback_url}): {fallback_err}"),
-                    );
-                    return Err(format!(
-                        "Download failed (check your internet connection): {fallback_err}"
-                    ));
-                }
-                append_updater_log(&exe_dir, "Fallback download succeeded");
-            } else {
-                return Err(format!(
-                    "Download failed (check your internet connection): {primary_err}"
-                ));
-            }
-        } else {
-            append_updater_log(&exe_dir, &format!("Primary download succeeded ({url})"));
-        }
 
-        // Verify downloaded file is a valid Windows PE binary (> 10 MB and starts with 'MZ')
-        let bytes = fs::read(&tmp_download).map_err(|e| {
-            append_updater_log(&exe_dir, &format!("Missing downloaded file: {e}"));
-            format!("Missing downloaded file: {e}")
-        })?;
-        append_updater_log(&exe_dir, &format!("Downloaded {} bytes", bytes.len()));
-
-        if bytes.len() < 10_000_000 {
-            let _ = fs::remove_file(&tmp_download);
-            let msg = format!(
-                "Downloaded file is too small ({} bytes), aborting update for safety.",
-                bytes.len()
-            );
-            append_updater_log(&exe_dir, &msg);
-            return Err(msg);
-        }
-        if &bytes[0..2] != b"MZ" {
-            let _ = fs::remove_file(&tmp_download);
-            let msg = "Downloaded file is not a valid Windows executable.".to_string();
-            append_updater_log(&exe_dir, &msg);
-            return Err(msg);
-        }
-        // Make sure GitHub actually gave us the NEW build (not a cached older copy), otherwise
-        // the app would "update" to the same version and try again in a loop.
-        if let Some(expected) = expected_build {
-            let found = embedded_build_numbers(&bytes);
-            append_updater_log(
-                &exe_dir,
-                &format!("Embedded build check: expected={expected}, found={found:?}"),
-            );
-            if !found.is_empty() && !found.contains(&expected) {
+            if let Err(dl_err) = download_update_asset(url, &tmp_download_str) {
+                let msg = format!("Download failed from {url}: {dl_err}");
+                append_updater_log(&exe_dir, &msg);
+                last_err = dl_err;
                 let _ = fs::remove_file(&tmp_download);
+                continue;
+            }
+
+            // (a) File size checks: minimum PE size + optional exact manifest match.
+            let file_size = match fs::metadata(&tmp_download) {
+                Ok(meta) => meta.len(),
+                Err(e) => {
+                    let msg = format!("Missing downloaded file from {url}: {e}");
+                    append_updater_log(&exe_dir, &msg);
+                    last_err = msg;
+                    let _ = fs::remove_file(&tmp_download);
+                    continue;
+                }
+            };
+            append_updater_log(&exe_dir, &format!("Downloaded {file_size} bytes from {url}"));
+
+            if file_size < 10_000_000 {
                 let msg = format!(
-                    "GitHub is still serving the previous version (build {}) instead of build {expected}. Please try again in a few minutes.",
-                    found.iter().max().copied().unwrap_or(0)
+                    "Downloaded file is too small ({file_size} bytes) from {url}, trying next source."
                 );
                 append_updater_log(&exe_dir, &msg);
-                return Err(msg);
+                last_err = msg;
+                let _ = fs::remove_file(&tmp_download);
+                continue;
             }
+            if let Some(expected_sz) = normalized_expected_size {
+                if file_size != expected_sz {
+                    let msg = format!(
+                        "Downloaded file size mismatch from {url}: expected {expected_sz} bytes, got {file_size} bytes."
+                    );
+                    append_updater_log(&exe_dir, &msg);
+                    last_err = msg;
+                    let _ = fs::remove_file(&tmp_download);
+                    continue;
+                }
+            }
+
+            // (b) PE header check (rejects Google Drive HTML interstitials / error pages).
+            match file_starts_with_mz(&tmp_download) {
+                Ok(true) => {}
+                Ok(false) => {
+                    let msg = format!(
+                        "Downloaded file from {url} is not a valid Windows executable (missing MZ header)."
+                    );
+                    append_updater_log(&exe_dir, &msg);
+                    last_err = msg;
+                    let _ = fs::remove_file(&tmp_download);
+                    continue;
+                }
+                Err(e) => {
+                    append_updater_log(&exe_dir, &format!("Header check failed for {url}: {e}"));
+                    last_err = e;
+                    let _ = fs::remove_file(&tmp_download);
+                    continue;
+                }
+            }
+
+            // (c) Optional streaming SHA-256 verification.
+            if let Some(ref expected_hash) = normalized_expected_sha256 {
+                match sha256_file_hex(&tmp_download) {
+                    Ok(actual_hash) => {
+                        if actual_hash != *expected_hash {
+                            let msg = format!(
+                                "SHA-256 mismatch from {url}: expected {expected_hash}, got {actual_hash}."
+                            );
+                            append_updater_log(&exe_dir, &msg);
+                            last_err = msg;
+                            let _ = fs::remove_file(&tmp_download);
+                            continue;
+                        }
+                        append_updater_log(&exe_dir, &format!("SHA-256 verified for {url}: {actual_hash}"));
+                    }
+                    Err(e) => {
+                        append_updater_log(&exe_dir, &format!("SHA-256 computation failed for {url}: {e}"));
+                        last_err = e;
+                        let _ = fs::remove_file(&tmp_download);
+                        continue;
+                    }
+                }
+            }
+
+            // (d) Embedded build number check to guard against stale cached binaries.
+            if let Some(expected) = expected_build {
+                match fs::read(&tmp_download) {
+                    Ok(bytes) => {
+                        let found = embedded_build_numbers(&bytes);
+                        append_updater_log(
+                            &exe_dir,
+                            &format!("Embedded build check ({url}): expected={expected}, found={found:?}"),
+                        );
+                        if !found.is_empty() && !found.contains(&expected) {
+                            let msg = format!(
+                                "Source {url} is serving build {} instead of build {expected}.",
+                                found.iter().max().copied().unwrap_or(0)
+                            );
+                            append_updater_log(&exe_dir, &msg);
+                            last_err = msg;
+                            let _ = fs::remove_file(&tmp_download);
+                            continue;
+                        }
+                    }
+                    Err(e) => {
+                        let msg = format!("Failed reading downloaded file from {url}: {e}");
+                        append_updater_log(&exe_dir, &msg);
+                        last_err = msg;
+                        let _ = fs::remove_file(&tmp_download);
+                        continue;
+                    }
+                }
+            }
+
+            verified_url = Some(url.clone());
+            break;
         }
-        drop(bytes);
+
+        let Some(winner) = verified_url else {
+            let _ = fs::remove_file(&tmp_download);
+            return Err(format!(
+                "Update download failed across all sources (Google Drive and GitHub): {last_err}"
+            ));
+        };
+        append_updater_log(&exe_dir, &format!("All verification gates passed for {winner}"));
 
         // Swap executable in-place on Windows: rename running .exe -> .old.exe, then .download.tmp -> .exe
         // (Windows allows renaming a running .exe, but not overwriting it.)
@@ -5741,5 +6062,91 @@ mod updater_tests {
         let len = fs::metadata(&log_path).unwrap().len();
         assert!(len <= 20 * 1024, "expected trimmed log <= 20 KB, got {len}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drive_direct_download_url_validates_id_and_appends_cache_bust() {
+        let no_ts = drive_direct_download_url("1IKtthfdq_s2-I3-6PR60msAre1oVko70", None)
+            .expect("valid Drive ID should produce URL");
+        assert_eq!(
+            no_ts,
+            "https://drive.usercontent.google.com/download?id=1IKtthfdq_s2-I3-6PR60msAre1oVko70&export=download&confirm=t"
+        );
+        let with_ts = drive_direct_download_url("1BE7ORkKD7RwbSp6u95JtR5HYNhpV5HU8", Some(1735433700000))
+            .expect("valid Drive ID with timestamp should produce URL");
+        assert!(with_ts.ends_with("&confirm=t&t=1735433700000"));
+        assert!(drive_direct_download_url("", None).is_none());
+        assert!(drive_direct_download_url("../etc/passwd", None).is_none());
+        assert!(drive_direct_download_url("abc&foo=bar", None).is_none());
+        assert!(drive_direct_download_url("has space", None).is_none());
+        assert!(drive_direct_download_url("abc?x=1", None).is_none());
+    }
+
+    #[test]
+    fn parse_remote_version_json_strips_bom_and_rejects_html_or_incomplete() {
+        let ok_bom = "\u{feff}{\"version\":\"1.39.0\",\"build\":117}";
+        let parsed = parse_remote_version_json(ok_bom).expect("valid BOM JSON should parse");
+        assert_eq!(parsed.get("version").and_then(|v| v.as_str()), Some("1.39.0"));
+        assert_eq!(parsed.get("build").and_then(|v| v.as_u64()), Some(117));
+
+        assert!(parse_remote_version_json("").is_none());
+        assert!(parse_remote_version_json("   \n  ").is_none());
+        assert!(parse_remote_version_json("<!DOCTYPE html><html><body>Drive quota</body></html>").is_none());
+        assert!(parse_remote_version_json("  <html>error</html>").is_none());
+        assert!(parse_remote_version_json(r#"{"version":"1.39.0"}"#).is_none());
+        assert!(parse_remote_version_json(r#"{"version":"1.39.0","build":0}"#).is_none());
+        assert!(parse_remote_version_json(r#"{"version":"","build":117}"#).is_none());
+        assert!(parse_remote_version_json(r#"["not","an","object"]"#).is_none());
+    }
+
+    #[test]
+    fn sha256_bytes_hex_and_file_hex_match_nist_vectors() {
+        assert_eq!(
+            sha256_bytes_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_bytes_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert!(is_valid_sha256_hex("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+        assert!(is_valid_sha256_hex("BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD"));
+        assert!(!is_valid_sha256_hex("ba7816bf"));
+        assert!(!is_valid_sha256_hex("zz7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+
+        let dir = std::env::temp_dir().join(format!("la_sha_test_{}_{}", std::process::id(), now_ms()));
+        fs::create_dir_all(&dir).unwrap();
+        let fp = dir.join("sample.bin");
+        let mut payload = vec![b'a'; 70_000];
+        payload.extend_from_slice(b"tail");
+        fs::write(&fp, &payload).unwrap();
+        assert_eq!(sha256_file_hex(&fp).unwrap(), sha256_bytes_hex(&payload));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_update_candidate_urls_deduplicates_and_filters_https_only() {
+        let drive_default = drive_direct_download_url(DRIVE_WINDOWS_FILE_ID, None).unwrap();
+        let github_default = format!(
+            "https://github.com/{UPDATE_REPO}/releases/latest/download/{RELEASE_ASSET_EXE}"
+        );
+        let list = build_update_candidate_urls(
+            Some(&drive_default),
+            Some("http://insecure.example.com/Legal-Annotator.exe"),
+        );
+        assert_eq!(list, vec![drive_default.clone(), github_default.clone()]);
+
+        let list2 = build_update_candidate_urls(
+            Some("https://github.com/larxe1/Legal-Annotator-App/releases/download/v1.39.0/Legal-Annotator.exe"),
+            Some(&drive_default),
+        );
+        assert_eq!(
+            list2,
+            vec![
+                "https://github.com/larxe1/Legal-Annotator-App/releases/download/v1.39.0/Legal-Annotator.exe".to_string(),
+                drive_default,
+                github_default,
+            ]
+        );
     }
 }

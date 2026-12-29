@@ -1,7 +1,13 @@
 {
-    "version":  "1.38.0",
-    "build":  116,
-    "updatedAt":  "2026-12-24T07:58:37Z",
-    "downloadUrl":  "https://github.com/larxe1/Legal-Annotator-App/releases/latest/download/Legal-Annotator.exe",
-    "notes":  "Add Core Codals pinned shelf, safe deletion preserving shared codals, amended codal backups, Semesters workspace with Start New Semester wizard, read-only Past Semesters browser, cross-semester codal backlinks, Syllabus-to-Folder scaffolding, empty-schedule persistence, and All Semesters search scope."
+  "version": "1.39.0",
+  "build": 117,
+  "updatedAt": "2026-12-29T00:55:00Z",
+  "downloadUrl": "https://github.com/larxe1/Legal-Annotator-App/releases/download/v1.39.0/Legal-Annotator.exe",
+  "windowsAssetName": "Legal-Annotator.exe",
+  "apkAssetName": "Legal-Annotator-arm64-v8a.apk",
+  "driveVersionJsonFileId": "1BE7ORkKD7RwbSp6u95JtR5HYNhpV5HU8",
+  "driveWindowsFileId": "1IKtthfdq_s2-I3-6PR60msAre1oVko70",
+  "driveApkFileId": "1Wy1kQgvdCF4Xm2lQ2DJ0xwoUHaMoyei3",
+  "notes": "Upgrade Windows and Android self-updaters to Google Drive first with automatic GitHub Releases fallback, add SHA-256 and file size verification, add multi-platform Windows and Android release workflow, and ship Legal Annotator Android APK project.",
+  "releaseNotes": "Upgrade Windows and Android self-updaters to Google Drive first with automatic GitHub Releases fallback, add SHA-256 and file size verification, add multi-platform Windows and Android release workflow, and ship Legal Annotator Android APK project."
 }
